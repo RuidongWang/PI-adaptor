@@ -87,4 +87,12 @@ describe("Host architecture", () => {
     });
     expect(violations).toEqual([]);
   });
+
+  it("keeps async serialization in the one SerialQueue implementation", () => {
+    const violations = sourceFiles(sourceRoot)
+      .filter(path => relative(sourceRoot, path) !== "util/serial-queue.ts")
+      .filter(path => /private\s+serialized<|pending:\s*Promise<void>/.test(readFileSync(path, "utf8")))
+      .map(path => relative(sourceRoot, path));
+    expect(violations).toEqual([]);
+  });
 });
