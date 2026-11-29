@@ -1,6 +1,5 @@
 import { join } from "node:path";
-import { HostError } from "../errors.js";
-import { readJsonFile, writeJsonFileAtomic } from "../util/json-file.js";
+import { CachedJsonDocument } from "../util/cached-json-document.js";
 import { SerialQueue } from "../util/serial-queue.js";
 
 /** A turn as the contract exposes it (no live handle), persisted across restarts. */
@@ -36,32 +35,26 @@ export const ACTIVE_TURN_STATUSES = new Set([
  * always downgrades active records to `uncertain`.
  */
 export class TurnStore {
-  private readonly path: string;
-  private cache: TurnFile | null = null;
   private readonly writes = new SerialQueue();
+  private readonly document: CachedJsonDocument<TurnFile>;
 
   constructor(dataDir: string) {
-    this.path = join(dataDir, "meta", "turns.json");
+    this.document = new CachedJsonDocument(
+      join(dataDir, "meta", "turns.json"),
+      () => structuredClone(EMPTY),
+      1,
+      "unsupported turn store"
+    );
   }
 
-  private async load(): Promise<TurnFile> {
-    if (this.cache) return this.cache;
-    const value = await readJsonFile<TurnFile>(this.path, structuredClone(EMPTY));
-    if (value.version !== 1) throw new HostError("INTERNAL", "unsupported turn store");
-    this.cache = value;
-    return value;
+  private load(): Promise<TurnFile> {
+    return this.document.load();
   }
 
   private async save(value: TurnFile): Promise<string[]> {
     const evicted = this.pruneTerminalTurns(value);
-    try {
-      await writeJsonFileAtomic(this.path, value, 0o600);
-      this.cache = value;
-      return evicted;
-    } catch (error) {
-      this.cache = null;
-      throw error;
-    }
+    await this.document.save(value);
+    return evicted;
   }
 
   private pruneTerminalTurns(value: TurnFile): string[] {
@@ -101,7 +94,7 @@ export class TurnStore {
    */
   async reconcileAfterRestart(now = new Date()): Promise<TurnRecord[]> {
     return this.writes.run(async () => {
-      this.cache = null;
+      this.document.invalidate();
       const data = await this.load();
       for (const turn of data.turns) {
         if (!ACTIVE_TURN_STATUSES.has(turn.status)) continue;

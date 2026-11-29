@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { HostError } from "../errors.js";
-import { readJsonFile, writeJsonFileAtomic } from "../util/json-file.js";
+import { CachedJsonDocument } from "../util/cached-json-document.js";
 import { uuid } from "../util/id.js";
 import { SerialQueue } from "../util/serial-queue.js";
 
@@ -48,31 +48,24 @@ type MetaFile = {
 const EMPTY: MetaFile = { version: 1, projects: [], sessions: [] };
 
 export class MetaStore {
-  private cache: MetaFile | null = null;
   private readonly writes = new SerialQueue();
-
-  private readonly path: string;
+  private readonly document: CachedJsonDocument<MetaFile>;
 
   constructor(dataDir: string) {
-    this.path = join(dataDir, "meta", "catalog.json");
+    this.document = new CachedJsonDocument(
+      join(dataDir, "meta", "catalog.json"),
+      () => structuredClone(EMPTY),
+      1,
+      "unsupported catalog version"
+    );
   }
 
-  private async load(): Promise<MetaFile> {
-    if (this.cache) return this.cache;
-    const value = await readJsonFile<MetaFile>(this.path, structuredClone(EMPTY));
-    if (value.version !== 1) throw new HostError("INTERNAL", "unsupported catalog version");
-    this.cache = value;
-    return value;
+  private load(): Promise<MetaFile> {
+    return this.document.load();
   }
 
-  private async save(value: MetaFile): Promise<void> {
-    try {
-      await writeJsonFileAtomic(this.path, value, 0o600);
-      this.cache = value;
-    } catch (error) {
-      this.cache = null;
-      throw error;
-    }
+  private save(value: MetaFile): Promise<void> {
+    return this.document.save(value);
   }
 
   async listProjects(includeArchived = true): Promise<ProjectRecord[]> {

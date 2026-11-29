@@ -1,8 +1,8 @@
 import { join } from "node:path";
 import { HostError } from "../errors.js";
+import { CachedJsonDocument } from "../util/cached-json-document.js";
 import { purgeSecretDirectory } from "../security/secrets.js";
 import { assertPublicHttpsEndpoint, type EndpointPolicy } from "../security/endpoint.js";
-import { readJsonFile, writeJsonFileAtomic } from "../util/json-file.js";
 import { uuid } from "../util/id.js";
 import { SerialQueue } from "../util/serial-queue.js";
 
@@ -44,34 +44,28 @@ const EMPTY: ProviderFile = { version: 1, providers: [] };
  * key. `keyStorage:"client"` tells clients where the key lives.
  */
 export class ProviderStore {
-  private cache: ProviderFile | null = null;
   private readonly writes = new SerialQueue();
+  private readonly document: CachedJsonDocument<ProviderFile>;
 
-  private readonly index: string;
   /** Legacy location written by older builds; only read to migrate on startup. */
   private readonly legacySecretsDir: string;
 
   constructor(dataDir: string, private readonly endpointPolicy: EndpointPolicy = {}) {
-    this.index = join(dataDir, "providers", "providers.json");
+    this.document = new CachedJsonDocument(
+      join(dataDir, "providers", "providers.json"),
+      () => structuredClone(EMPTY),
+      1,
+      "unsupported provider store"
+    );
     this.legacySecretsDir = join(dataDir, "providers", "secrets");
   }
 
-  private async load(): Promise<ProviderFile> {
-    if (this.cache) return this.cache;
-    const value = await readJsonFile<ProviderFile>(this.index, structuredClone(EMPTY));
-    if (value.version !== 1) throw new HostError("INTERNAL", "unsupported provider store");
-    this.cache = value;
-    return value;
+  private load(): Promise<ProviderFile> {
+    return this.document.load();
   }
 
-  private async save(value: ProviderFile): Promise<void> {
-    try {
-      await writeJsonFileAtomic(this.index, value, 0o600);
-      this.cache = value;
-    } catch (error) {
-      this.cache = null;
-      throw error;
-    }
+  private save(value: ProviderFile): Promise<void> {
+    return this.document.save(value);
   }
 
   private view(record: ProviderRecord) {
