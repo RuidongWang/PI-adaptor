@@ -1,12 +1,14 @@
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { HostError } from "../errors.js";
-import { allowsProviderAddress, isLoopbackHostname, type ProviderDiscoveryLookup } from "../providers/discovery.js";
+import { allowsProviderAddress, isLoopbackHostname } from "./address-policy.js";
+
+export type EndpointLookup = (hostname: string) => Promise<readonly { address: string }[]>;
 
 export type EndpointPolicy = {
   allowPrivateHosts?: boolean;
   allowLoopback?: boolean;
-  lookup?: ProviderDiscoveryLookup | undefined;
+  lookup?: EndpointLookup | undefined;
 };
 
 export function endpointHostname(url: URL): string {
