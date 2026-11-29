@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { HostError } from "../errors.js";
 import { uuid } from "../util/id.js";
 import { readJsonFile, syncDirectory, writeJsonFileAtomic } from "../util/json-file.js";
+import { SerialQueue } from "../util/serial-queue.js";
 
 export type Cursor = { epoch: string; sequence: number };
 
@@ -32,7 +33,7 @@ export class EventJournal {
   private readonly path: string;
   private events: HostEvent[] = [];
   private sequence = 0;
-  private pending: Promise<void> = Promise.resolve();
+  private readonly writes = new SerialQueue();
   /**
    * Highest sequence number of an event that has already been evicted from the
    * in-memory buffer, split by scope. A cursor at or below these watermarks can
@@ -200,7 +201,7 @@ export class EventJournal {
     payload: Record<string, unknown>,
     extra: Partial<HostEvent> = {}
   ): Promise<HostEvent> {
-    const result = this.pending.then(async () => {
+    return this.writes.run(async () => {
       await this.rollbackAppend();
       const nextSequence = this.sequence + 1;
       const event: HostEvent = {
@@ -233,8 +234,6 @@ export class EventJournal {
       this.trim();
       return event;
     });
-    this.pending = result.then(() => undefined, () => undefined);
-    return result;
   }
 
   replay(scope: "host" | "session", sessionId: string | undefined, after: Cursor | null): HostEvent[] {

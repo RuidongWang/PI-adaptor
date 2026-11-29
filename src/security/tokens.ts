@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { HostError } from "../errors.js";
 import { readJsonFile, writeJsonFileAtomic } from "../util/json-file.js";
 import { opaqueToken, sha256, uuid } from "../util/id.js";
+import { SerialQueue } from "../util/serial-queue.js";
 
 export type DeviceRecord = {
   deviceId: string;
@@ -48,7 +49,7 @@ function digestEquals(left: string, right: string): boolean {
 
 export class TokenStore {
   private readonly path: string;
-  private pending: Promise<void> = Promise.resolve();
+  private readonly writes = new SerialQueue();
   private readonly pendingRotations = new Map<
     string,
     {
@@ -68,14 +69,8 @@ export class TokenStore {
   private readonly authCache = new Map<string, { device: DeviceRecord; cachedAt: number }>();
   private readonly lastUsedPersistedAt = new Map<string, number>();
 
-  private serialized<T>(work: () => Promise<T>): Promise<T> {
-    const result = this.pending.then(work);
-    this.pending = result.then(() => undefined, () => undefined);
-    return result;
-  }
-
   waitForWrites(): Promise<void> {
-    return this.pending;
+    return this.writes.wait();
   }
 
   constructor(dataDir: string) {
@@ -98,7 +93,7 @@ export class TokenStore {
   /// It is advisory metadata; failure must not fail an authenticated request.
   private touchLastUsed(deviceId: string, now: Date): void {
     this.lastUsedPersistedAt.set(deviceId, now.getTime());
-    void this.serialized(async () => {
+    void this.writes.run(async () => {
       try {
         const data = await this.load();
         const device = data.devices.find((entry) => entry.deviceId === deviceId);
@@ -112,7 +107,7 @@ export class TokenStore {
   }
 
   async createPairingToken(ttlSeconds = 600, now = new Date()): Promise<{ token: string; expiresAt: string }> {
-    return this.serialized(async () => {
+    return this.writes.run(async () => {
       const data = await this.load();
       const token = opaqueToken("ppt2");
       const expiresAt = new Date(now.getTime() + ttlSeconds * 1000).toISOString();
@@ -124,7 +119,7 @@ export class TokenStore {
   }
 
   async pair(token: string, label: string, now = new Date()): Promise<{ deviceId: string; deviceToken: string }> {
-    return this.serialized(async () => {
+    return this.writes.run(async () => {
       const data = await this.load();
       const hash = sha256(token);
       const record = data.pairing.find((entry) => !entry.consumedAt && digestEquals(entry.tokenHash, hash));
@@ -158,7 +153,7 @@ export class TokenStore {
       if (now.getTime() - last > 60_000) this.touchLastUsed(cached.device.deviceId, now);
       return cached.device;
     }
-    return this.serialized(async () => {
+    return this.writes.run(async () => {
       const data = await this.load();
       const hash = sha256(token);
       const device = data.devices.find(
@@ -179,7 +174,7 @@ export class TokenStore {
   }
 
   async revoke(deviceId: string, now = new Date()): Promise<boolean> {
-    return this.serialized(async () => {
+    return this.writes.run(async () => {
       const data = await this.load();
       const device = data.devices.find((entry) => entry.deviceId === deviceId);
       if (!device) throw new HostError("DEVICE_NOT_FOUND", "device not found");
@@ -192,7 +187,7 @@ export class TokenStore {
   }
 
   async listDevices(): Promise<Array<Omit<DeviceRecord, "tokenHash" | "previousTokenHash" | "pendingRotation">>> {
-    return this.serialized(async () => {
+    return this.writes.run(async () => {
       return (await this.load()).devices.map(
         ({ tokenHash: _tokenHash, previousTokenHash: _previousTokenHash, pendingRotation: _pendingRotation, ...device }) =>
           device
@@ -212,7 +207,7 @@ export class TokenStore {
   }> {
     const idempotencyKey = typeof idempotencyKeyOrNow === "string" ? idempotencyKeyOrNow : undefined;
     const now = idempotencyKeyOrNow instanceof Date ? idempotencyKeyOrNow : maybeNow;
-    return this.serialized(async () => {
+    return this.writes.run(async () => {
       const data = await this.load();
       const device = data.devices.find((entry) => entry.deviceId === deviceId && !entry.revokedAt);
       if (!device) throw new HostError("DEVICE_NOT_FOUND", "device not found");
@@ -271,7 +266,7 @@ export class TokenStore {
     rotationId: string,
     onConfirmed?: (previousTokenHash: string) => void
   ): Promise<boolean> {
-    return this.serialized(async () => {
+    return this.writes.run(async () => {
       const data = await this.load();
       const device = data.devices.find((entry) => entry.deviceId === deviceId && !entry.revokedAt);
       if (!device) throw new HostError("DEVICE_NOT_FOUND", "device not found");
@@ -295,7 +290,7 @@ export class TokenStore {
    * once at startup.
    */
   async recoverUnconfirmedRotations(): Promise<void> {
-    return this.serialized(async () => {
+    return this.writes.run(async () => {
       const data = await this.load();
       let changed = false;
       this.pendingRotations.clear();

@@ -4,6 +4,7 @@ import { purgeSecretDirectory } from "../security/secrets.js";
 import { assertPublicHttpsEndpoint, type EndpointPolicy } from "../security/endpoint.js";
 import { readJsonFile, writeJsonFileAtomic } from "../util/json-file.js";
 import { uuid } from "../util/id.js";
+import { SerialQueue } from "../util/serial-queue.js";
 
 export type ProviderModel = {
   id: string;
@@ -43,14 +44,8 @@ const EMPTY: ProviderFile = { version: 1, providers: [] };
  * key. `keyStorage:"client"` tells clients where the key lives.
  */
 export class ProviderStore {
-  private pending: Promise<void> = Promise.resolve();
   private cache: ProviderFile | null = null;
-
-  private serialized<T>(work: () => Promise<T>): Promise<T> {
-    const result = this.pending.then(work);
-    this.pending = result.then(() => undefined, () => undefined);
-    return result;
-  }
+  private readonly writes = new SerialQueue();
 
   private readonly index: string;
   /** Legacy location written by older builds; only read to migrate on startup. */
@@ -97,7 +92,7 @@ export class ProviderStore {
   }
 
   async create(input: ProviderInput, now = new Date()) {
-    return this.serialized(async () => {
+    return this.writes.run(async () => {
       await assertPublicHttpsEndpoint(input.baseUrl, this.endpointPolicy);
       if (input.authKind === "api_key" && !input.apiKey) {
         throw new HostError("INVALID_ARGUMENT", "apiKey is required for api_key provider");
@@ -124,7 +119,7 @@ export class ProviderStore {
   }
 
   async update(id: string, input: ProviderInput, now = new Date()) {
-    return this.serialized(async () => {
+    return this.writes.run(async () => {
       await assertPublicHttpsEndpoint(input.baseUrl, this.endpointPolicy);
       const data = await this.load();
       const record = data.providers.find((entry) => entry.id === id);
@@ -142,7 +137,7 @@ export class ProviderStore {
   }
 
   async delete(id: string): Promise<boolean> {
-    return this.serialized(async () => {
+    return this.writes.run(async () => {
       const data = await this.load();
       const index = data.providers.findIndex((entry) => entry.id === id);
       if (index < 0) throw new HostError("NOT_FOUND", "provider not found");
@@ -154,12 +149,12 @@ export class ProviderStore {
 
   /** Delete provider secrets written by older builds. Returns how many files were removed. */
   async purgeLegacySecrets(): Promise<number> {
-    return this.serialized(() => purgeSecretDirectory(this.legacySecretsDir));
+    return this.writes.run(() => purgeSecretDirectory(this.legacySecretsDir));
   }
 
   /** Atomic endpoint/auth snapshot for provider/discover, serialized with update/delete. */
   async discoveryInput(id: string): Promise<{ baseUrl: string; apiKey?: string; protocol: string }> {
-    return this.serialized(async () => {
+    return this.writes.run(async () => {
       const data = await this.load();
       const provider = data.providers.find((entry) => entry.id === id);
       if (!provider) {

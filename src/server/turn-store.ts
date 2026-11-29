@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { HostError } from "../errors.js";
 import { readJsonFile, writeJsonFileAtomic } from "../util/json-file.js";
+import { SerialQueue } from "../util/serial-queue.js";
 
 /** A turn as the contract exposes it (no live handle), persisted across restarts. */
 export type TurnRecord = {
@@ -36,14 +37,8 @@ export const ACTIVE_TURN_STATUSES = new Set([
  */
 export class TurnStore {
   private readonly path: string;
-  private pending: Promise<void> = Promise.resolve();
   private cache: TurnFile | null = null;
-
-  private serialized<T>(work: () => Promise<T>): Promise<T> {
-    const result = this.pending.then(work);
-    this.pending = result.then(() => undefined, () => undefined);
-    return result;
-  }
+  private readonly writes = new SerialQueue();
 
   constructor(dataDir: string) {
     this.path = join(dataDir, "meta", "turns.json");
@@ -87,11 +82,11 @@ export class TurnStore {
   }
 
   async all(): Promise<TurnRecord[]> {
-    return this.serialized(async () => (await this.load()).turns.map((turn) => ({ ...turn })));
+    return this.writes.run(async () => (await this.load()).turns.map((turn) => ({ ...turn })));
   }
 
   async upsert(record: TurnRecord): Promise<string[]> {
-    return this.serialized(async () => {
+    return this.writes.run(async () => {
       const data = await this.load();
       const index = data.turns.findIndex((entry) => entry.id === record.id);
       if (index >= 0) data.turns[index] = { ...data.turns[index], ...record };
@@ -105,7 +100,7 @@ export class TurnStore {
    * Returns the reconciled records so the caller can seed its in-memory map.
    */
   async reconcileAfterRestart(now = new Date()): Promise<TurnRecord[]> {
-    return this.serialized(async () => {
+    return this.writes.run(async () => {
       this.cache = null;
       const data = await this.load();
       for (const turn of data.turns) {

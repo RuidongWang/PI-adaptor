@@ -5,6 +5,7 @@ import { HostError } from "../errors.js";
 import { readJsonFile, writeJsonFileAtomic } from "../util/json-file.js";
 import { sha256 } from "../util/id.js";
 import { KeyedMutex } from "../util/keyed-mutex.js";
+import { SerialQueue } from "../util/serial-queue.js";
 
 export type IdempotencyRecord = {
   key: string;
@@ -75,16 +76,10 @@ function persistable(value: unknown): unknown {
 
 export class IdempotencyStore {
   private readonly path: string;
-  private pending: Promise<void> = Promise.resolve();
+  private readonly writes = new SerialQueue();
   private readonly requests = new KeyedMutex();
   private expiredKeys: DatabaseSync | undefined;
   private cache: { data: IdempotencyFile; mtimeMs: number | null; size: number | null } | null = null;
-
-  private serialized<T>(work: () => Promise<T>): Promise<T> {
-    const result = this.pending.then(work);
-    this.pending = result.then(() => undefined, () => undefined);
-    return result;
-  }
 
   constructor(dataDir: string) {
     this.path = join(dataDir, "meta", "idempotency.json");
@@ -159,7 +154,7 @@ export class IdempotencyStore {
   ): Promise<T> {
     const matches = (record: IdempotencyRecord) => record.key === key && (record.deviceId ?? "") === (deviceId ?? "");
     return this.requests.run(JSON.stringify([deviceId ?? "", key]), async () => {
-      const reservation = await this.serialized(async () => {
+      const reservation = await this.writes.run(async () => {
         const data = await this.load();
         const cutoff = now.getTime() - IDEMPOTENCY_TTL_MS;
         const existing = data.records.find(matches);
@@ -210,7 +205,7 @@ export class IdempotencyStore {
         }
       } catch (error) {
         if (!existing && error instanceof HostError && error.code !== "INTERNAL") {
-          await this.serialized(async () => {
+          await this.writes.run(async () => {
             const data = await this.load();
             data.records = data.records.filter((record) => !matches(record));
             await this.save(data);
@@ -218,7 +213,7 @@ export class IdempotencyStore {
         }
         throw error;
       }
-      await this.serialized(async () => {
+      await this.writes.run(async () => {
         const data = await this.load();
         const record = data.records.find(matches);
         if (!record) throw new HostError("INTERNAL", "idempotency reservation is missing");

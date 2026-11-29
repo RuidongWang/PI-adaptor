@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { HostError } from "../errors.js";
 import { JsonCommitUncertainError, readJsonFile, syncDirectory, writeJsonFileAtomic } from "../util/json-file.js";
 import { uuid } from "../util/id.js";
+import { SerialQueue } from "../util/serial-queue.js";
 
 export type AttachmentRecord = {
   id: string;
@@ -52,13 +53,7 @@ function validateMime(mime: string): asserts mime is AttachmentRecord["mimeType"
 }
 
 export class BlobStore {
-  private pending: Promise<void> = Promise.resolve();
-
-  private serialized<T>(work: () => Promise<T>): Promise<T> {
-    const result = this.pending.then(work);
-    this.pending = result.then(() => undefined, () => undefined);
-    return result;
-  }
+  private readonly writes = new SerialQueue();
 
   private readonly index: string;
   private readonly staging: string;
@@ -105,7 +100,7 @@ export class BlobStore {
   }
 
   async expireUploads(now: Date): Promise<number> {
-    return this.serialized(async () => {
+    return this.writes.run(async () => {
       const index = await this.load();
       const expired = await this.expireParts(index, now);
       if (expired) await this.save(index);
@@ -145,7 +140,7 @@ export class BlobStore {
     },
     now = new Date()
   ): Promise<AttachmentRecord> {
-    return this.serialized(async () => {
+    return this.writes.run(async () => {
       validateMime(input.mimeType);
       if (!Number.isInteger(input.byteLength) || input.byteLength < 1 || input.byteLength > MAX_IMAGE_BYTES) {
         throw new HostError("ATTACHMENT_INVALID", "image exceeds 20 MiB or is empty");
@@ -190,7 +185,7 @@ export class BlobStore {
   }
 
   async appendChunk(id: string, offset: number, dataBase64: string): Promise<number> {
-    return this.serialized(async () => {
+    return this.writes.run(async () => {
       const index = await this.load();
       const record = index.attachments.find((entry) => entry.id === id && entry.state === "uploading");
       if (!record) throw new HostError("ATTACHMENT_INCOMPLETE", "upload not found");
@@ -228,7 +223,7 @@ export class BlobStore {
   }
 
   async complete(id: string, expectedSha256: string): Promise<AttachmentRecord> {
-    return this.serialized(async () => {
+    return this.writes.run(async () => {
       const index = await this.load();
       const record = index.attachments.find((entry) => entry.id === id);
       if (!record || (record.state !== "uploading" && record.state !== "ready")) {
@@ -327,7 +322,7 @@ export class BlobStore {
     kind: "input" | "output";
     now?: Date;
   }): Promise<AttachmentRecord> {
-    return this.serialized(async () => {
+    return this.writes.run(async () => {
       validateMime(input.mimeType);
       const bytes = Buffer.from(input.dataBase64, "base64");
       if (bytes.length < 1 || bytes.length > MAX_IMAGE_BYTES) {
@@ -377,7 +372,7 @@ export class BlobStore {
   }
 
   async deleteSession(sessionId: string): Promise<number> {
-    return this.serialized(async () => {
+    return this.writes.run(async () => {
       const data = await this.load();
       const hashes = new Set<string>();
       let removed = 0;
@@ -411,7 +406,7 @@ export class BlobStore {
     const referencedHashes =
       referencedHashesOrNow instanceof Set ? referencedHashesOrNow : new Set<string>();
     const now = referencedHashesOrNow instanceof Date ? referencedHashesOrNow : maybeNow;
-    return this.serialized(async () => {
+    return this.writes.run(async () => {
       const index = await this.load();
       let removed = 0;
       for (const record of index.attachments) {

@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { HostError } from "../errors.js";
 import { readJsonFile, writeJsonFileAtomic } from "../util/json-file.js";
 import { uuid } from "../util/id.js";
+import { SerialQueue } from "../util/serial-queue.js";
 
 export type ProjectRecord = {
   id: string;
@@ -47,14 +48,8 @@ type MetaFile = {
 const EMPTY: MetaFile = { version: 1, projects: [], sessions: [] };
 
 export class MetaStore {
-  private pending: Promise<void> = Promise.resolve();
   private cache: MetaFile | null = null;
-
-  private serialized<T>(work: () => Promise<T>): Promise<T> {
-    const result = this.pending.then(work);
-    this.pending = result.then(() => undefined, () => undefined);
-    return result;
-  }
+  private readonly writes = new SerialQueue();
 
   private readonly path: string;
 
@@ -85,7 +80,7 @@ export class MetaStore {
   }
 
   async registerProject(path: string, label: string, now = new Date()): Promise<ProjectRecord> {
-    return this.serialized(async () => {
+    return this.writes.run(async () => {
       const data = await this.load();
       const existing = data.projects.find((project) => project.path === path && !project.deletedAt);
       if (existing) {
@@ -113,7 +108,7 @@ export class MetaStore {
     changes: { label?: string; archived?: boolean },
     now = new Date()
   ): Promise<ProjectRecord> {
-    return this.serialized(async () => {
+    return this.writes.run(async () => {
       const data = await this.load();
       const project = data.projects.find((entry) => entry.id === projectId && !entry.deletedAt);
       if (!project) throw new HostError("NOT_FOUND", "project not found");
@@ -126,7 +121,7 @@ export class MetaStore {
   }
 
   async deleteProject(projectId: string, now = new Date()): Promise<ProjectRecord> {
-    return this.serialized(async () => {
+    return this.writes.run(async () => {
       const data = await this.load();
       const project = data.projects.find((entry) => entry.id === projectId && !entry.deletedAt);
       if (!project) throw new HostError("NOT_FOUND", "project not found");
@@ -149,7 +144,7 @@ export class MetaStore {
 
   async importDiscoveredSessions(sessions: SessionMeta[], namedSessions: Set<string>, titlesBeforeScan: Map<string, string>): Promise<void> {
     if (sessions.length === 0) return;
-    await this.serialized(async () => {
+    await this.writes.run(async () => {
       const data = await this.load();
       const known = new Map(data.sessions.map((session) => [session.id, session]));
       const observedIds = new Set(sessions.map(session => session.id));
@@ -188,7 +183,7 @@ export class MetaStore {
   }
 
   async upsertSession(session: SessionMeta): Promise<SessionMeta> {
-    return this.serialized(async () => {
+    return this.writes.run(async () => {
       const data = await this.load();
       const index = data.sessions.findIndex((entry) => entry.id === session.id);
       if (index >= 0) data.sessions[index] = { ...data.sessions[index], ...session };
@@ -207,7 +202,7 @@ export class MetaStore {
     changes: Partial<Omit<SessionMeta, "id" | "createdAt" | "revision">>,
     { incrementRevision = false, now = new Date() } = {}
   ): Promise<SessionMeta> {
-    return this.serialized(async () => {
+    return this.writes.run(async () => {
       const data = await this.load();
       const session = data.sessions.find((entry) => entry.id === sessionId && !entry.deletedAt);
       if (!session) throw new HostError("NOT_FOUND", "session not found");
@@ -223,7 +218,7 @@ export class MetaStore {
   }
 
   async finishDeletion(sessionId: string): Promise<void> {
-    await this.serialized(async () => {
+    await this.writes.run(async () => {
       const data = await this.load();
       const next = data.sessions.map(session => {
         if (session.id !== sessionId) return session;
@@ -235,7 +230,7 @@ export class MetaStore {
   }
 
   async deleteSession(sessionId: string, now = new Date(), deletion?: { version: string | null }): Promise<SessionMeta> {
-    return this.serialized(async () => {
+    return this.writes.run(async () => {
       const data = await this.load();
       const session = data.sessions.find((entry) => entry.id === sessionId);
       if (!session) throw new HostError("NOT_FOUND", "session not found");
