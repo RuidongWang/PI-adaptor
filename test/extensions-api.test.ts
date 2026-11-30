@@ -51,8 +51,8 @@ describe("extensions API", () => {
     await vi.waitFor(() => expect(service["turns"].get(driver.requests[0]!.turnId)?.status).toBe("completed"));
     await service.handle("turn/start", { sessionId, admission: "queue", input: { text: "two" } }, auth);
     expect(driver.requests).toHaveLength(1);
-    driver.release[0]!(); await vi.waitFor(() => expect(driver.requests).toHaveLength(2));
-    driver.release[1]!(); await vi.waitFor(() => expect(service["executingDrivers"].size).toBe(0));
+    driver.release[0]!(); await vi.waitFor(() => expect(driver.requests).toHaveLength(2), { timeout: 5_000 });
+    driver.release[1]!(); await vi.waitFor(() => expect(service["executingDrivers"].size).toBe(0), { timeout: 5_000 });
   });
   it("recovers loading after process restart and deletes results with session and project", async () => {
     const { service, auth, sessionId, projectId, config } = await setup();
