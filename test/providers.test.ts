@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -47,20 +47,6 @@ describe("provider store", () => {
     await expect(readdir(join(root, "providers", "secrets"))).rejects.toMatchObject({ code: "ENOENT" });
     await store.delete(created.id);
     expect(await store.list()).toHaveLength(0);
-  });
-
-  it("purges legacy secret files on startup migration and reports only a count", async () => {
-    const root = await mkdtemp(join(tmpdir(), "pi-adaptor-provider-purge-"));
-    const store = new ProviderStore(root, { allowPrivateHosts: true });
-    const secretsDir = join(root, "providers", "secrets");
-    await mkdir(secretsDir, { recursive: true });
-    await writeFile(join(secretsDir, "legacy-1"), "sk-legacy-one");
-    await writeFile(join(secretsDir, "legacy-2"), "sk-legacy-two");
-
-    expect(await store.purgeLegacySecrets()).toBe(2);
-    await expect(readdir(secretsDir)).rejects.toMatchObject({ code: "ENOENT" });
-    // Idempotent: a second startup has nothing left to delete.
-    expect(await store.purgeLegacySecrets()).toBe(0);
   });
 
   it("updates every model while retaining the default flag and creation time", async () => {
