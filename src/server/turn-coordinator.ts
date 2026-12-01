@@ -21,6 +21,7 @@ import {
   projectContent,
   textPreview
 } from "./history-projector.js";
+import { obj, str } from "./request-params.js";
 import { ACTIVE_TURN_STATUSES, TurnStore, type TurnRecord } from "./turn-store.js";
 
 const APPROVAL_INLINE_BYTES = 4 * 1024;
@@ -73,20 +74,6 @@ export type QueuedTurnStart = {
 };
 
 export type TurnProvider = Awaited<ReturnType<ProviderStore["list"]>>[number];
-
-function str(value: unknown, field: string): string {
-  if (typeof value !== "string" || value.length === 0) {
-    throw new HostError("INVALID_ARGUMENT", `${field} is required`);
-  }
-  return value;
-}
-
-function obj(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new HostError("INVALID_ARGUMENT", "object params are required");
-  }
-  return value as Record<string, unknown>;
-}
 
 function providerCredentialScope(provider: TurnProvider | undefined): string | undefined {
   if (!provider) return undefined;

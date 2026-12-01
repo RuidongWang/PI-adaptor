@@ -19,6 +19,7 @@ import {
   historyPage
 } from "./history-projector.js";
 import { IdempotencyStore, requestDigest } from "./idempotency.js";
+import { obj, str } from "./request-params.js";
 import { transientApiKey, type TurnCoordinator } from "./turn-coordinator.js";
 
 /** 标题只保留一行：去引号/句末标点，压缩空白，限长。 */
@@ -38,20 +39,6 @@ export function fallbackSessionTitle(instruction: string): string {
   const collapsed = firstLine.replace(/\s+/g, " ").trim();
   if (!collapsed) return "New session";
   return collapsed.length <= 24 ? collapsed : `${collapsed.slice(0, 24)}…`;
-}
-
-function str(value: unknown, field: string): string {
-  if (typeof value !== "string" || value.length === 0) {
-    throw new HostError("INVALID_ARGUMENT", `${field} is required`);
-  }
-  return value;
-}
-
-function obj(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new HostError("INVALID_ARGUMENT", "object params are required");
-  }
-  return value as Record<string, unknown>;
 }
 
 function validateModes(params: Record<string, unknown>): void {

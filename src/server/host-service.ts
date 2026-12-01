@@ -18,6 +18,7 @@ import { readJsonFile, writeJsonFileAtomic } from "../util/json-file.js";
 import { KeyedMutex } from "../util/keyed-mutex.js";
 import { HISTORY_TEXT_CHUNK_BYTES } from "./history-projector.js";
 import { IdempotencyStore, requestDigest } from "./idempotency.js";
+import { obj, str } from "./request-params.js";
 import { fallbackSessionTitle, sanitizeSessionTitle, SessionService } from "./session-service.js";
 import { TurnCoordinator } from "./turn-coordinator.js";
 import { TurnStore } from "./turn-store.js";
@@ -85,20 +86,6 @@ type Subscription = {
   buffer: HostEvent[];
   bufferedBytes: number;
 };
-
-function str(value: unknown, field: string): string {
-  if (typeof value !== "string" || value.length === 0) {
-    throw new HostError("INVALID_ARGUMENT", `${field} is required`);
-  }
-  return value;
-}
-
-function obj(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new HostError("INVALID_ARGUMENT", "object params are required");
-  }
-  return value as Record<string, unknown>;
-}
 
 function idempotencyKeyFrom(params: Record<string, unknown>): string | undefined {
   const raw = params.context;
