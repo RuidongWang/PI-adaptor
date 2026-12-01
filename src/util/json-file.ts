@@ -63,11 +63,3 @@ export class JsonCommitUncertainError extends Error {
     this.name = "JsonCommitUncertainError";
   }
 }
-
-export async function removeFileIfExists(path: string): Promise<void> {
-  try {
-    await rm(path, { force: true });
-  } catch {
-    // Cleanup is best-effort; callers surface the operation result separately.
-  }
-}

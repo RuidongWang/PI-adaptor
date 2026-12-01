@@ -1,6 +1,6 @@
 import { parseExtensionsConfig } from "./extensions/registry.js";
 import type { ExtensionsConfig } from "./extensions/types.js";
-import { chmod, mkdir, realpath } from "node:fs/promises";
+import { chmod, mkdir } from "node:fs/promises";
 import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
@@ -327,8 +327,4 @@ export async function ensureHostDirectories(config: HostConfig): Promise<void> {
   await mkdir(config.agentDir, { recursive: true, mode: 0o700 });
   await mkdir(config.logsDir, { recursive: true, mode: 0o700 });
   await mkdir(config.runDir, { recursive: true, mode: 0o700 });
-}
-
-export async function canonicalPath(path: string): Promise<string> {
-  return realpath(resolve(path));
 }
