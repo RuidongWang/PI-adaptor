@@ -150,7 +150,8 @@ export class IdempotencyStore {
     work: () => Promise<T>,
     deviceId?: string,
     now = new Date(),
-    recoverPending?: () => Promise<T | undefined>
+    recoverPending?: () => Promise<T | undefined>,
+    validateCompleted?: () => Promise<void>
   ): Promise<T> {
     const matches = (record: IdempotencyRecord) => record.key === key && (record.deviceId ?? "") === (deviceId ?? "");
     return this.requests.run(JSON.stringify([deviceId ?? "", key]), async () => {
@@ -190,7 +191,10 @@ export class IdempotencyStore {
         return { existing: undefined };
       });
       const { existing } = reservation;
-      if (existing && existing.state !== "pending") return existing.result as T;
+      if (existing && existing.state !== "pending") {
+        await validateCompleted?.();
+        return structuredClone(existing.result) as T;
+      }
 
       let result: T;
       try {

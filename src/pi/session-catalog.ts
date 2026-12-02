@@ -256,15 +256,15 @@ export class NativeSessionCatalog {
         }
         const { header, entries, version, readOnlyReason } = await readSession(path);
         const manager = header?.version === 3 ? SessionManager.inMemory(header.cwd, undefined, entries) : undefined;
-        const messages = manager?.getEntries() ?? [];
+        const branch = manager?.getBranch() ?? [];
         const summary = {
           id: header?.id ?? path,
           path,
           cwd: header?.cwd ?? "",
           ...(header?.parentSession ? { parentSession: resolve(dirname(path), header.parentSession) } : {}),
-          title: manager?.getSessionName() ?? titleFromEntries(messages, header?.id ?? path),
-          hasNativeTitle: messages.some(entry => entry.type === "session_info"),
-          messageCount: messages.filter((entry) => entry.type === "message").length,
+          title: manager?.getSessionName() ?? titleFromEntries(branch, header?.id ?? path),
+          hasNativeTitle: !!manager && entries.some(entry => entry.type === "session_info"),
+          messageCount: branch.filter((entry) => entry.type === "message").length,
           createdAt: header?.timestamp ?? new Date(0).toISOString(),
           updatedAt: version.mtime.toISOString(),
           readOnlyReason

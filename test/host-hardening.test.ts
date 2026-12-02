@@ -643,20 +643,6 @@ describe("session single-writer admission", () => {
     expect(start).toHaveBeenCalledTimes(1);
   });
 
-  it("rejects a second turn while busy and accepts it when queued", async () => {
-    const { service, auth, sessionId } = await setup(new ControlledDriver());
-    await service.handle("turn/start", { sessionId, input: { text: "one" } }, auth);
-    await tick();
-    await expect(
-      service.handle("turn/start", { sessionId, input: { text: "two" } }, auth)
-    ).rejects.toMatchObject({ code: "SESSION_BUSY" });
-    const queued = (await service.handle(
-      "turn/start",
-      { sessionId, admission: "queue", input: { text: "two" } },
-      auth
-    )) as { turn: { status: string } };
-    expect(queued.turn.status).toBe("queued");
-  });
 });
 
 describe("turn terminal notifications", () => {
@@ -829,7 +815,6 @@ describe("restart reconciliation", () => {
     };
     expect(fetched.turn.status).toBe("uncertain");
     expect(fetched.turn.settledReason).toBe("agent_restarted_unconfirmed");
-    void service;
   });
 });
 
@@ -1059,16 +1044,18 @@ describe("queued turn independent cancellation", () => {
     expect(start.mock.calls.map(([request]) => request.turnId)).toEqual([first.id, next.id]);
   });
 
-  it("canceling an individual queued turn leaves other queued turns in queue", async () => {
+  it("requires queue admission while busy and cancels only the selected queued turn", async () => {
     const { service, auth, sessionId } = await setup(new ControlledDriver());
     // Start running turn
-    await service.handle("turn/start", { sessionId, input: { text: "running" } }, auth);
+    await service.handle("turn/start", { sessionId, input: { text: "one" } }, auth);
     await tick();
+    const next = { sessionId, input: { text: "two" } };
+    await expect(service.handle("turn/start", next, auth)).rejects.toMatchObject({ code: "SESSION_BUSY" });
 
     // Queue Q1 and Q2
     const q1 = (await service.handle(
       "turn/start",
-      { sessionId, admission: "queue", input: { text: "queue-1" } },
+      { ...next, admission: "queue" },
       auth
     )) as { turn: { id: string; status: string } };
     const q2 = (await service.handle(
@@ -1117,8 +1104,11 @@ describe("approval revision enforcement", () => {
     });
     expect(approval.inputByteLength).toBe(expected.length);
     expect(Buffer.byteLength(JSON.stringify(approval))).toBeLessThan(4_096);
-    const events = service.journal.replay("session", sessionId, { epoch: service.journal.epoch, sequence: 0 });
-    expect(events.find(event => event.kind === "approval.requested")?.payload.approval).toEqual(approval);
+    // Pending approval is visible to attach before the journal append completes.
+    await vi.waitFor(() => {
+      const events = service.journal.replay("session", sessionId, { epoch: service.journal.epoch, sequence: 0 });
+      expect(events.find(event => event.kind === "approval.requested")?.payload.approval).toEqual(approval);
+    });
     const decision = { approvalId: approval.id, decision: "allow-once", expectedRevision: approval.revision };
     await expect(service.handle("approval/respond", decision, auth)).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
     const read = { sessionId, approvalId: approval.id, revision: approval.revision, offset: 0 };
@@ -1145,13 +1135,12 @@ describe("approval revision enforcement", () => {
       turn: { id: string };
     };
     // Emit an approval request manually
-    let capturedRevision = 0;
     const reqPromise = (service as unknown as {
       requestApproval: (s: unknown, t: string, tool: string, i: unknown) => Promise<boolean>;
       approvalRevision: number;
     }).requestApproval({ id: sessionId }, turn.turn.id, "bash", { command: "ls" });
 
-    capturedRevision = (service as unknown as { approvalRevision: number }).approvalRevision;
+    const capturedRevision = (service as unknown as { approvalRevision: number }).approvalRevision;
     const pendingApprovals = (service as unknown as {
       pendingApprovals: Map<string, { revision: number }>;
     }).pendingApprovals;
@@ -1561,7 +1550,7 @@ describe("transient provider keys", () => {
     })));
   });
 
-  it("rejects a turn for an api_key provider without a key and leaves no turn behind", async () => {
+  it("rejects absent or malformed transient keys and leaves no turn behind", async () => {
     const { service, auth, sessionId } = await setup(new DeterministicAgentDriver(), { provider: "api_key" });
     const subscription = (await service.handle(
       "events/subscribe",
@@ -1577,6 +1566,12 @@ describe("transient provider keys", () => {
       code: "PROVIDER_SECRET_MISSING",
       data: expect.objectContaining({ field: "apiKey" })
     });
+
+    const malformedKeys = { empty: "", multiline: "line\nbreak", oversized: "x".repeat(16_385) };
+    for (const [label, apiKey] of Object.entries(malformedKeys)) {
+      await expect.soft(service.handle("turn/start", { sessionId, apiKey, input: { text: "hi" } }, auth), label)
+        .rejects.toMatchObject({ code: "INVALID_ARGUMENT", data: expect.objectContaining({ field: "apiKey" }) });
+    }
 
     const attached = (await service.handle("session/attach", { sessionId }, auth)) as {
       snapshot: { activeTurn: unknown; queuedTurns: unknown[] };
@@ -1597,18 +1592,6 @@ describe("transient provider keys", () => {
     expect(started.turn.status).toBe("running");
     expect(driver.requestFor(started.turn.id)?.provider?.apiKey).toBe(TEST_TRANSIENT_KEY);
     expect(await persistedText(config.dataDir)).not.toContain(TEST_TRANSIENT_KEY);
-  });
-
-  it("rejects malformed transient keys", async () => {
-    const { service, auth, sessionId } = await setup(new DeterministicAgentDriver(), { provider: "api_key" });
-    for (const apiKey of ["", "line\nbreak", "x".repeat(16_385)]) {
-      await expect(
-        service.handle("turn/start", { sessionId, apiKey, input: { text: "hi" } }, auth)
-      ).rejects.toMatchObject({
-        code: "INVALID_ARGUMENT",
-        data: expect.objectContaining({ field: "apiKey" })
-      });
-    }
   });
 
   it("ignores a transient key for a provider that needs none", async () => {

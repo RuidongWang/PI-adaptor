@@ -100,26 +100,47 @@ export class SessionService {
     }
   }
 
-  async deleteProject(projectId: string, confirmProjectId: string) {
-    if (confirmProjectId !== projectId) {
+  async deleteProject(params: Record<string, unknown>, recoverOnly = false) {
+    const projectId = str(params.projectId, "projectId");
+    if (str(params.confirmProjectId, "confirmProjectId") !== projectId) {
       throw new HostError("INVALID_ARGUMENT", "project confirmation does not match");
     }
-    return this.graph.run("catalog", () => this.deleteProjectLocked(projectId));
+    return this.graph.run("catalog", () => this.deleteProjectLocked(projectId, recoverOnly));
   }
 
-  private async deleteProjectLocked(projectId: string) {
-    const projectSessionIds = new Set(
-      (await this.deps.meta.listSessions(true))
-        .filter((session) => session.projectId === projectId)
-        .map((session) => session.id)
-    );
-    return this.lockSessions([...projectSessionIds].sort(), async () => {
-      if ([...projectSessionIds].some((sessionId) => this.deps.turns.sessionBusy(sessionId))) {
+  private async deleteProjectLocked(projectId: string, recoverOnly: boolean) {
+    const result = { deleted: true, projectId };
+    const pending = await this.deps.meta.getProjectDeletion(projectId);
+    if (pending) {
+      if (!pending.length && !recoverOnly) throw new HostError("NOT_FOUND", "project not found");
+      await this.lockSessions([...new Set(pending.map(entry => entry.sessionId))].sort(), async () => {
+        await this.deps.meta.confirmProjectDeletion();
+        await this.cleanProjectDeletion(projectId, pending);
+      });
+      return result;
+    }
+    if (recoverOnly) throw new HostError("CONFLICT", "previous project deletion outcome is unknown");
+    const sessionIds = [...new Set((await this.deps.meta.listSessions(true))
+      .filter(session => session.projectId === projectId).map(session => session.id))].sort();
+    return this.lockSessions(sessionIds, async () => {
+      if (sessionIds.some(sessionId => this.deps.turns.sessionBusy(sessionId))) {
         throw new HostError("SESSION_BUSY", "a session is running or cleaning up");
       }
-      for (const sessionId of projectSessionIds) await this.deps.extensionSnapshots.delete(sessionId);
-      return { deleted: true, projectId: (await this.deps.meta.deleteProject(projectId)).id };
+      const cleanup: { sessionId: string; version: string }[] = [];
+      for (const sessionId of sessionIds) {
+        const version = await this.deps.extensionSnapshots.deletionVersion(sessionId);
+        if (version !== null) cleanup.push({ sessionId, version });
+      }
+      await this.deps.meta.deleteProject(projectId, new Date(), cleanup);
+      await this.cleanProjectDeletion(projectId, cleanup);
+      return result;
     });
+  }
+
+  private async cleanProjectDeletion(projectId: string, cleanup: readonly { sessionId: string; version: string }[]) {
+    if (!cleanup.length) return;
+    for (const { sessionId, version } of cleanup) await this.deps.extensionSnapshots.delete(sessionId, version);
+    await this.deps.meta.finishProjectDeletion(projectId);
   }
 
   async requireSession(sessionId: string): Promise<SessionMeta> {
@@ -625,6 +646,10 @@ export class SessionService {
   }
 
   async recoverDeletions(): Promise<void> {
+    for (const projectId of await this.deps.meta.pendingProjectDeletions()) {
+      try { await this.graph.run("catalog", () => this.deleteProjectLocked(projectId, true)); }
+      catch { console.warn("project deletion still pending:", projectId); }
+    }
     for (const session of await this.deps.meta.pendingDeletions()) {
       try { await this.deleteSession({ sessionId: session.id, confirmSessionId: session.id }); }
       catch { console.warn("session deletion still pending:", session.id); }

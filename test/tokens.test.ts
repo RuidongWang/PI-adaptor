@@ -91,11 +91,14 @@ describe("token store", () => {
     ).rejects.toMatchObject({ code: "UNAUTHORIZED" });
   });
 
-  it("rotates with a five-minute overlap and confirms the new token", async () => {
+  it("retains the token overlap until the matching rotation is confirmed", async () => {
     const { store } = await makeStore();
     const pairing = await store.createPairingToken(60, new Date("2026-01-01T00:00:00Z"));
     const paired = await store.pair(pairing.token, "iPhone", new Date("2026-01-01T00:00:10Z"));
     const rotated = await store.rotate(paired.deviceId, new Date("2026-01-01T00:01:00Z"));
+    await expect(
+      store.confirmRotation(paired.deviceId, "not-the-rotation-id")
+    ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
     await expect(
       store.authenticate(paired.deviceToken, new Date("2026-01-01T00:02:00Z"))
     ).resolves.toMatchObject({ deviceId: paired.deviceId });
@@ -106,16 +109,6 @@ describe("token store", () => {
     await expect(
       store.authenticate(paired.deviceToken, new Date("2026-01-01T00:03:00Z"))
     ).rejects.toMatchObject({ code: "UNAUTHORIZED" });
-  });
-
-  it("rejects a confirmation whose rotationId does not match", async () => {
-    const { store } = await makeStore();
-    const pairing = await store.createPairingToken(60, new Date("2026-01-01T00:00:00Z"));
-    const paired = await store.pair(pairing.token, "iPhone", new Date("2026-01-01T00:00:10Z"));
-    await store.rotate(paired.deviceId, new Date("2026-01-01T00:01:00Z"));
-    await expect(
-      store.confirmRotation(paired.deviceId, "not-the-rotation-id")
-    ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
   });
 
   it("voids an unconfirmed rotation after restart, keeping the old token valid", async () => {

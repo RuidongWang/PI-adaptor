@@ -1,11 +1,52 @@
-import { appendFile, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import * as storage from "../src/util/json-file.js";
 import { EventJournal } from "../src/events/journal.js";
 
 describe("event journal", () => {
+  it("keeps the JSON value submitted for append when inputs and returned events are mutated", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pi-event-snapshot-"));
+    onTestFinished(() => rm(root, { recursive: true, force: true }));
+    const journal = new EventJournal(root);
+    await journal.load();
+    const after = journal.currentCursor();
+    const payload = { value: { text: "at submission" }, unset: undefined };
+    const work = journal.append("host", "test", payload);
+    payload.value.text = "caller changed the input";
+    const appended = await work;
+    expect(appended.payload).toStrictEqual({ value: { text: "at submission" } });
+    appended.payload.value = {};
+    journal.replay("host", undefined, after)[0]!.payload.value = {};
+    const path = join(root, "meta", "events.jsonl");
+    expect(journal.replay("host", undefined, after)).toEqual([JSON.parse(await readFile(path, "utf8"))]);
+  });
+
+  it("preserves the last safe sequence across rejected appends and restart", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pi-event-sequence-"));
+    onTestFinished(() => rm(root, { recursive: true, force: true }));
+    const journal = new EventJournal(root);
+    await journal.load();
+    const path = join(root, "meta", "events.jsonl");
+    const max = Number.MAX_SAFE_INTEGER;
+    await writeFile(path, JSON.stringify({ sequence: max - 1, kind: "test", scope: "host", payload: {} }) + "\n");
+    await journal.load();
+    const after = journal.currentCursor();
+    const last = await journal.append("host", "test", { final: true });
+    expect(last.sequence).toBe(max);
+    const committed = await readFile(path, "utf8");
+    for (let index = 0; index < 2; index++) {
+      await expect(journal.append("host", "test", {})).rejects.toMatchObject({ code: "INTERNAL", message: "event journal sequence exhausted" });
+    }
+    expect(await readFile(path, "utf8")).toBe(committed);
+    expect(journal.replay("host", undefined, after)).toEqual([last]);
+    const reopened = new EventJournal(root);
+    await reopened.load();
+    expect(reopened.currentCursor().sequence).toBe(max);
+    expect(reopened.replay("host", undefined, { epoch: reopened.epoch, sequence: max - 1 })).toEqual([last]);
+  });
+
   it("repairs only the active suffix and preserves a complete unterminated record", async () => {
     const root = await mkdtemp(join(tmpdir(), "pi-tail-"));
     const journal = new EventJournal(root);

@@ -181,11 +181,10 @@ function notifyInitialized(socket: WebSocket): void {
   socket.send(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} }));
 }
 
-async function initializeDirect(socket: WebSocket, id: number, protocolVersion: "2.0.0" = "2.0.0"): Promise<Frame> {
-  const initialized = await rpc(socket, id, "connection/initialize", { protocolVersion });
+async function initializeDirect(socket: WebSocket, id: number): Promise<void> {
+  const initialized = await rpc(socket, id, "connection/initialize", { protocolVersion: "2.0.0" });
   expect(initialized.error).toBeUndefined();
   notifyInitialized(socket);
-  return initialized;
 }
 
 function upgradeError(
@@ -435,7 +434,7 @@ describe("direct admission, frames, and shared revocation", () => {
   it("enforces R after upgrade with a structured error and rate-limited close", async () => {
     const fixture = await makeDirectFixture({ messageRateCount: 4, messageRateWindowMs: 1_000 });
     const socket = await connectDirect(fixture);
-    await initializeDirect(socket, 10, "2.0.0");
+    await initializeDirect(socket, 10);
     await rpc(socket, 1, "connection/ping");
     await rpc(socket, 2, "connection/ping");
     const closed = new Promise<{ code: number; reason: string }>((resolve) => {
@@ -459,7 +458,7 @@ describe("direct admission, frames, and shared revocation", () => {
     });
     const socket = await connectDirect(fixture);
     try {
-      await initializeDirect(socket, 1, "2.0.0");
+      await initializeDirect(socket, 1);
       const digest = createHash("sha256");
       let offset = 0;
       let request = 2;
@@ -495,7 +494,7 @@ describe("direct admission, frames, and shared revocation", () => {
     await fixture.service.meta.updateSession(sessionId, { nativePath: file });
     const socket = await connectDirect(fixture);
     try {
-      await initializeDirect(socket, 1, "2.0.0");
+      await initializeDirect(socket, 1);
       const digest = createHash("sha256");
       let request = 2;
       for (let offset = 0; offset < totalBytes;) {
@@ -536,7 +535,7 @@ describe("direct admission, frames, and shared revocation", () => {
     expect(response).toContain("authentication_timeout");
     expect(response).not.toContain("1008");
     const recovered = await connectDirect(fixture);
-    await initializeDirect(recovered, 1, "2.0.0");
+    await initializeDirect(recovered, 1);
     await closeSocket(recovered);
   });
 
@@ -613,7 +612,7 @@ describe("direct admission, frames, and shared revocation", () => {
     await expect(startDirectWebSocketServer(fixture.service, fixture.config.direct, fixture.registry)).rejects.toThrow(/EADDRINUSE/);
     expect(fixture.server.port).toBe(fixture.config.direct.port);
     const socket = await connectDirect(fixture);
-    await initializeDirect(socket, 10, "2.0.0");
+    await initializeDirect(socket, 10);
     expect((await rpc(socket, 1, "connection/ping")).result.hostId).toBe(fixture.service.hostId);
     await closeSocket(socket);
   });
@@ -629,7 +628,7 @@ describe("direct admission, frames, and shared revocation", () => {
       socket.once("error", reject);
     });
     const direct = await connectDirect(fixture);
-    await initializeDirect(direct, 20, "2.0.0");
+    await initializeDirect(direct, 20);
     await rpc(loop, 1, "events/subscribe", { scope: "host" });
     await rpc(direct, 2, "events/subscribe", { scope: "host" });
     const loopClosed = new Promise<{ code: number; reason: string }>((resolve) => {
@@ -680,7 +679,7 @@ describe("direct handshake and credential lifecycle", () => {
   it("closes method-level unauthorized sockets and synchronously releases their subscriptions", async () => {
     const fixture = await makeDirectFixture();
     const socket = await connectDirect(fixture);
-    await initializeDirect(socket, 1, "2.0.0");
+    await initializeDirect(socket, 1);
     await rpc(socket, 2, "events/subscribe", { scope: "host" });
     await fixture.service.tokens.revoke(fixture.device.deviceId);
     const closed = new Promise<{ code: number; reason: string }>((resolve) => {
@@ -699,7 +698,7 @@ describe("direct handshake and credential lifecycle", () => {
   it("makes registry unsubscribe and repeated release idempotent without closing the socket", async () => {
     const fixture = await makeDirectFixture();
     const socket = await connectDirect(fixture);
-    await initializeDirect(socket, 1, "2.0.0");
+    await initializeDirect(socket, 1);
     const subscribed = await rpc(socket, 2, "events/subscribe", { scope: "host" });
     const id = subscribed.result.subscriptionId as string;
     expect((fixture.service as any).subscriptions.size).toBe(1);
@@ -718,8 +717,8 @@ describe("direct handshake and credential lifecycle", () => {
     const fixture = await makeDirectFixture();
     const owner = await connectDirect(fixture);
     const other = await connectDirect(fixture);
-    await initializeDirect(owner, 1, "2.0.0");
-    await initializeDirect(other, 2, "2.0.0");
+    await initializeDirect(owner, 1);
+    await initializeDirect(other, 2);
     const subscribed = await rpc(owner, 3, "events/subscribe", { scope: "host" });
     const subscriptionId = subscribed.result.subscriptionId as string;
     const ownerEntry = [...(fixture.registry as any).bySocket.values()]
@@ -738,7 +737,7 @@ describe("direct handshake and credential lifecycle", () => {
       expect((fixture.service as any).subscriptions.has(subscriptionId)).toBe(false);
     });
     const reopened = await connectDirect(fixture);
-    await initializeDirect(reopened, 20, "2.0.0");
+    await initializeDirect(reopened, 20);
     const second = await rpc(reopened, 21, "events/subscribe", { scope: "host" });
     const secondId = second.result.subscriptionId as string;
     expect((await rpc(reopened, 22, "events/unsubscribe", { subscriptionId: secondId })).result.unsubscribed).toBe(true);
@@ -751,7 +750,7 @@ describe("direct handshake and credential lifecycle", () => {
   it("closes only the previous credential generation across listeners after rotation confirmation", async () => {
     const fixture = await makeDirectFixture();
     const oldDirect = await connectDirect(fixture);
-    await initializeDirect(oldDirect, 1, "2.0.0");
+    await initializeDirect(oldDirect, 1);
     await rpc(oldDirect, 2, "events/subscribe", { scope: "host" });
     const loopback = await startWebSocketServer(fixture.service, 0, fixture.registry);
     onTestFinished(() => loopback.close());
@@ -765,7 +764,7 @@ describe("direct handshake and credential lifecycle", () => {
     await rpc(oldLoop, 3, "events/subscribe", { scope: "host" });
     const rotated = await fixture.service.tokens.rotate(fixture.device.deviceId);
     const newDirect = await connectDirect(fixture, V2, rotated.deviceToken);
-    await initializeDirect(newDirect, 4, "2.0.0");
+    await initializeDirect(newDirect, 4);
     const newSubscription = await rpc(newDirect, 5, "events/subscribe", { scope: "host" });
     const oldEvents: Frame[] = [];
     oldDirect.on("message", (raw) => {

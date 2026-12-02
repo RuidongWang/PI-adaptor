@@ -201,16 +201,15 @@ export class EventJournal {
     payload: Record<string, unknown>,
     extra: Partial<HostEvent> = {}
   ): Promise<HostEvent> {
+    const snapshot = JSON.parse(JSON.stringify({ ...extra, scope, kind, payload })) as HostEvent;
     return this.writes.run(async () => {
-      await this.rollbackAppend();
       const nextSequence = this.sequence + 1;
+      if (!Number.isSafeInteger(nextSequence)) throw new HostError("INTERNAL", "event journal sequence exhausted");
+      await this.rollbackAppend();
       const event: HostEvent = {
-        scope,
-        kind,
+        ...snapshot,
         epoch: this.epoch,
-        sequence: nextSequence,
-        payload,
-        ...extra
+        sequence: nextSequence
       };
       const line = `${JSON.stringify(event)}\n`;
       const lineBytes = Buffer.byteLength(line, "utf8");
@@ -232,13 +231,16 @@ export class EventJournal {
       this.events.push(event);
       if (transition) this.unconfirmedTransitions.add(transition);
       this.trim();
-      return event;
+      return structuredClone(event);
     });
   }
 
   replay(scope: "host" | "session", sessionId: string | undefined, after: Cursor | null): HostEvent[] {
-    if (!after) return [];
+    if (after == null) return [];
     if (after.epoch !== this.epoch) throw new HostError("CURSOR_EXPIRED", "event epoch changed");
+    if (!Number.isSafeInteger(after.sequence) || after.sequence < 0 || after.sequence > this.sequence) {
+      throw new HostError("CURSOR_EXPIRED", "event cursor is outside the journal range");
+    }
     // A cursor below the retention watermark means events that satisfy this
     // subscription were already evicted; the surviving suffix is incomplete.
     if (scope === "host") {
@@ -257,7 +259,7 @@ export class EventJournal {
     if (start < 0) return [];
     return this.events.slice(start).filter(
       (event) => event.scope === scope && (scope === "host" || event.sessionId === sessionId)
-    );
+    ).map(event => structuredClone(event));
   }
 
   currentCursor(): Cursor {

@@ -90,194 +90,145 @@ function discover(
   );
 }
 
-function expectError(code: string, reason?: string) {
-  return expect.objectContaining({
-    code,
-    numericCode: expect.any(Number),
-    ...(reason === undefined ? {} : { data: expect.objectContaining({ code, reason }) })
-  });
-}
-
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
 describe("provider model discovery URL policy", () => {
-  it.each([
-    ["https://provider.unit", "/models"],
-    ["https://provider.unit/v1", "/v1/models"],
-    ["https://provider.unit/v1/", "/v1/models"],
-    ["https://provider.unit/v1////", "/v1/models"],
-    ["https://provider.unit/v1/chat/completions", "/v1/models"],
-    ["https://provider.unit/v1/chat/completions/", "/v1/models"],
-    ["https://provider.unit/v1/chat/completions///", "/v1/models"],
-    ["https://provider.unit/v1/responses", "/v1/models"],
-    ["https://provider.unit/v1/messages", "/v1/models"],
-    ["https://provider.unit/v1/models", "/v1/models"],
-    ["https://provider.unit/v1/models/", "/v1/models"]
-  ])("normalizes %s to the models endpoint", async (baseUrl, expectedPath) => {
-    const harness = makeHarness();
-    await discover(harness, baseUrl);
-    expect(harness.requests).toHaveLength(1);
-    expect(harness.requests[0]?.path).toBe(expectedPath);
+  it("normalizes public provider URLs and omits Authorization when no key is supplied", async () => {
+    for (const [path, expectedPath] of [
+      ["", "/models"],
+      ["/v1", "/v1/models"],
+      ["/v1/", "/v1/models"],
+      ["/v1////", "/v1/models"],
+      ["/v1/chat/completions", "/v1/models"],
+      ["/v1/chat/completions/", "/v1/models"],
+      ["/v1/chat/completions///", "/v1/models"],
+      ["/v1/responses", "/v1/models"],
+      ["/v1/messages", "/v1/models"],
+      ["/v1/models", "/v1/models"],
+      ["/v1/models/", "/v1/models"]
+    ] as const) {
+      const baseUrl = `https://provider.unit${path}`;
+      const harness = makeHarness();
+      await expect.soft(discover(harness, baseUrl), baseUrl).resolves.toMatchObject({ models: expect.any(Array) });
+      expect.soft(harness.connect, baseUrl).toHaveBeenCalledTimes(1);
+      expect.soft(harness.requests, baseUrl).toHaveLength(1);
+      expect.soft(harness.requests[0]?.path, baseUrl).toBe(expectedPath);
+      expect.soft(harness.requests[0]?.headers, baseUrl).not.toHaveProperty("Authorization");
+    }
   });
 
-  it.each([
-    ["http://provider.unit/v1", "scheme"],
-    ["https://user:pass@provider.unit/v1", "userinfo"],
-    ["https://provider.unit/v1?key=value", "query"],
-    ["https://provider.unit/v1?", "query"],
-    ["https://provider.unit/v1#fragment", "fragment"],
-    ["https://provider.unit/v1#", "fragment"],
-    [" https://provider.unit/v1", "whitespace"],
-    ["https://provider.unit/v 1", "whitespace"],
-    ["https://provider.unit/v1\n", "whitespace"],
-    ["https://provider.unit:0/v1", "port"],
-    ["https://provider.unit:65536/v1", "invalid_url"]
-  ])("rejects %s before DNS", async (baseUrl, reason) => {
-    const harness = makeHarness();
-    await expect(discover(harness, baseUrl)).rejects.toMatchObject({
-      code: "INVALID_ARGUMENT",
-      numericCode: -32004,
-      data: expect.objectContaining({ reason })
-    });
-    expect(harness.lookup).not.toHaveBeenCalled();
-    expect(harness.connect).not.toHaveBeenCalled();
+  it("rejects invalid URL syntax before DNS", async () => {
+    for (const [baseUrl, reason] of [
+      ["http://provider.unit/v1", "scheme"],
+      ["https://user:pass@provider.unit/v1", "userinfo"],
+      ["https://provider.unit/v1?key=value", "query"],
+      ["https://provider.unit/v1?", "query"],
+      ["https://provider.unit/v1#fragment", "fragment"],
+      ["https://provider.unit/v1#", "fragment"],
+      [" https://provider.unit/v1", "whitespace"],
+      ["https://provider.unit/v 1", "whitespace"],
+      ["https://provider.unit/v1\n", "whitespace"],
+      ["https://provider.unit:0/v1", "port"],
+      ["https://provider.unit:65536/v1", "invalid_url"]
+    ] as const) {
+      const label = JSON.stringify(baseUrl);
+      const harness = makeHarness();
+      await expect.soft(discover(harness, baseUrl), label).rejects.toMatchObject({
+        code: "INVALID_ARGUMENT",
+        numericCode: -32004,
+        data: expect.objectContaining({ reason })
+      });
+      expect.soft(harness.lookup, label).not.toHaveBeenCalled();
+      expect.soft(harness.connect, label).not.toHaveBeenCalled();
+    }
   });
 
-  it.each([
-    "https://2130706433/v1",
-    "https://0177.0.0.1/v1",
-    "https://0x7f000001/v1",
-    "https://0x7f.0.0.1/v1",
-    "https://127.1/v1",
-    "https://0x08080808/v1",
-    "https://134744072/v1"
-  ])("rejects non-canonical IPv4 expression %s", async (baseUrl) => {
-    const harness = makeHarness();
-    await expect(discover(harness, baseUrl)).rejects.toMatchObject({
-      code: "INVALID_ARGUMENT",
-      data: expect.objectContaining({ reason: "hostname" })
-    });
-    expect(harness.connect).not.toHaveBeenCalled();
+  it("rejects non-canonical IPv4 hostnames before connecting", async () => {
+    for (const host of ["2130706433", "0177.0.0.1", "0x7f000001", "0x7f.0.0.1", "127.1", "0x08080808", "134744072"]) {
+      const harness = makeHarness();
+      await expect.soft(discover(harness, `https://${host}/v1`), host).rejects.toMatchObject({
+        code: "INVALID_ARGUMENT",
+        data: expect.objectContaining({ reason: "hostname" })
+      });
+      expect.soft(harness.connect, host).not.toHaveBeenCalled();
+    }
   });
 
-  it.each([
-    "https://printer.local/v1",
-    "https://metadata.google.internal/v1",
-    "https://metadata.azure.internal/v1"
-  ])("rejects local or metadata hostname %s before DNS", async (baseUrl) => {
-    const harness = makeHarness();
-    await expect(discover(harness, baseUrl)).rejects.toMatchObject({
-      code: "ENDPOINT_REJECTED",
-      numericCode: -32027,
-      data: expect.objectContaining({ reason: "private_address" })
-    });
-    expect(harness.lookup).not.toHaveBeenCalled();
+  it("rejects local or metadata hostnames before DNS", async () => {
+    for (const host of ["printer.local", "metadata.google.internal", "metadata.azure.internal"]) {
+      const harness = makeHarness();
+      await expect.soft(discover(harness, `https://${host}/v1`), host).rejects.toMatchObject({
+        code: "ENDPOINT_REJECTED",
+        numericCode: -32027,
+        data: expect.objectContaining({ reason: "private_address" })
+      });
+      expect.soft(harness.lookup, host).not.toHaveBeenCalled();
+    }
   });
 
-  it.each([
-    "https://localhost/v1",
-    "https://foo.localhost/v1",
-    "http://localhost:8080/v1",
-    "http://127.0.0.1:8080/v1"
-  ])("allows loopback gateway %s without DNS", async (baseUrl) => {
-    const harness = makeHarness({ addresses: ["127.0.0.1"] });
-    await expect(discover(harness, baseUrl)).resolves.toMatchObject({ models: expect.any(Array) });
-    expect(harness.connect).toHaveBeenCalledTimes(1);
+  it("allows loopback gateways over HTTP and HTTPS", async () => {
+    for (const baseUrl of [
+      "https://localhost/v1", "https://foo.localhost/v1", "http://localhost:8080/v1", "http://127.0.0.1:8080/v1"
+    ]) {
+      const harness = makeHarness({ addresses: ["127.0.0.1"] });
+      await expect.soft(discover(harness, baseUrl), baseUrl).resolves.toMatchObject({ models: expect.any(Array) });
+      expect.soft(harness.connect, baseUrl).toHaveBeenCalledTimes(1);
+    }
   });
 
-  it("validates temporary keys without copying them into errors", async () => {
-    const secret = `sk-not-for-logs-${"x".repeat(16_400)}`;
+  it("rejects oversized and multiline temporary keys before connecting", async () => {
     const harness = makeHarness();
-    await expect(discover(harness, undefined, secret)).rejects.toMatchObject({
-      code: "INVALID_ARGUMENT",
-      data: expect.objectContaining({ reason: "api_key" })
-    });
-    await expect(discover(harness, undefined, "bad\r\nInjected: yes")).rejects.toMatchObject({
-      code: "INVALID_ARGUMENT",
-      data: expect.objectContaining({ reason: "api_key" })
-    });
+    const invalidKeys = { oversized: `sk-not-for-logs-${"x".repeat(16_400)}`, multiline: "bad\r\nInjected: yes" };
+    for (const [label, key] of Object.entries(invalidKeys)) {
+      await expect.soft(discover(harness, undefined, key), label).rejects.toMatchObject({
+        code: "INVALID_ARGUMENT",
+        data: expect.objectContaining({ reason: "api_key" })
+      });
+    }
     expect(harness.connect).not.toHaveBeenCalled();
   });
 });
 
 describe("provider model discovery address policy and DNS pinning", () => {
-  it.each([
-    "0.0.0.0",
-    "0.1.2.3",
-    "10.0.0.1",
-    "100.64.0.1",
-    "100.127.255.254",
-    "100.100.100.200",
-    "169.254.169.254",
-    "172.16.0.1",
-    "172.31.255.254",
-    "192.0.0.1",
-    "192.0.2.10",
-    "192.31.196.1",
-    "192.52.193.1",
-    "192.88.99.1",
-    "192.168.1.1",
-    "192.175.48.1",
-    "198.18.0.1",
-    "198.19.255.254",
-    "198.51.100.10",
-    "203.0.113.10",
-    "224.0.0.1",
-    "239.255.255.255",
-    "240.0.0.1",
-    "255.255.255.255",
-    "::",
-    "::8.8.8.8",
-    "::ffff:8.8.8.8",
-    "::ffff:0:8.8.8.8",
-    "64:ff9b::808:808",
-    "64:ff9b:1::1",
-    "100::1",
-    "2001::1",
-    "2001:2::1",
-    "2001:10::1",
-    "2001:20::1",
-    "2001:30::1",
-    "2001:db8::1",
-    "2002::1",
-    "fc00::1",
-    "fdff::1",
-    "fe80::1",
-    "febf::1",
-    "fec0::1",
-    "ff02::1",
-    "3fff::1",
-    "5f00::1"
-  ])("rejects non-public, special, mapped, or transition address %s", async (address) => {
-    const harness = makeHarness({ addresses: [address] });
-    await expect(discover(harness)).rejects.toMatchObject({
-      code: "ENDPOINT_REJECTED",
-      numericCode: -32027,
-      data: expect.objectContaining({ reason: "private_address" })
+  const blockedAddresses = {
+    IPv4: [
+      "0.0.0.0", "0.1.2.3", "100.64.0.1", "100.127.255.254", "100.100.100.200", "169.254.169.254",
+      "172.16.0.1", "172.31.255.254", "192.0.0.1", "192.0.2.10", "192.31.196.1", "192.52.193.1", "192.88.99.1",
+      "192.168.1.1", "192.175.48.1", "198.18.0.1", "198.19.255.254", "198.51.100.10", "203.0.113.10", "224.0.0.1",
+      "239.255.255.255", "240.0.0.1", "255.255.255.255"
+    ],
+    IPv6: [
+      "::", "::8.8.8.8", "::ffff:8.8.8.8", "::ffff:0:8.8.8.8", "64:ff9b::808:808", "64:ff9b:1::1", "100::1",
+      "2001::1", "2001:2::1", "2001:10::1", "2001:20::1", "2001:30::1", "2001:db8::1", "2002::1", "fc00::1", "fdff::1",
+      "fe80::1", "febf::1", "fec0::1", "ff02::1", "3fff::1", "5f00::1"
+    ]
+  };
+  for (const [family, addresses] of Object.entries(blockedAddresses)) {
+    it(`rejects non-public, special, mapped or transition ${family} addresses`, async () => {
+      for (const address of addresses) {
+        const harness = makeHarness({ addresses: [address] });
+        await expect.soft(discover(harness), address).rejects.toMatchObject({
+          code: "ENDPOINT_REJECTED",
+          numericCode: -32027,
+          data: expect.objectContaining({ reason: "private_address" })
+        });
+        expect.soft(harness.connect, address).not.toHaveBeenCalled();
+      }
     });
-    expect(harness.connect).not.toHaveBeenCalled();
-  });
+  }
 
-  it.each([
-    "8.8.8.8",
-    "100.32.0.1",
-    "100.128.0.1",
-    "172.15.0.1",
-    "172.32.0.1",
-    "192.0.1.1",
-    "192.0.3.1",
-    "198.17.0.1",
-    "198.20.0.1",
-    "203.0.112.1",
-    "2001:4860:4860::8888",
-    "2606:4700:4700::1111"
-  ])("allows public unicast address %s", async (address) => {
-    const harness = makeHarness({ addresses: [address] });
-    await expect(discover(harness)).resolves.toMatchObject({ models: expect.any(Array) });
-    expect(harness.connect).toHaveBeenCalledTimes(1);
+  it("allows public unicast addresses near reserved IPv4 ranges and public IPv6 addresses", async () => {
+    for (const address of [
+      "100.32.0.1", "100.128.0.1", "172.15.0.1", "172.32.0.1", "192.0.1.1", "192.0.3.1",
+      "198.17.0.1", "198.20.0.1", "203.0.112.1", "2001:4860:4860::8888", "2606:4700:4700::1111"
+    ]) {
+      const harness = makeHarness({ addresses: [address] });
+      await expect.soft(discover(harness), address).resolves.toMatchObject({ models: expect.any(Array) });
+      expect.soft(harness.connect, address).toHaveBeenCalledTimes(1);
+    }
   });
 
   it("rejects the entire request when any DNS candidate is private", async () => {
@@ -288,7 +239,11 @@ describe("provider model discovery address policy and DNS pinning", () => {
 
   it("allows a private mock only through the separate explicit test-only allowlist", async () => {
     const blocked = makeHarness({ addresses: ["10.0.0.1"] });
-    await expect(discover(blocked)).rejects.toMatchObject({ code: "ENDPOINT_REJECTED" });
+    await expect(discover(blocked)).rejects.toMatchObject({
+      code: "ENDPOINT_REJECTED",
+      numericCode: -32027,
+      data: expect.objectContaining({ reason: "private_address" })
+    });
     expect(blocked.connect).not.toHaveBeenCalled();
 
     const allowed = makeHarness({ addresses: ["10.0.0.1"], allowPrivateHosts: ["provider.unit"] });
@@ -465,49 +420,47 @@ describe("provider model discovery HTTPS request", () => {
     }
   });
 
-  it("omits Authorization for a saved provider with authKind none", async () => {
-    const harness = makeHarness();
-    await discover(harness);
-    expect(harness.requests[0]?.headers).not.toHaveProperty("Authorization");
+  it("rejects every redirect status without following it", async () => {
+    for (const statusCode of [300, 301, 302, 303, 307, 308]) {
+      const label = `HTTP ${statusCode}`;
+      const harness = makeHarness({
+        statusCode,
+        headers: { location: "https://provider.unit/v1/other" },
+        body: "redirect body must not be copied"
+      });
+      await expect.soft(discover(harness), label).rejects.toMatchObject({
+        code: "REDIRECT_FORBIDDEN",
+        numericCode: -32031,
+        message: "upstream redirects are forbidden"
+      });
+      expect.soft(harness.connect, label).toHaveBeenCalledTimes(1);
+    }
   });
 
-  it.each([300, 301, 302, 303, 307, 308])("rejects every redirect status %s without following it", async (statusCode) => {
-    const harness = makeHarness({
-      statusCode,
-      headers: { location: "https://provider.unit/v1/other" },
-      body: "redirect body must not be copied"
-    });
-    await expect(discover(harness)).rejects.toMatchObject({
-      code: "REDIRECT_FORBIDDEN",
-      numericCode: -32031,
-      message: "upstream redirects are forbidden"
-    });
-    expect(harness.connect).toHaveBeenCalledTimes(1);
-  });
-
-  it.each([401, 402, 403, 404, 408, 409, 429, 500, 503])("preserves upstream HTTP %d as a provider error", async (statusCode) => {
-    const harness = makeHarness({ statusCode, body: "sensitive upstream response" });
-    await expect(discover(harness)).rejects.toMatchObject({
-      code: "UPSTREAM_UNAVAILABLE",
-      numericCode: -32029,
-      message: "upstream HTTP request failed",
-      data: { code: "UPSTREAM_UNAVAILABLE", reason: "upstream_http", upstreamStatus: statusCode }
-    });
+  it("preserves upstream HTTP failures as provider errors", async () => {
+    for (const statusCode of [401, 402, 403, 404, 408, 409, 429, 500, 503]) {
+      const harness = makeHarness({ statusCode, body: "sensitive upstream response" });
+      await expect.soft(discover(harness), `HTTP ${statusCode}`).rejects.toMatchObject({
+        code: "UPSTREAM_UNAVAILABLE",
+        numericCode: -32029,
+        message: "upstream HTTP request failed",
+        data: { code: "UPSTREAM_UNAVAILABLE", reason: "upstream_http", upstreamStatus: statusCode }
+      });
+    }
   });
 
   it("classifies refused and TLS connection failures with fixed messages", async () => {
-    const refused = makeHarness({ connectError: Object.assign(new Error("private detail"), { code: "ECONNREFUSED" }) });
-    await expect(discover(refused)).rejects.toMatchObject({
-      code: "UPSTREAM_UNAVAILABLE",
-      message: "upstream connection refused",
-      data: expect.objectContaining({ reason: "refused" })
-    });
-    const tls = makeHarness({ connectError: Object.assign(new Error("certificate detail"), { code: "CERT_ALTNAME_INVALID" }) });
-    await expect(discover(tls)).rejects.toMatchObject({
-      code: "UPSTREAM_UNAVAILABLE",
-      message: "upstream TLS connection failed",
-      data: expect.objectContaining({ reason: "tls" })
-    });
+    for (const [code, detail, reason, message] of [
+      ["ECONNREFUSED", "private detail", "refused", "upstream connection refused"],
+      ["CERT_ALTNAME_INVALID", "certificate detail", "tls", "upstream TLS connection failed"]
+    ] as const) {
+      const harness = makeHarness({ connectError: Object.assign(new Error(detail), { code }) });
+      await expect.soft(discover(harness), code).rejects.toMatchObject({
+        code: "UPSTREAM_UNAVAILABLE",
+        message,
+        data: expect.objectContaining({ reason })
+      });
+    }
   });
 
   it("uses one 7 second deadline across DNS and connection, and aborts the active operation", async () => {
@@ -538,38 +491,34 @@ describe("provider model discovery HTTPS request", () => {
 });
 
 describe("provider model discovery response limits and errors", () => {
-  it("accepts exactly 2 MiB", async () => {
+  it("accepts exactly 2 MiB and aborts at the next byte", async () => {
     const prefix = Buffer.from(JSON.stringify({ data: [{ id: "exact-limit" }] }));
     const body = Buffer.concat([prefix, Buffer.alloc(PROVIDER_DISCOVERY_MAX_BYTES - prefix.length, 0x20)]);
     expect(body).toHaveLength(2_097_152);
     const harness = makeHarness({ body });
-    await expect(discover(harness)).resolves.toMatchObject({ models: [{ id: "exact-limit" }] });
-  });
+    await expect.soft(discover(harness), "exact limit").resolves.toMatchObject({ models: [{ id: "exact-limit" }] });
 
-  it("aborts at byte 2 MiB + 1 and returns no partial models", async () => {
-    const body = Buffer.alloc(PROVIDER_DISCOVERY_MAX_BYTES + 1, 0x20);
-    const harness = makeHarness({ body });
-    await expect(discover(harness)).rejects.toMatchObject({
+    const oversized = makeHarness({ body: Buffer.alloc(PROVIDER_DISCOVERY_MAX_BYTES + 1, 0x20) });
+    await expect(discover(oversized)).rejects.toMatchObject({
       code: "PAYLOAD_TOO_LARGE",
       numericCode: -32010,
       data: { code: "PAYLOAD_TOO_LARGE", maxBytes: 2_097_152 }
     });
-    expect(harness.responses[0]?.close).toHaveBeenCalled();
+    expect(oversized.responses[0]?.close).toHaveBeenCalled();
   });
 
   it("rejects an excessive Content-Length before streaming the body", async () => {
     let iterated = false;
-    const harness = makeHarness({ headers: { "content-length": "2097153" } });
+    const harness = makeHarness();
     const response = makeResponse({ headers: { "content-length": "2097153" } });
     response.body = Readable.from((async function* () {
       iterated = true;
       yield Buffer.from("{}");
     })());
-    harness.connect = vi.fn(async (_options, validateRemoteAddress) => {
+    harness.testOnly.connect = async (_options, validateRemoteAddress) => {
       validateRemoteAddress("8.8.8.8");
       return { remoteAddress: "8.8.8.8", request: async () => response, close: vi.fn() };
-    });
-    harness.testOnly.connect = harness.connect;
+    };
     await expect(discover(harness)).rejects.toMatchObject({ code: "PAYLOAD_TOO_LARGE" });
     expect(iterated).toBe(false);
     expect(response.close).toHaveBeenCalled();
@@ -587,13 +536,15 @@ describe("provider model discovery response limits and errors", () => {
     await expect(discover(harness)).rejects.toMatchObject({ code: "PAYLOAD_TOO_LARGE" });
   });
 
-  it.each(["not json", "{\"", "{} trailing"])("rejects malformed JSON %s", async (body) => {
-    const harness = makeHarness({ body });
-    await expect(discover(harness)).rejects.toMatchObject({
-      code: "UPSTREAM_RESPONSE_INVALID",
-      numericCode: -32030,
-      data: expect.objectContaining({ reason: "invalid_json" })
-    });
+  it("rejects malformed JSON", async () => {
+    for (const body of ["not json", "{\"", "{} trailing"]) {
+      const harness = makeHarness({ body });
+      await expect.soft(discover(harness), JSON.stringify(body)).rejects.toMatchObject({
+        code: "UPSTREAM_RESPONSE_INVALID",
+        numericCode: -32030,
+        data: expect.objectContaining({ reason: "invalid_json" })
+      });
+    }
   });
 
   it("rejects invalid UTF-8 as invalid JSON", async () => {
@@ -604,25 +555,31 @@ describe("provider model discovery response limits and errors", () => {
     });
   });
 
-  it.each([null, {}, { data: {} }, { models: "no" }, "text", 42])("rejects invalid schema %j", async (value) => {
-    const harness = makeHarness({ body: JSON.stringify(value) });
-    await expect(discover(harness)).rejects.toMatchObject({
-      code: "UPSTREAM_RESPONSE_INVALID",
-      data: expect.objectContaining({ reason: "schema" })
-    });
+  it("rejects invalid model response schemas", async () => {
+    for (const value of [null, {}, { data: {} }, { models: "no" }, "text", 42]) {
+      const body = JSON.stringify(value);
+      const harness = makeHarness({ body });
+      await expect.soft(discover(harness), body).rejects.toMatchObject({
+        code: "UPSTREAM_RESPONSE_INVALID",
+        data: expect.objectContaining({ reason: "schema" })
+      });
+    }
   });
 
-  it.each([
-    { data: [] },
-    { models: [] },
-    [],
-    { data: [null, 1, {}, { id: "" }, { id: "models/" }, { id: 42 }] }
-  ])("rejects an empty valid-model result for %j", async (value) => {
-    const harness = makeHarness({ body: JSON.stringify(value) });
-    await expect(discover(harness)).rejects.toMatchObject({
-      code: "UPSTREAM_RESPONSE_INVALID",
-      data: expect.objectContaining({ reason: "empty_list" })
-    });
+  it("rejects each envelope whose model list is empty or entirely invalid", async () => {
+    for (const value of [
+      { data: [] },
+      { models: [] },
+      [],
+      { data: [null, 1, {}, { id: "" }, { id: "models/" }, { id: 42 }] }
+    ]) {
+      const body = JSON.stringify(value);
+      const harness = makeHarness({ body });
+      await expect.soft(discover(harness), body).rejects.toMatchObject({
+        code: "UPSTREAM_RESPONSE_INVALID",
+        data: expect.objectContaining({ reason: "empty_list" })
+      });
+    }
   });
 
   it("never includes an API key, upstream body, endpoint, or remoteIP in results/errors/logs", async () => {

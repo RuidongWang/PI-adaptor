@@ -3,16 +3,13 @@ import { PROVIDER_APIS, isSupportedProviderProtocol, providerApi } from "../src/
 import { fallbackSessionTitle, sanitizeSessionTitle } from "../src/server/host-service.js";
 
 describe("provider protocol mapping", () => {
-  it("covers exactly the four supported wire protocols", () => {
+  it("maps exactly the four supported wire protocols to themselves and defaults to chat completions", () => {
     expect([...PROVIDER_APIS]).toEqual([
       "openai-completions",
       "openai-responses",
       "anthropic-messages",
       "google-generative-ai"
     ]);
-  });
-
-  it("maps every supported protocol to itself and falls back to chat completions", () => {
     for (const api of PROVIDER_APIS) {
       expect(providerApi(api)).toBe(api);
       expect(isSupportedProviderProtocol(api)).toBe(true);
@@ -25,14 +22,11 @@ describe("provider protocol mapping", () => {
 });
 
 describe("session title generation helpers", () => {
-  it("strips quotes, punctuation, and whitespace", () => {
+  it("strips quotes, punctuation and whitespace, and caps long titles", () => {
     expect(sanitizeSessionTitle('  “修复登录超时。”\n')).toBe("修复登录超时");
     expect(sanitizeSessionTitle("Fix   the   login\nflow")).toBe("Fix the login flow");
     expect(sanitizeSessionTitle("   ")).toBeUndefined();
     expect(sanitizeSessionTitle(undefined)).toBeUndefined();
-  });
-
-  it("caps long titles", () => {
     const title = sanitizeSessionTitle("a".repeat(80));
     expect(title?.endsWith("…")).toBe(true);
     expect(title?.length).toBe(41);

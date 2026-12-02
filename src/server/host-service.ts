@@ -142,7 +142,7 @@ export class HostService {
     this.idempotency = new IdempotencyStore(config.dataDir);
     this.turnStore = new TurnStore(config.dataDir);
     this.extensions = new ExtensionRegistry(config.extensions);
-    this.extensionSnapshots = new ExtensionSnapshotStore(config.dataDir);
+    this.extensionSnapshots = new ExtensionSnapshotStore(config.dataDir, (sessionId, version) => this.meta.isExtensionDeletionPending(sessionId, version));
     this.hostId = config.hostId || uuid();
 
     this.turnCoordinator = new TurnCoordinator({
@@ -377,6 +377,9 @@ export class HostService {
           const branch = async (recoverOnly = false) => ({ session: this.sessionService.summarize(await this.sessionService.branchSession(params, id, recoverOnly)) });
           return this.idempotency.run(key, method, digest, branch, auth.device.deviceId, undefined, () => branch(true));
         }
+        const recover = method === "session/delete" ? () => this.sessionService.deleteSession(params)
+          : method === "project/delete" ? () => this.sessionService.deleteProject(params, true)
+          : undefined;
         return this.idempotency.run(
           key,
           method,
@@ -384,7 +387,8 @@ export class HostService {
           () => this.dispatch(method, params, auth, effects),
           auth.device.deviceId,
           undefined,
-          method === "session/delete" ? () => this.sessionService.deleteSession(params) : undefined
+          recover,
+          method === "attachment/complete" ? () => this.validateAttachmentReceipt(params) : undefined
         );
       }
     }
@@ -438,10 +442,7 @@ export class HostService {
         return { project: await this.meta.updateProject(str(params.projectId, "projectId"), changes) };
       }
       case "project/delete":
-        return this.sessionService.deleteProject(
-          str(params.projectId, "projectId"),
-          str(params.confirmProjectId, "confirmProjectId")
-        );
+        return this.sessionService.deleteProject(params);
       case "session/list":
         return this.sessionService.listSessions(typeof params.includeArchived === "boolean" ? params.includeArchived : true);
       case "session/search":
@@ -693,9 +694,9 @@ export class HostService {
   private subscribe(params: Record<string, unknown>) {
     const scope = params.scope === "host" ? "host" : "session";
     const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
-    const after = params.after as Cursor | undefined;
+    const after = (params.after ?? null) as Cursor | null;
     const starting = this.journal.currentCursor();
-    const replay = after ? this.journal.replay(scope, sessionId, after) : [];
+    const replay = this.journal.replay(scope, sessionId, after);
     const id = uuid();
     this.subscriptions.set(id, { id, scope, sessionId, buffer: [], bufferedBytes: 0 });
     return { subscriptionId: id, starting, replayComplete: true, replay };
@@ -752,5 +753,16 @@ export class HostService {
       chunkSize: 512 * 1024,
       expiresAt: record.expiresAt
     };
+  }
+
+  private async validateAttachmentReceipt(params: Record<string, unknown>): Promise<void> {
+    try {
+      await this.blobs.verifyCompleted(str(params.attachmentId, "attachmentId"), str(params.sha256, "sha256"));
+    } catch (error) {
+      if (error instanceof HostError && (error.code === "NOT_FOUND" || error.code === "ATTACHMENT_INVALID")) {
+        throw new HostError("CONFLICT", "completed attachment is no longer available with the original checksum");
+      }
+      throw error;
+    }
   }
 }

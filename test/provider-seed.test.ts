@@ -25,19 +25,16 @@ const ENTRY = {
 };
 
 describe("provider seed", () => {
-  it("accepts an object with a providers array and fills model defaults", () => {
+  it("normalizes wrapped and bare provider arrays to the same entries with model defaults", () => {
     const entries = parseProviderSeed({ providers: [ENTRY] });
     expect(entries).toHaveLength(1);
+    expect(parseProviderSeed([ENTRY])).toEqual(entries);
     const entry = entries[0]!;
     const model = entry.models[0]!;
     expect(entry.vendorKey).toBe(ENTRY.vendorKey);
     expect(model.defaultThinkingLevel).toBeNull();
     expect(model.supportsImages).toBe(false);
     expect(model.contextWindow).toBe(128000);
-  });
-
-  it("accepts a bare array", () => {
-    expect(parseProviderSeed([ENTRY])).toHaveLength(1);
   });
 
   it("rejects an api_key provider without a key and a malformed shape", () => {

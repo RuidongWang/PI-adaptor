@@ -1,7 +1,7 @@
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
 import {
   DEFAULT_HOME_DIR_NAME,
   ensureHostDirectories,
@@ -12,27 +12,16 @@ import {
 } from "../src/config.js";
 
 describe("host config", () => {
-  it("parses explicit paths and port", () => {
-    const config = parseHostConfig(
-      ["--data-dir", "/tmp/data", "--agent-dir", "/tmp/agent", "--port", "44271", "--pair"],
-      {},
-      "/home/tester"
-    );
-    expect(config.dataDir).toBe("/tmp/data");
-    expect(config.agentDir).toBe("/tmp/agent");
-    expect(config.port).toBe(44271);
-    expect(config.pair).toBe(true);
-  });
-
   it("creates owner-only directories", async () => {
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-config-"));
+    onTestFinished(() => rm(root, { recursive: true, force: true }));
     const config = parseHostConfig(["--data-dir", root, "--agent-dir", join(root, "agent")], {}, root);
     await ensureHostDirectories(config);
     expect((await stat(root)).mode & 0o777).toBe(0o700);
     expect((await stat(join(root, "meta"))).mode & 0o777).toBe(0o700);
   });
 
-  it("isolates every default path under the v2 home and never touches the legacy host", () => {
+  it("sets isolated v2 defaults and applies explicit CLI paths, port and pairing", () => {
     const home = "/home/tester";
     const config = parseHostConfig([], {}, home);
     const v2Home = join(home, DEFAULT_HOME_DIR_NAME);
@@ -42,21 +31,39 @@ describe("host config", () => {
     expect(config.sessionRoots).toEqual([join(v2Home, "data", "sessions")]);
     expect(config.logsDir).toBe(join(v2Home, "logs"));
     expect(config.runDir).toBe(join(v2Home, "run"));
+    expect(config.port).toBe(0);
+    expect(config.providerSeedFile).toBeNull();
+    expect(config.direct).toEqual({
+      enabled: false,
+      host: "",
+      port: 9443,
+      certificateFile: null,
+      privateKeyFile: null,
+      maxConnections: 64,
+      messageRateCount: 60,
+      messageRateWindowMs: 10_000,
+      unauthenticatedTimeoutMs: 10_000
+    });
     // The isolation guarantee: no default may point at the legacy PI-Desktop
     // host or the shared pi global dir.
     for (const value of [config.home, config.dataDir, config.agentDir, ...config.sessionRoots]) {
       expect(value).not.toContain(".pi-desktop");
       expect(value).not.toContain(join(".pi", "agent"));
     }
+
+    const explicit = parseHostConfig(
+      ["--data-dir", "/tmp/data", "--agent-dir", "/tmp/agent", "--port", "44271", "--pair"], {}, home
+    );
+    expect(explicit).toMatchObject({ dataDir: "/tmp/data", agentDir: "/tmp/agent", port: 44271, pair: true });
   });
 
-  it("reads <home>/config.json as a default layer overridden by env then CLI", async () => {
+  it("reads file defaults overridden by environment and CLI, including the provider seed", async () => {
     const home = await mkdtemp(join(tmpdir(), "pi-adaptor-home-"));
-    const { mkdir } = await import("node:fs/promises");
+    onTestFinished(() => rm(home, { recursive: true, force: true }));
     await mkdir(join(home, DEFAULT_HOME_DIR_NAME), { recursive: true });
     await writeFile(
       join(home, DEFAULT_HOME_DIR_NAME, "config.json"),
-      JSON.stringify({ agentDir: join(home, "from-file-agent"), port: 44001, hostId: "file-id" }),
+      JSON.stringify({ agentDir: join(home, "from-file-agent"), port: 44001, hostId: "file-id", providerSeedFile: "/tmp/from-file.json" }),
       "utf8"
     );
 
@@ -66,17 +73,25 @@ describe("host config", () => {
     expect(fromFile.agentDir).toBe(join(home, "from-file-agent"));
     expect(fromFile.port).toBe(44001);
     expect(fromFile.hostId).toBe("file-id");
+    expect(fromFile.providerSeedFile).toBe("/tmp/from-file.json");
 
     // Env beats file.
-    const fromEnv = loadHostConfig([], { PI_ADAPTOR_PORT: "44002", PI_ADAPTOR_HOST_ID: "env-id" }, home);
+    const env = {
+      PI_ADAPTOR_PORT: "44002", PI_ADAPTOR_HOST_ID: "env-id", PI_ADAPTOR_PROVIDER_SEED_FILE: "/tmp/from-env.json"
+    };
+    const fromEnv = loadHostConfig([], env, home);
     expect(fromEnv.port).toBe(44002);
     expect(fromEnv.hostId).toBe("env-id");
     expect(fromEnv.agentDir).toBe(join(home, "from-file-agent"));
+    expect(fromEnv.providerSeedFile).toBe("/tmp/from-env.json");
 
     // CLI beats env and file.
-    const fromCli = loadHostConfig(["--port", "44003", "--agent-dir", "/tmp/cli-agent"], { PI_ADAPTOR_PORT: "44002" }, home);
+    const fromCli = loadHostConfig([
+      "--port", "44003", "--agent-dir", "/tmp/cli-agent", "--provider-seed-file", "/tmp/from-flag.json"
+    ], env, home);
     expect(fromCli.port).toBe(44003);
     expect(fromCli.agentDir).toBe("/tmp/cli-agent");
+    expect(fromCli.providerSeedFile).toBe("/tmp/from-flag.json");
   });
 
   it("keeps the namespaced env over the deprecated shared aliases", () => {
@@ -90,35 +105,9 @@ describe("host config", () => {
     expect(parseHostConfig([], { PI_AGENT_DIR: "/tmp/shared-agent" }, "/home/tester").agentDir).toBe("/tmp/shared-agent");
   });
 
-  it("resolves the provider seed file across flag, env, and config file", async () => {
-    const home = await mkdtemp(join(tmpdir(), "pi-adaptor-seedcfg-"));
-    const { mkdir } = await import("node:fs/promises");
-    await mkdir(join(home, DEFAULT_HOME_DIR_NAME), { recursive: true });
-    await writeFile(
-      join(home, DEFAULT_HOME_DIR_NAME, "config.json"),
-      JSON.stringify({ providerSeedFile: "/tmp/from-file.json" }),
-      "utf8"
-    );
-
-    // Disabled by default.
-    expect(parseHostConfig([], {}, home).providerSeedFile).toBeNull();
-    // File, then env over file, then CLI over env.
-    expect(loadHostConfig([], {}, home).providerSeedFile).toBe("/tmp/from-file.json");
-    expect(
-      loadHostConfig([], { PI_ADAPTOR_PROVIDER_SEED_FILE: "/tmp/from-env.json" }, home).providerSeedFile
-    ).toBe("/tmp/from-env.json");
-    expect(
-      loadHostConfig(
-        ["--provider-seed-file", "/tmp/from-flag.json"],
-        { PI_ADAPTOR_PROVIDER_SEED_FILE: "/tmp/from-env.json" },
-        home
-      ).providerSeedFile
-    ).toBe("/tmp/from-flag.json");
-  });
-
   it("fails loudly on a malformed config file", async () => {
     const home = await mkdtemp(join(tmpdir(), "pi-adaptor-badcfg-"));
-    const { mkdir } = await import("node:fs/promises");
+    onTestFinished(() => rm(home, { recursive: true, force: true }));
     await mkdir(join(home, DEFAULT_HOME_DIR_NAME), { recursive: true });
     await writeFile(join(home, DEFAULT_HOME_DIR_NAME, "config.json"), "{ not json", "utf8");
     expect(() => readHostConfigFile(join(home, DEFAULT_HOME_DIR_NAME))).toThrow(/invalid config file/);
@@ -165,22 +154,6 @@ describe("direct listener config", () => {
       unauthenticatedTimeoutMs: 3_000
     }
   };
-
-  it("keeps legacy loopback defaults and exposes every direct default", () => {
-    const config = parseHostConfig([], {}, "/home/tester");
-    expect(config.port).toBe(0);
-    expect(config.direct).toEqual({
-      enabled: false,
-      host: "",
-      port: 9443,
-      certificateFile: null,
-      privateKeyFile: null,
-      maxConnections: 64,
-      messageRateCount: 60,
-      messageRateWindowMs: 10_000,
-      unauthenticatedTimeoutMs: 10_000
-    });
-  });
 
   it("binds the complete config/env/CLI set in precedence order", () => {
     const fromFile = parseHostConfig([], {}, "/home/tester", completeFile);
@@ -310,7 +283,19 @@ describe("extensions", () => {
     const config = parseHostConfig([], {}, "/tmp", { extensions: { entries: [{ id: "a", entryPath: "/tmp/a.ts" }] } });
     expect(config.extensions.entries[0]).toEqual({ id: "a", entryPath: "/tmp/a.ts", name: "a.ts", enabled: true, version: null, compatibility: "unknown" });
   });
-  it.each([null, [], true, { enabled: "true" }, { entries: {} }, { extra: true }, { entries: [null] }, { entries: [{ id: "bad id", entryPath: "/tmp/a.ts" }] }, { entries: [{ id: "a", entryPath: "/tmp/a.ts", enabled: 1 }] }, { entries: [{ id: "a", entryPath: "/tmp/a.ts", compatibility: "reviewed" }] }, { entries: [{ id: "a", entryPath: "/tmp/a.ts", name: 1 }] }, { entries: [{ id: "a", entryPath: "/tmp/a.ts", version: null }] }, { entries: [{ id: "a", entryPath: "/tmp/a.ts" }, { id: "a", entryPath: "/tmp/b.ts" }] }])("strictly rejects malformed config %#", extensions => {
-    expect(() => parseHostConfig([], {}, "/tmp", { extensions })).toThrow();
+  it("rejects invalid extension config shapes and top-level fields", () => {
+    for (const extensions of [null, [], true, { enabled: "true" }, { entries: {} }, { extra: true }]) {
+      expect.soft(() => parseHostConfig([], {}, "/tmp", { extensions }), JSON.stringify(extensions)).toThrow();
+    }
+  });
+
+  it("rejects malformed or duplicate extension entries", () => {
+    const valid = { id: "a", entryPath: "/tmp/a.ts" };
+    for (const entries of [
+      [null], [{ ...valid, id: "bad id" }], [{ ...valid, enabled: 1 }], [{ ...valid, compatibility: "reviewed" }],
+      [{ ...valid, name: 1 }], [{ ...valid, version: null }], [valid, { ...valid, entryPath: "/tmp/b.ts" }]
+    ]) {
+      expect.soft(() => parseHostConfig([], {}, "/tmp", { extensions: { entries } }), JSON.stringify(entries)).toThrow();
+    }
   });
 });

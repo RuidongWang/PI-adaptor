@@ -425,7 +425,7 @@ describe("RACP v2 websocket", () => {
     let statusCode = 200;
     const testOnly: ProviderDiscoveryTestOnly = {
       lookup: async () => [{ address: "8.8.8.8" }],
-      connect: async (options, validateRemoteAddress) => {
+      connect: async (_options, validateRemoteAddress) => {
         validateRemoteAddress("8.8.8.8");
         return {
           remoteAddress: "8.8.8.8",
@@ -498,7 +498,8 @@ describe("RACP v2 websocket", () => {
 });
 
 describe("extension integration", () => {
-  it.each(["2.0.0"])("preserves %s chat event cursors, ACK and reconnect replay without client capabilities", async protocolVersion => {
+  it("preserves 2.0.0 chat event cursors, ACK and reconnect replay without client capabilities", async () => {
+    const protocolVersion = "2.0.0";
     const fixture = await hostFixture(new SnapshotDriver());
     const server = await startWebSocketServer(fixture.service, 0);
     const sockets: WebSocket[] = [];

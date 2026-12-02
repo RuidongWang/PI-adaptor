@@ -26,30 +26,26 @@ describe("tool result text projection", () => {
     expect(textFromToolResult(undefined)).toBe("");
     expect(textFromToolResult({ content: [{ type: "text", text: "x" }] })).not.toContain("[object Object]");
   });
+});
 
 /// 契约 §7.2 的 `tool.updated` 是**追加**语义（`delta`），而 Pi 的
 /// `tool_execution_update` 推的是**累计快照**：Host 必须换算成新增后缀，
 /// 否则客户端把快照当增量拼接会得到重复文本。
 describe("tool output delta synthesis", () => {
-  it("emits only the new suffix of a cumulative snapshot", () => {
+  it("emits only append deltas, including after a cumulative snapshot is rewritten", () => {
     const tracker = new ToolOutputDeltaTracker();
-    expect(tracker.accept("call_1", "")).toBe("");
-    expect(tracker.accept("call_1", "line 1\n")).toBe("line 1\n");
-    expect(tracker.accept("call_1", "line 1\nline 2\n")).toBe("line 2\n");
-    expect(tracker.accept("call_1", "line 1\nline 2\n")).toBe("");
+    expect.soft(tracker.accept("call_1", "")).toBe("");
+    expect.soft(tracker.accept("call_1", "line 1\n")).toBe("line 1\n");
+    expect.soft(tracker.accept("call_1", "line 1\nline 2\n")).toBe("line 2\n");
+    expect.soft(tracker.accept("call_1", "line 1\nline 2\n")).toBe("");
     // 独立的工具调用各自记账。
-    expect(tracker.accept("call_2", "other")).toBe("other");
-  });
-
-  it("does not emit an append delta when the snapshot was rewritten", () => {
-    const tracker = new ToolOutputDeltaTracker();
-    expect(tracker.accept("call_1", "a\nb\nc\n")).toBe("a\nb\nc\n");
+    expect.soft(tracker.accept("call_2", "other")).toBe("other");
+    expect.soft(tracker.accept("call_3", "a\nb\nc\n")).toBe("a\nb\nc\n");
     // 截断重写（例如只保留最后 N 行）：无法用追加表达，保持静默。
-    expect(tracker.accept("call_1", "b\nc\nd\n")).toBe("");
+    expect.soft(tracker.accept("call_3", "b\nc\nd\n")).toBe("");
     // 重写之后继续追加时，只发相对于新基线的新增部分。
-    expect(tracker.accept("call_1", "b\nc\nd\ne\n")).toBe("e\n");
+    expect.soft(tracker.accept("call_3", "b\nc\nd\ne\n")).toBe("e\n");
   });
-});
 });
 
 async function setupWithHistory(): Promise<{

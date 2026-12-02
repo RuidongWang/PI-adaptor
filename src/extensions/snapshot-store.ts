@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
+import type { BigIntStats } from "node:fs";
 import { mkdir, readFile, readdir, rm, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { HostError } from "../errors.js";
 import { KeyedMutex } from "../util/keyed-mutex.js";
-import { writeJsonFileAtomic } from "../util/json-file.js";
+import { syncDirectory, writeJsonFileAtomic } from "../util/json-file.js";
 import { addDiagnostic, boundSnapshot, diagnostic, type ExtensionSnapshot, type SnapshotPair } from "./types.js";
 
 const empty = (): SnapshotPair => ({ latestAttempt: null, previousCompleted: null });
@@ -20,15 +21,31 @@ function validSnapshot(value: unknown, sessionId: string): value is ExtensionSna
   if (![value.id, value.hostId, value.turnId, value.configRevision].every(item => text(item) && item.length > 0) || value.sessionId !== sessionId || !Number.isSafeInteger(value.revision) || (value.revision as number) < 1 || !["loading", "ready", "failed"].includes(value.phase as string) || !date(value.startedAt) || (value.phase === "loading" ? value.completedAt !== null : !date(value.completedAt)) || !diagnostics(value.diagnostics) || !Array.isArray(value.entries) || value.entries.length > 100 || Buffer.byteLength(JSON.stringify(value)) > 256 * 1024) return false;
   return value.entries.every(entry => exact(entry, ["id", "name", "configuredVersion", "loadState", "skipReason", "registeredTools", "activeTools", "registeredCommands", "mobileInvocable", "diagnostics"]) && text(entry.id, 64) && text(entry.name, 4096) && (entry.configuredVersion === null || text(entry.configuredVersion)) && ["loaded", "failed", "skipped"].includes(entry.loadState as string) && [null, "host-disabled", "entry-disabled", "not-adapted"].includes(entry.skipReason as string | null) && entry.mobileInvocable === false && diagnostics(entry.diagnostics) && [entry.registeredTools, entry.activeTools, entry.registeredCommands].every(names => Array.isArray(names) && names.length <= 200 && names.every(name => text(name))));
 }
+
+function fileVersion(info: BigIntStats): string {
+  return `${info.dev}:${info.ino}:${info.birthtimeNs}:${info.ctimeNs}`;
+}
+
 export class ExtensionSnapshotStore {
   readonly directory: string;
   private readonly locks = new KeyedMutex();
-  constructor(dataDir: string) { this.directory = join(dataDir, "meta", "extensions"); }
+  constructor(dataDir: string, private readonly pendingDeletion?: (sessionId: string, version: string) => Promise<boolean>) {
+    this.directory = join(dataDir, "meta", "extensions");
+  }
   path(sessionId: string): string { return join(this.directory, `${createHash("sha256").update(sessionId).digest("hex")}.json`); }
+  async deletionVersion(sessionId: string): Promise<string | null> {
+    try { return fileVersion(await stat(this.path(sessionId), { bigint: true })); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw new HostError("INTERNAL", "Could not identify extension snapshot for deletion.");
+    }
+  }
   async get(sessionId: string): Promise<SnapshotPair> {
     try {
       const path = this.path(sessionId);
-      if ((await stat(path)).size > 600 * 1024) throw new Error("oversize");
+      const info = await stat(path, { bigint: true });
+      if (await this.pendingDeletion?.(sessionId, fileVersion(info))) return empty();
+      if (info.size > 600n * 1024n) throw new Error("oversize");
       const data: unknown = JSON.parse(await readFile(path, "utf8"));
       if (!exact(data, ["version", "sessionId", "latestAttempt", "previousCompleted"]) || data.version !== 1 || data.sessionId !== sessionId) throw new Error("invalid envelope");
       for (const snapshot of [data.latestAttempt, data.previousCompleted]) if (snapshot !== null && !validSnapshot(snapshot, sessionId)) throw new Error("invalid snapshot");
@@ -58,8 +75,21 @@ export class ExtensionSnapshotStore {
     try { await writeJsonFileAtomic(this.path(sessionId), { version: 1, sessionId, ...pair }, 0o600); }
     catch { throw new HostError("INTERNAL", "Could not persist extension snapshot."); }
   }
-  async delete(sessionId: string): Promise<void> {
-    try { await this.locks.run(sessionId, () => rm(this.path(sessionId), { force: true })); }
+  async delete(sessionId: string, version?: string): Promise<void> {
+    try {
+      await this.locks.run(sessionId, async () => {
+        if (version === undefined || await this.deletionVersion(sessionId) === version) {
+          await rm(this.path(sessionId), { force: true });
+        }
+        if (version !== undefined) {
+          try { await syncDirectory(this.directory); }
+          catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+            await syncDirectory(dirname(this.directory));
+          }
+        }
+      });
+    }
     catch { throw new HostError("INTERNAL", "Could not delete extension snapshot."); }
   }
   async recover(sessionIds: Set<string>): Promise<void> {

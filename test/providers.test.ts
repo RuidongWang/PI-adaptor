@@ -112,7 +112,7 @@ function makeDiscoveryHarness() {
   let body = JSON.stringify({ data: [{ id: "model-b" }, { id: "model-a" }] });
   const testOnly: ProviderDiscoveryTestOnly = {
     lookup: async () => [{ address: "8.8.8.8" }],
-    connect: async (options, validateRemoteAddress) => {
+    connect: async (_options, validateRemoteAddress) => {
       validateRemoteAddress("8.8.8.8");
       return {
         remoteAddress: "8.8.8.8",
@@ -150,7 +150,7 @@ async function makeDiscoveryService() {
   const pairing = await service.createPairingToken();
   const paired = await service.tokens.pair(pairing.token, "discovery-owner");
   const auth = { device: await service.tokens.authenticate(paired.deviceToken) } satisfies AuthContext;
-  return { root, config, service, harness, auth, paired };
+  return { service, harness, auth };
 }
 
 async function persistedText(path: string): Promise<string> {

@@ -119,15 +119,36 @@ export class BlobStore {
     if (record.sessionId !== sessionId) {
       throw new HostError("ATTACHMENT_INVALID", "attachment does not belong to session");
     }
-    const path = this.blobPath(record.sha256);
-    const checkSize = (size: number) => size === record.byteLength && size > 0 && size <= MAX_IMAGE_BYTES;
-    if (!checkSize((await stat(path)).size)) throw new HostError("ATTACHMENT_INVALID", "attachment length changed");
-    const bytes = await readFile(path);
-    if (!checkSize(bytes.length) || createHash("sha256").update(bytes).digest("hex") !== record.sha256) {
-      throw new HostError("ATTACHMENT_INVALID", "attachment checksum mismatch");
-    }
+    const bytes = await this.verifiedBytes(record);
     // Turn assembly uses the complete image. The RPC reader below still limits each frame.
     return { mimeType: record.mimeType, dataBase64: bytes.toString("base64") };
+  }
+
+  private async verifiedBytes(record: AttachmentRecord): Promise<Buffer> {
+    const path = this.blobPath(record.sha256);
+    const checkSize = (size: number) => size === record.byteLength && size > 0 && size <= MAX_IMAGE_BYTES;
+    try {
+      if (!checkSize((await stat(path)).size)) throw new HostError("ATTACHMENT_INVALID", "attachment length changed");
+      const bytes = await readFile(path);
+      if (!checkSize(bytes.length) || createHash("sha256").update(bytes).digest("hex") !== record.sha256) {
+        throw new HostError("ATTACHMENT_INVALID", "attachment checksum mismatch");
+      }
+      return bytes;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new HostError("ATTACHMENT_INVALID", "attachment data is missing");
+      throw error;
+    }
+  }
+
+  private async verifyReady(record: AttachmentRecord, expectedSha256: string): Promise<void> {
+    if (expectedSha256 !== record.sha256) throw new HostError("ATTACHMENT_INVALID", "completed attachment does not match");
+    await this.verifiedBytes(record);
+  }
+
+  verifyCompleted(id: string, expectedSha256: string): Promise<void> {
+    return this.writes.run(async () => {
+      await this.verifyReady(await this.readyAttachment(id), normalizeSha256(expectedSha256));
+    });
   }
 
   async create(
@@ -231,9 +252,7 @@ export class BlobStore {
       }
       const expected = normalizeSha256(expectedSha256);
       if (record.state === "ready") {
-        if (expected !== record.sha256 || (await stat(this.blobPath(expected))).size !== record.byteLength) {
-          throw new HostError("ATTACHMENT_INVALID", "completed attachment does not match");
-        }
+        await this.verifyReady(record, expected);
         await syncDirectory(dirname(this.index));
         await rm(this.partPath(id), { force: true });
         return record;

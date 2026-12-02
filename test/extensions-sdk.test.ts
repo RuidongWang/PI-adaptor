@@ -6,7 +6,7 @@ import { DefaultResourceLoader, SettingsManager, ModelRuntime, SessionManager, c
 
 const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
-export async function sdkFixture() {
+async function sdkFixture() {
   const root = await mkdtemp(join(tmpdir(), "pi-extensions-sdk-")); roots.push(root);
   const agentDir = join(root, "agent"); await mkdir(agentDir);
   const settings = SettingsManager.inMemory({ packages: [] });

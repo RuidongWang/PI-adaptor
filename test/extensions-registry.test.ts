@@ -30,8 +30,10 @@ describe("extensions registry", () => {
     expect((await new ExtensionRegistry(parseExtensionsConfig(raw)).prepare()).entries[0]!.skipReason).toBe("host-disabled");
     expect([...(await new ExtensionRegistry(parseExtensionsConfig({ ...raw, enabled: true })).prepare()).paths.values()]).toEqual([await realpath(entry)]);
   });
-  it.each(["https://example.com/x.ts", "npm:pkg", "git:repo", "./entry.ts", "/tmp/*.ts", "/tmp/entry.json"])("rejects non-local-file source %s", entryPath => {
-    expect(() => parseExtensionsConfig({ entries: [{ id: "x", entryPath }] })).toThrow();
+  it("rejects extension sources other than explicit local script paths", () => {
+    for (const entryPath of ["https://example.com/x.ts", "npm:pkg", "git:repo", "./entry.ts", "/tmp/*.ts", "/tmp/entry.json"]) {
+      expect.soft(() => parseExtensionsConfig({ entries: [{ id: "x", entryPath }] }), entryPath).toThrow();
+    }
   });
   it("requires restart after entry replacement or repairing an entry missing at startup", async () => {
     const root = await mkdtemp(join(tmpdir(), "pi-extensions-restart-")); roots.push(root);

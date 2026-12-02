@@ -1,10 +1,40 @@
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { MetaStore } from "../src/meta/store.js";
+import * as storage from "../src/util/json-file.js";
+import { signal } from "./fixtures/history-stress.js";
 
 describe("metadata store", () => {
+  it("keeps the committed project visible while a staged update fails", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pi-meta-commit-"));
+    const store = new MetaStore(root);
+    const first = await store.registerProject("/tmp/project", "Alpha");
+    const writing = signal();
+    const failWrite = signal();
+    const save = vi.spyOn(storage, "writeJsonFileAtomic").mockImplementationOnce(async () => {
+      writing.release();
+      await failWrite.promise;
+      throw new Error("fixture catalog write failed before rename");
+    });
+    onTestFinished(() => rm(root, { recursive: true, force: true }));
+    const failure = expect(store.updateProject(first.id, { label: "Beta" })).rejects.toThrow("fixture catalog write failed");
+    try {
+      await writing.promise;
+      expect(await store.listProjects()).toEqual([first]);
+      expect((await store.getProject(first.id)).label).toBe("Alpha");
+    } finally {
+      failWrite.release();
+      try { await failure; } finally { save.mockRestore(); }
+    }
+    expect(await store.listProjects()).toEqual([first]);
+    const edited = await store.updateProject(first.id, { label: "Gamma" });
+    edited.label = "caller mutation";
+    expect(first.label).toBe("Alpha");
+    expect((await store.getProject(first.id)).label).toBe("Gamma");
+  });
+
   it("preserves concurrent registrations and isolates empty stores", async () => {
     const store = new MetaStore(await mkdtemp(join(tmpdir(), "pi-adaptor-meta-race-")));
     await Promise.all(Array.from({ length: 10 }, (_, i) => store.registerProject(`/tmp/p${i}`, `p${i}`)));

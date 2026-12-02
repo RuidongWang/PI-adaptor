@@ -6,6 +6,25 @@ import { describe, expect, it, vi } from "vitest";
 import { NativeSessionCatalog, openNativeSessionForWrite } from "../src/pi/session-catalog.js";
 
 describe("native session catalog", () => {
+  it("summarizes the active history and retains a title and inactive entries in the native tree", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pi-active-branch-"));
+    try {
+      const catalog = new NativeSessionCatalog([root]);
+      const file = await catalog.createFile(root, root, "branched");
+      const header = await readFile(file, "utf8");
+      const first = { type: "message", id: "first", parentId: null, timestamp: new Date().toISOString(), message: { role: "user", content: "Inactive branch", timestamp: 1 } };
+      const current = { ...first, id: "current", message: { ...first.message, content: "Active branch" } };
+      const entries = (...rows: object[]) => header + rows.map(row => JSON.stringify(row) + "\n").join("");
+      await writeFile(file, entries(first, current));
+      expect(await catalog.scan()).toMatchObject([{ title: "Active branch", messageCount: 1, hasNativeTitle: false }]);
+      expect((await catalog.history(file)).map(entry => entry.id)).toEqual(["current"]);
+      const name = { type: "session_info", id: "name", parentId: "first", timestamp: first.timestamp, name: "Across branches" };
+      await writeFile(file, entries(first, name, current));
+      expect(await catalog.scan()).toMatchObject([{ title: "Across branches", messageCount: 1, hasNativeTitle: true }]);
+      expect((await catalog.allEntriesForMaintenance(file, "branched")).map(entry => entry.id)).toEqual(["first", "name", "current"]);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
   it("reuses unchanged summaries but reparses a modified session", async () => {
     const root = await mkdtemp(join(tmpdir(), "pi-summary-cache-"));
     const parse = vi.spyOn(SessionManager, "inMemory");
