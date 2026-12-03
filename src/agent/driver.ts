@@ -15,7 +15,7 @@ import { providerApi } from "../providers/protocol.js";
 import { createProviderRuntime, publicAssistantMessage } from "../providers/runtime.js";
 import { messageText, openNativeSessionForWrite } from "../pi/session-catalog.js";
 import { uuid } from "../util/id.js";
-import { ExtensionRegistry } from "../extensions/registry.js";
+import type { ExtensionRegistry } from "../extensions/registry.js";
 import { HOST_APPROVAL_PATH, hostApprovalExtension } from "../extensions/approval.js";
 import { addDiagnostic, boundSnapshot, diagnostic, type ExtensionSnapshot, type ExtensionDiagnostic } from "../extensions/types.js";
 
@@ -174,6 +174,7 @@ export class PiAgentDriver implements AgentDriver {
 
   start(request: AgentTurnRequest): AgentTurnHandle {
     const turnId = request.turnId;
+    const extensions = request.extensions;
     let session: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
     let aborted = false;
     let snapshot: ExtensionSnapshot | undefined;
@@ -188,10 +189,10 @@ export class PiAgentDriver implements AgentDriver {
     let publishChain = Promise.resolve();
     let publishFailure: unknown;
     const publish = () => {
-      if (!snapshot || !request.extensions) return Promise.resolve();
+      if (!snapshot || !extensions) return Promise.resolve();
       snapshot.revision += 1;
       const copy = boundSnapshot(snapshot);
-      publishChain = publishChain.then(() => request.extensions!.publish(copy)).catch(error => { publishFailure ??= error; });
+      publishChain = publishChain.then(() => extensions.publish(copy)).catch(error => { publishFailure ??= error; });
       return publishChain;
     };
     const onExtensionError = (error: ExtensionError) => {
@@ -232,17 +233,19 @@ export class PiAgentDriver implements AgentDriver {
           defaultModel: request.modelId,
           defaultThinkingLevel: request.thinkingLevel as never
         });
-        const registry = request.extensions?.registry ?? new ExtensionRegistry();
-        const prepared = await registry.prepare();
-        for (const [id, path] of prepared.paths) selectedPaths.set(id, path);
-        snapshot = { id: uuid(), hostId: request.extensions?.hostId ?? "local", sessionId: request.sessionId, turnId, configRevision: registry.configRevision, revision: 0, startedAt: new Date().toISOString(), completedAt: null, phase: "loading", entries: prepared.entries, diagnostics: [] };
-        await publish();
-        if (publishFailure) throw publishFailure;
+        if (extensions) {
+          const { registry, hostId } = extensions;
+          const prepared = await registry.prepare();
+          for (const [id, path] of prepared.paths) selectedPaths.set(id, path);
+          snapshot = { id: uuid(), hostId, sessionId: request.sessionId, turnId, configRevision: registry.configRevision, revision: 0, startedAt: new Date().toISOString(), completedAt: null, phase: "loading", entries: prepared.entries, diagnostics: [] };
+          await publish();
+          if (publishFailure) throw publishFailure;
+        }
         if (aborted) throw new HostError("INTERNAL", "Turn canceled before extension loading");
         const skills = request.skills ?? [];
         const skillPaths = skills.map((skill) => skill.filePath);
         const indexedSkills = loadSkills({ cwd: request.cwd, agentDir: this.agentDir, skillPaths, includeDefaults: false });
-        if (indexedSkills.skills.length !== skills.length) {
+        if (snapshot && indexedSkills.skills.length !== skills.length) {
           addDiagnostic(snapshot.diagnostics, diagnostic("load", "SKILL_SOURCE_UNAVAILABLE", "An installed skill could not be loaded.", "warning"));
         }
         const indexedNames = new Set([...skills, ...indexedSkills.skills].map((skill) => skill.name));
@@ -267,7 +270,7 @@ export class PiAgentDriver implements AgentDriver {
         };
         await loader.reload();
         const loaded = loader.getExtensions();
-        for (const entry of snapshot.entries) {
+        for (const entry of snapshot?.entries ?? []) {
           const path = selectedPaths.get(entry.id);
           if (!path) continue;
           const actual = loaded.extensions.find(extension => extension.resolvedPath === path || extension.path === path);
@@ -325,16 +328,18 @@ export class PiAgentDriver implements AgentDriver {
         extensionStage = "startup";
         await session.bindExtensions({ mode: "rpc", onError: onExtensionError, abortHandler: () => { aborted = true; void session?.abort(); }, shutdownHandler: () => { aborted = true; void session?.abort(); } });
         if (internalFailure || !approvalStarted) throw new HostError("INTERNAL", "Host approval extension startup failed");
-        const active = new Set(session.getActiveToolNames());
-        const owners = new Map(session.getAllTools().map(tool => [tool.name, tool.sourceInfo.path]));
-        for (const entry of snapshot.entries) {
-          const actual = loaded.extensions.find(extension => extension.resolvedPath === selectedPaths.get(entry.id));
-          if (actual) { entry.registeredTools = [...actual.tools.keys()]; entry.registeredCommands = [...actual.commands.keys()]; }
-          entry.activeTools = entry.registeredTools.filter(name => active.has(name) && owners.get(name) === selectedPaths.get(entry.id));
+        if (snapshot) {
+          const active = new Set(session.getActiveToolNames());
+          const owners = new Map(session.getAllTools().map(tool => [tool.name, tool.sourceInfo.path]));
+          for (const entry of snapshot.entries) {
+            const actual = loaded.extensions.find(extension => extension.resolvedPath === selectedPaths.get(entry.id));
+            if (actual) { entry.registeredTools = [...actual.tools.keys()]; entry.registeredCommands = [...actual.commands.keys()]; }
+            entry.activeTools = entry.registeredTools.filter(name => active.has(name) && owners.get(name) === selectedPaths.get(entry.id));
+          }
+          snapshot.phase = "ready"; snapshot.completedAt = new Date().toISOString();
+          await publish();
+          if (publishFailure) throw publishFailure;
         }
-        snapshot.phase = "ready"; snapshot.completedAt = new Date().toISOString();
-        await publish();
-        if (publishFailure) throw publishFailure;
         extensionStage = "runtime";
         if (aborted) { await session.abort(); return; }
         // Pi streams cumulative snapshots via `message_update`; the authoritative

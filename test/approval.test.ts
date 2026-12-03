@@ -6,6 +6,7 @@ import type { AgentDriver, AgentTurnHandle, AgentTurnRequest } from "../src/agen
 import { ensureHostDirectories, parseHostConfig } from "../src/config.js";
 import { HostService } from "../src/server/host-service.js";
 import { PiAgentDriver } from "../src/agent/driver.js";
+import { WorkerAgentDriver } from "../src/agent/worker-driver.js";
 import { hostFixture } from "./fixtures/extensions/host-fixture.js";
 import { scriptedProvider } from "./fixtures/extensions/scripted-provider.js";
 import { fileURLToPath } from "node:url";
@@ -206,6 +207,56 @@ describe("extension integration", () => {
 });
 
 describe("extension integration", () => {
+  it("keeps the built-in tool approval and skips new snapshots with default extensions", async () => {
+    const fixture = await hostFixture({ appendsPrompt: true, start: request => new WorkerAgentDriver(join(request.cwd, "..", "agent")).start(request) });
+    const { service, auth, sessionId } = fixture;
+    const markerName = "approved-tool.txt";
+    const transport = await scriptedProvider({ name: "write", arguments: JSON.stringify({ path: markerName, content: "approved" }) });
+    try {
+      const provider = await service.providers.create({ name: "Fixture", vendorKey: "fixture", type: "openai_compatible", protocol: "openai_compatible", baseUrl: transport.baseUrl, authKind: "none", models: [{ id: "fixture", displayName: "Fixture", contextWindow: 32768, maxTokens: 1000, thinkingLevels: [], defaultThinkingLevel: null, supportsImages: false }] });
+      await service.handle("session/configure", { sessionId, providerId: provider.id, modelId: "fixture", permissionMode: "ask" }, auth);
+      await service.handle("turn/start", { sessionId, input: { text: "Write the approved test marker" } }, auth);
+      await vi.waitFor(() => expect(service["pendingApprovals"].size).toBe(1), { timeout: 8_000 });
+      const [approvalId, approval] = [...service["pendingApprovals"].entries()][0]!;
+      expect(approval.toolName).toBe("write");
+      const marker = join(fixture.root, "project", markerName);
+      await expect(readFile(marker)).rejects.toMatchObject({ code: "ENOENT" });
+      await service.handle("approval/respond", { approvalId, decision: "allow-once" }, auth);
+      await vi.waitFor(() => expect(service["executingDrivers"].size).toBe(0), { timeout: 8_000 });
+      expect(await readFile(marker, "utf8")).toBe("approved");
+      expect(transport.requests()).toBe(2);
+      await expect(readFile(service.extensionSnapshots.path(sessionId))).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(service.handle("session/extensions", { sessionId }, auth)).resolves.toMatchObject({
+        userLoadingEnabled: false, latestAttempt: null, previousCompleted: null
+      });
+      const events = service.journal.replay("session", sessionId, { epoch: service.journal.epoch, sequence: 0 });
+      expect(events.some(event => event.kind === "session.extensions.updated")).toBe(false);
+      expect(events.at(-1)?.kind).toBe("turn.completed");
+
+      const date = new Date().toISOString();
+      await service.extensionSnapshots.put({
+        id: "retained-snapshot", hostId: service.hostId, sessionId, turnId: "past-turn",
+        configRevision: "old-config", revision: 1, phase: "ready", startedAt: date, completedAt: date,
+        entries: [], diagnostics: []
+      });
+      const snapshotPath = service.extensionSnapshots.path(sessionId);
+      const retained = await readFile(snapshotPath, "utf8");
+      await service.handle("turn/start", { sessionId, input: { text: "Use the tool again" } }, auth);
+      await vi.waitFor(() => expect(service["pendingApprovals"].size).toBe(1), { timeout: 8_000 });
+      const [nextApproval] = service["pendingApprovals"].keys();
+      await service.handle("approval/respond", { approvalId: nextApproval, decision: "deny" }, auth);
+      await vi.waitFor(() => expect(service["executingDrivers"].size).toBe(0), { timeout: 8_000 });
+      expect(await readFile(snapshotPath, "utf8")).toBe(retained);
+      await expect(service.handle("session/extensions", { sessionId }, auth)).resolves.toMatchObject({
+        latestAttempt: { id: "retained-snapshot" }, previousCompleted: null
+      });
+    } finally {
+      await service.shutdown();
+      await transport.close();
+      await rm(fixture.root, { recursive: true, force: true });
+    }
+  });
+
   it.each(["deny", "allow-once", "cancel"])("runs reviewed SDK tool through HostService approval decision=%s", async decision => {
     const transport = await scriptedProvider();
     const entryPath = fileURLToPath(new URL("./fixtures/extensions/reviewed-tool.ts", import.meta.url));

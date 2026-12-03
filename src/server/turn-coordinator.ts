@@ -534,11 +534,6 @@ export class TurnCoordinator {
       thinkingLevel: session.thinkingLevel ?? undefined,
       text,
       images: images as never,
-      extensions: {
-        registry: this.deps.extensions,
-        hostId: this.deps.getHostId(),
-        publish: (snapshot) => (exited ? Promise.resolve() : this.publishExtensionSnapshot(session.id, turnId, snapshot))
-      },
       onSessionReadOnly: async (reason) => {
         await this.deps.sessionLocks
           .run(session.id, async () => {
@@ -567,6 +562,14 @@ export class TurnCoordinator {
       }
     };
 
+    const extensionConfig = this.deps.extensions.config;
+    if (extensionConfig.enabled || extensionConfig.entries.length > 0) {
+      request.extensions = {
+        registry: this.deps.extensions,
+        hostId: this.deps.getHostId(),
+        publish: (snapshot) => (exited ? Promise.resolve() : this.publishExtensionSnapshot(session.id, turnId, snapshot))
+      };
+    }
     // A driver can publish its initial extension snapshot from inside start().
     this.executingDrivers.set(session.id, turnId);
     let handle: AgentTurnHandle;

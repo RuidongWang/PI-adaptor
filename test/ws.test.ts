@@ -500,7 +500,7 @@ describe("RACP v2 websocket", () => {
 describe("extension integration", () => {
   it("preserves 2.0.0 chat event cursors, ACK and reconnect replay without client capabilities", async () => {
     const protocolVersion = "2.0.0";
-    const fixture = await hostFixture(new SnapshotDriver());
+    const fixture = await hostFixture(new SnapshotDriver(), { enabled: true });
     const server = await startWebSocketServer(fixture.service, 0);
     const sockets: WebSocket[] = [];
     try {

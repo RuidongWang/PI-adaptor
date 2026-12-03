@@ -59,11 +59,12 @@ make_production_tree() {
   destination=$2
   cpu=$(target_cpu "$target")
   mkdir -p "$destination"
-  cp package.json pnpm-lock.yaml "$destination/"
+  cp package.json pnpm-lock.yaml pnpm-workspace.yaml "$destination/"
   (
     cd "$destination"
     pnpm install \
       --prod \
+      --frozen-lockfile \
       --ignore-scripts \
       --force \
       --config.node-linker=hoisted \

@@ -1,5 +1,6 @@
 import { parseExtensionsConfig } from "./extensions/registry.js";
 import type { ExtensionsConfig } from "./extensions/types.js";
+import { VERSION as PI_VERSION } from "@earendil-works/pi-coding-agent";
 import { chmod, mkdir } from "node:fs/promises";
 import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -63,7 +64,6 @@ export type HostConfigFile = {
   port?: number;
   pair?: boolean;
   hostId?: string;
-  piVersion?: string;
   providerSeedFile?: string;
   direct?: DirectConfigFile;
   extensions?: unknown;
@@ -244,8 +244,8 @@ export function readHostConfigFile(home: string, explicitPath?: string): { path:
  *
  * Precedence, high → low: CLI flag → `PI_ADAPTOR_*` env → `<home>/config.json`
  * → derived default. Legacy generic env aliases (`PI_AGENT_DIR`,
- * `PI_SESSION_DIR`, `PI_CODING_AGENT_VERSION`) are still accepted below the
- * namespaced ones, but they are deprecated exactly because they are shared.
+ * `PI_SESSION_DIR`) are still accepted below the namespaced ones, but they are
+ * deprecated exactly because they are shared.
  */
 export function parseHostConfig(
   args: string[],
@@ -296,7 +296,7 @@ export function parseHostConfig(
     pair: args.includes("--pair") || env.PI_ADAPTOR_PAIR === "1" || fileConfig.pair === true,
     hostId: valueAfter(args, "--host-id") ?? env.PI_ADAPTOR_HOST_ID ?? fileConfig.hostId ?? "",
     hostVersion: HOST_VERSION,
-    piVersion: env.PI_CODING_AGENT_VERSION ?? fileConfig.piVersion ?? "1.6.0",
+    piVersion: PI_VERSION,
     direct: parseDirectConfig(args, env, fileConfig),
     extensions: parseExtensionsConfig(fileConfig.extensions)
   };

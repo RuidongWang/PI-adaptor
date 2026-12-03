@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
-import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer as createModelServer } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { DeterministicAgentDriver } from "../../src/agent/driver.js";
+import { WorkerAgentDriver } from "../../src/agent/worker-driver.js";
 import { ensureHostDirectories, parseHostConfig } from "../../src/config.js";
 import { HostService } from "../../src/server/host-service.js";
 import {
@@ -32,13 +33,43 @@ async function reserveLoopbackPort(): Promise<number> {
 
 async function run(): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), "pi-ios-real-direct-wss-"));
+  const modelID = "local-test-model";
+  const upstreamFailurePath = join(root, "upstream-failed");
+  let modelRequests = 0;
+  const model = createModelServer(async (request, response) => {
+    for await (const part of request) void part;
+    if (request.url !== "/v1/chat/completions") {
+      response.writeHead(404).end();
+      return;
+    }
+    if (++modelRequests > 1) {
+      await writeFile(upstreamFailurePath, "401");
+      response.writeHead(401, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: { message: "Forced local upstream failure" } }));
+      return;
+    }
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    const writeChunk = (delta: object, finishReason: string | null) => response.write(`data: ${JSON.stringify({
+      id: "local-fixture", object: "chat.completion.chunk", created: 1, model: modelID,
+      choices: [{ index: 0, delta, finish_reason: finishReason }]
+    })}\n\n`);
+    writeChunk({ role: "assistant", content: "Reply through " }, null);
+    writeChunk({ content: "direct WSS" }, null);
+    writeChunk({}, "stop");
+    response.end("data: [DONE]\n\n");
+  });
+  let service: HostService | undefined;
   let loopback: RunningHostServer | undefined;
   let direct: RunningDirectServer | undefined;
   let cleanupPromise: Promise<void> | undefined;
 
   const cleanup = (): Promise<void> => {
     cleanupPromise ??= (async () => {
-      const results = await Promise.allSettled([direct?.close(), loopback?.close()]);
+      const stopModel = model.listening ? new Promise<void>((resolve, reject) => {
+        model.close(error => error ? reject(error) : resolve());
+        model.closeAllConnections();
+      }) : undefined;
+      const results = await Promise.allSettled([direct?.close(), loopback?.close(), service?.shutdown(), stopModel]);
       await rm(root, { recursive: true, force: true });
       const failure = results.find((result) => result.status === "rejected");
       if (failure) throw failure.reason;
@@ -77,8 +108,23 @@ async function run(): Promise<void> {
     ], {}, root);
     await ensureHostDirectories(config);
 
-    const service = new HostService(config, new DeterministicAgentDriver());
+    await new Promise<void>((resolve, reject) => {
+      model.once("error", reject);
+      model.listen(0, "127.0.0.1", resolve);
+    });
+    const modelAddress = model.address();
+    if (!modelAddress || typeof modelAddress === "string") throw new Error("fixture could not start its local model");
+    const projectPath = join(root, "project");
+    await mkdir(projectPath);
+    service = new HostService(config, new WorkerAgentDriver(config.agentDir));
     await service.init();
+    const provider = await service.providers.create({
+      name: "Local fixture", vendorKey: "local-direct-wss", type: "openai_compatible",
+      protocol: "openai-completions", authKind: "none",
+      baseUrl: `http://127.0.0.1:${modelAddress.port}/v1`,
+      models: [{ id: modelID, displayName: "Local fixture", contextWindow: 32_768, maxTokens: 1_024,
+        thinkingLevels: [], defaultThinkingLevel: null, supportsImages: false }]
+    });
     const pairing = await service.createPairingToken();
     const device = await service.tokens.pair(pairing.token, "real-ios-direct-wss");
     if (!device.deviceToken.startsWith("pdt2.")) throw new Error("fixture did not issue a pdt2 device token");
@@ -100,7 +146,11 @@ async function run(): Promise<void> {
       hostId: service.hostId,
       directPort: direct.port,
       certificateSha256: direct.trust.certificateSha256,
-      deviceToken: device.deviceToken
+      deviceToken: device.deviceToken,
+      projectPath,
+      providerID: provider.id,
+      modelID,
+      upstreamFailurePath
     })}\n`);
   } catch (error) {
     await cleanup();

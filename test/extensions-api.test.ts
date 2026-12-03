@@ -10,7 +10,11 @@ import * as storage from "../src/util/json-file.js";
 import { hostFixture, SnapshotDriver, snapshotFor } from "./fixtures/extensions/host-fixture.js";
 const roots: string[] = [];
 afterEach(async () => { for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }); });
-async function setup(driver = new SnapshotDriver()) { const fixture = await hostFixture(driver); roots.push(fixture.root); return { ...fixture, driver }; }
+async function setup(driver?: SnapshotDriver) {
+  const fixture = await hostFixture(driver, driver ? { enabled: true } : undefined);
+  roots.push(fixture.root);
+  return fixture;
+}
 describe("extensions API", () => {
   it("advertises v2 protocol version, requires authentication, and returns authoritative null without mutating revision/journal", async () => {
     const { service, auth, sessionId } = await setup();
@@ -41,7 +45,8 @@ describe("extensions API", () => {
     await expect(service.handle("session/extensions", { sessionId }, auth)).rejects.toMatchObject({ code: "INTERNAL", message: "Extension snapshot is unreadable or corrupt." });
   });
   it("orders direct Snapshot events with original turn events, retains history, and rejects late old callbacks", async () => {
-    const { service, auth, sessionId, driver } = await setup();
+    const driver = new SnapshotDriver();
+    const { service, auth, sessionId } = await setup(driver);
     for (let n = 0; n < 2; n += 1) {
       await service.handle("turn/start", { sessionId, input: { text: "fixture" } }, auth);
       await vi.waitFor(() => expect(service["executingDrivers"].size).toBe(0));
@@ -146,9 +151,10 @@ describe("extensions API", () => {
     } finally { await restarted.shutdown(); }
   });
   it("does not copy extension snapshots when branching native session history", async () => {
-    const { service, auth, sessionId } = await setup();
+    const { service, auth, sessionId } = await setup(new SnapshotDriver());
     await service.handle("turn/start", { sessionId, input: { text: "branch fixture" } }, auth);
     await vi.waitFor(() => expect(service["executingDrivers"].size).toBe(0));
+    expect((await service.extensionSnapshots.get(sessionId)).latestAttempt?.phase).toBe("ready");
     const session = (await service.meta.getSession(sessionId))!;
     const item = (await service.catalog.history(session.nativePath!)).find(entry => entry.type === "message")!;
     const branched = await service.handle("session/branch", { sessionId, fromItemId: item.id }, auth) as { session: { id: string } };
@@ -156,7 +162,8 @@ describe("extensions API", () => {
     expect(await service.handle("session/extensions", { sessionId: branched.session.id }, auth)).toMatchObject({ latestAttempt: null, previousCompleted: null });
   });
   it("serializes snapshot deletion against concurrent turn admission", async () => {
-    const { service, auth, sessionId, driver } = await setup();
+    const driver = new SnapshotDriver();
+    const { service, auth, sessionId } = await setup(driver);
     let release!: () => void, entered = false;
     const gate = new Promise<void>(resolve => { release = resolve; });
     const original = service.extensionSnapshots.delete.bind(service.extensionSnapshots);

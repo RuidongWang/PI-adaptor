@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { VERSION as PI_VERSION } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, onTestFinished } from "vitest";
 import {
   DEFAULT_HOME_DIR_NAME,
@@ -125,15 +126,21 @@ describe("release version", () => {
     // advertising anything else would ship under the wrong version.
     expect(HOST_VERSION).toBe(manifest.version);
     expect(parseHostConfig([], {}, "/home/tester").hostVersion).toBe(manifest.version);
+    expect(parseHostConfig([], {}, "/home/tester").piVersion).toBe(PI_VERSION);
 
     const home = await mkdtemp(join(tmpdir(), "pi-adaptor-release-config-"));
     try {
       const example = JSON.parse(await readFile(new URL("../config.example.json", import.meta.url), "utf8"));
       expect(example).not.toHaveProperty("hostVersion");
+      expect(example).not.toHaveProperty("piVersion");
       const configFile = join(home, "config.json");
-      await writeFile(configFile, JSON.stringify({ ...example, hostVersion: "0.0.2" }));
-      const config = loadHostConfig(["--config", configFile], { PI_ADAPTOR_VERSION: "0.0.1" }, home);
+      await writeFile(configFile, JSON.stringify({ ...example, hostVersion: "0.0.2", piVersion: "1.3.0" }));
+      const config = loadHostConfig(["--config", configFile], {
+        PI_ADAPTOR_VERSION: "0.0.1",
+        PI_CODING_AGENT_VERSION: "1.6.0"
+      }, home);
       expect(config.hostVersion).toBe(manifest.version);
+      expect(config.piVersion).toBe(PI_VERSION);
     } finally {
       await rm(home, { recursive: true, force: true });
     }
