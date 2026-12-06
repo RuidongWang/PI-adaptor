@@ -308,7 +308,12 @@ Host 只持久化令牌 SHA-256 哈希，不保存明文。设备记录至少包
 }
 ```
 
-已知 `itemType`：`message`、`tool`、`approval`、`input`、`image`、`error`。客户端必须保留未知 `itemType` 与原始 `content`，不得崩溃或当作成功。
+已知 `itemType`：`message`、`tool`、`compaction`、`approval`、`input`、`image`、`error`。客户端必须保留未知 `itemType` 与原始 `content`，不得崩溃或当作成功。
+
+`compaction` 表示 Pi 在会话历史中写入的上下文压缩边界：`text` 是摘要正文，
+`tokensBefore` 是压缩前上下文 token 数，`firstKeptEntryId` 是首个保留条目的 id。
+它既会出现在 `session/attach` / `session/history` 的历史项里，也会在实时压缩完成后
+以 `item.completed` 下发，客户端不应把它当作普通 assistant 消息折叠或隐藏。
 
 ### 3.6 Turn
 
@@ -779,7 +784,7 @@ Host 不自动导入旧 `~/.pi-desktop` provider 或密钥；现有配置必须�
 
 v2 CRUD 首版只接受 `authKind: api_key | none`。若只读外部 provider 带 OAuth 凭据，可出现在列表中但不可由 v2 新建或修改。
 
-`baseUrl` 出站策略：默认只允许 `https` 公网地址；拒绝 loopback、私网、链路本地、IPv6 映射私网、云元数据地址和重定向。DNS 解析结果必须固定到本次请求，连接时校验目标 IP 未变化。测试环境通过显式 allowlist 放行本地 mock。
+`baseUrl` 默认支持公网 HTTPS 和回环网关。服务器管理员可在 `config.json` 的 `allowedHttpProviderOrigins` 中登记远程 HTTP 服务的协议、主机和端口，允许访问该来源的公网或私网地址。创建、更新、发现模型和运行请求都应用此配置。链路本地、云元数据、IPv6 映射地址及重定向仍会被拒绝，连接到 DNS 校验后的地址。
 
 ### 9.4 `provider/delete`
 

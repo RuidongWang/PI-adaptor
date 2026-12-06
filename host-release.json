@@ -1,8 +1,8 @@
 {
   "schemaVersion": 2,
   "repository": "RuidongWang/PI-adaptor",
-  "version": "0.0.11",
-  "releaseTag": "pi-adaptor-v0.0.11",
+  "version": "0.0.12",
+  "releaseTag": "pi-adaptor-v0.0.12",
   "protocolVersion": "2.0.0",
   "runtime": {
     "serverName": "pi-adaptor"
@@ -19,14 +19,14 @@
   },
   "artifacts": {
     "linux-x64": {
-      "bundleDirectory": "pi-adaptor-0.0.11-linux-x64",
-      "file": "pi-adaptor-0.0.11-linux-x64.tar.gz",
-      "sha256": "33f98525d5660e85ec2492093c85fc5079e8721be7349e75504fea507e3550a4"
+      "bundleDirectory": "pi-adaptor-0.0.12-linux-x64",
+      "file": "pi-adaptor-0.0.12-linux-x64.tar.gz",
+      "sha256": "32c44746f11b94be375b7869ff48cdf1ca41c730b23b5cf075f94ab0c1283717"
     },
     "linux-arm64": {
-      "bundleDirectory": "pi-adaptor-0.0.11-linux-arm64",
-      "file": "pi-adaptor-0.0.11-linux-arm64.tar.gz",
-      "sha256": "614929ee91a004e4723229699249f9e2f4e246a9010914a8c549e482b5c756af"
+      "bundleDirectory": "pi-adaptor-0.0.12-linux-arm64",
+      "file": "pi-adaptor-0.0.12-linux-arm64.tar.gz",
+      "sha256": "90b7619a2bbe44b122f60d52a66e328f95f9eac26f598eba2c4aefd3a9455205"
     }
   }
 }

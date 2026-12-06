@@ -46,21 +46,21 @@ tunnel; do not expose the port publicly.
 # Version comes from package.json (single source); the script refuses to build
 # bytes whose runtime version differs from host-release.json.
 scripts/build-release.sh
-# -> release/pi-adaptor-0.0.11-linux-x64.tar.gz(+.sha256)
-# -> release/pi-adaptor-0.0.11-linux-arm64.tar.gz(+.sha256)
+# -> release/pi-adaptor-0.0.12-linux-x64.tar.gz(+.sha256)
+# -> release/pi-adaptor-0.0.12-linux-arm64.tar.gz(+.sha256)
 
 # The immutable release directory includes the full asset SHA-256.
 scripts/install.sh --install \
-  --bundle /absolute/path/pi-adaptor-0.0.11-linux-arm64 \
+  --bundle /absolute/path/pi-adaptor-0.0.12-linux-arm64 \
   --home "$HOME/.pi-adaptor" \
-  --version 0.0.11 \
+  --version 0.0.12 \
   --target linux-arm64 \
   --asset-sha256 <64-lowercase-hex> \
   --manifest-sha256 <64-lowercase-hex>
 ```
 
 `install.sh` publishes into
-`~/.pi-adaptor/releases/0.0.11-<full asset sha256>` and atomically replaces
+`~/.pi-adaptor/releases/0.0.12-<full asset sha256>` and atomically replaces
 `~/.pi-adaptor/current`. It also implements `--verify` and `--rollback` as
 defined in `docs/api/pi-adaptor-install-release.md`. The generated bootstrap
 uses the architecture-specific tarball selected from the server's `uname -m`.
@@ -82,11 +82,11 @@ jq '{step,status,error}' "$HOME/.pi-adaptor/.bootstrap/state.json"
 ```
 
 The expected active directory ends in
-`releases/0.0.11-<full asset sha256>`, the package is
-`@pi-ios/pi-adaptor 0.0.11`, the unit is active, and `ExecStart` contains
+`releases/0.0.12-<full asset sha256>`, the package is
+`@pi-ios/pi-adaptor 0.0.12`, the unit is active, and `ExecStart` contains
 `~/.pi-adaptor/current/dist/main.js`. A successful bootstrap state also has
 `status=ok` and an `error=null`; the app should report RACP
-`server.name=pi-adaptor` and `server.version=0.0.11`.
+`server.name=pi-adaptor` and `server.version=0.0.12`.
 
 ### Publishing
 
@@ -121,6 +121,27 @@ This Host is designed to run alongside the legacy PI-Desktop `pi-host` with
 ```sh
 pnpm start -- --home "$HOME/.pi-adaptor" --port 19445 --pair
 ```
+
+### Remote HTTP model providers
+
+For a model provider on a trusted network that serves only HTTP, add its HTTP
+origin to the running Host user's `~/.pi-adaptor/config.json` (or the file
+given to `--config`). Merge the setting into the existing JSON object.
+
+```json
+{
+  "allowedHttpProviderOrigins": ["http://192.168.1.20:8080"]
+}
+```
+
+Use the scheme, host and port in the configuration entry. After restarting
+PI-adaptor (`systemctl --user restart pi-adaptor.service` for a user unit), enter
+the full Base URL in the app, for example `http://192.168.1.20:8080/v1`.
+The entry authorizes provider creation and updates, model discovery, and model
+requests. Each entry matches one origin. The list is empty by default, and
+loopback model gateways also support HTTP. HTTP sends model API keys and
+messages in cleartext on the Host-to-provider connection. Use this setting on
+a trusted network.
 
 ## Security
 

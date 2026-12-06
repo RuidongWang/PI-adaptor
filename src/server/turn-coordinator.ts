@@ -518,6 +518,7 @@ export class TurnCoordinator {
       cwd: session.projectPath,
       sessionDir: this.deps.config.sessionRoots[0]!,
       sessionFile: nativePath,
+      allowedHttpProviderOrigins: this.deps.config.allowedHttpProviderOrigins,
       ...(skills ? { skills } : {}),
       provider: provider
         ? {

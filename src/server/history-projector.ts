@@ -1,6 +1,11 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { HostError } from "../errors.js";
 import type { AttachmentRecord, BlobStore } from "../media/blob-store.js";
+import {
+  compactionItemFromEntry,
+  isVisibleSessionEntry,
+  type ProjectedSessionItem
+} from "../pi/session-item-projection.js";
 import { messageText } from "../pi/session-catalog.js";
 import { publicAssistantMessage } from "../providers/runtime.js";
 
@@ -85,7 +90,8 @@ export async function itemFromEntry(
   entry: SessionEntry,
   sessionId: string,
   blobs: BlobStore
-) {
+): Promise<ProjectedSessionItem | null> {
+  if (entry.type === "compaction") return compactionItemFromEntry(entry);
   if (entry.type !== "message") return null;
   const message = (entry.message.role === "assistant" ? publicAssistantMessage(entry.message) : entry.message) as {
     role?: string;
@@ -112,7 +118,7 @@ export async function itemFromEntry(
 }
 
 export function historyItemPreview(
-  item: NonNullable<Awaited<ReturnType<typeof itemFromEntry>>>
+  item: ProjectedSessionItem
 ): Record<string, unknown> {
   const text = textPreview(item.text, HISTORY_TEXT_PREVIEW_BYTES);
   return {
@@ -131,10 +137,10 @@ export async function historyPage(
   limit: number,
   baseBytes: number
 ): Promise<{ items: Record<string, unknown>[]; hasMore: boolean }> {
-  const messages = entries.filter((entry) => entry.type === "message");
-  let end = messages.length;
+  const visibleEntries = entries.filter(isVisibleSessionEntry);
+  let end = visibleEntries.length;
   if (beforeItemId !== undefined) {
-    end = messages.findIndex((entry) => entry.id === beforeItemId);
+    end = visibleEntries.findIndex((entry) => entry.id === beforeItemId);
     if (end < 0) {
       throw new HostError("NOT_FOUND", "history item no longer exists", { field: "beforeItemId" });
     }
@@ -148,7 +154,7 @@ export async function historyPage(
   let bytes = baseBytes;
   let start = end;
   while (start > 0 && items.length < limit) {
-    const projected = await itemFromEntry(messages[start - 1]!, sessionId, blobs);
+    const projected = await itemFromEntry(visibleEntries[start - 1]!, sessionId, blobs);
     if (!projected) break;
     let item: Record<string, unknown> = projected;
     let itemBytes = Buffer.byteLength(JSON.stringify(item), "utf8") + (items.length > 0 ? 1 : 0);

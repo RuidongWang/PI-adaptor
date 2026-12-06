@@ -137,7 +137,10 @@ export class HostService {
     this.catalog = new NativeSessionCatalog(config.sessionRoots);
     this.journal = new EventJournal(config.dataDir);
     this.blobs = new BlobStore(config.dataDir);
-    this.providers = new ProviderStore(config.dataDir, { lookup: discoveryOptions.testOnly?.lookup });
+    this.providers = new ProviderStore(config.dataDir, {
+      lookup: discoveryOptions.testOnly?.lookup,
+      allowedHttpProviderOrigins: config.allowedHttpProviderOrigins
+    });
     this.skills = new SkillRegistry(config.dataDir, join(config.agentDir, ".."));
     this.idempotency = new IdempotencyStore(config.dataDir);
     this.turnStore = new TurnStore(config.dataDir);
@@ -173,6 +176,7 @@ export class HostService {
       journal: this.journal,
       blobs: this.blobs,
       providers: this.providers,
+      allowedHttpProviderOrigins: config.allowedHttpProviderOrigins,
       idempotency: this.idempotency,
       extensionSnapshots: this.extensionSnapshots,
       sessionLocks: this.sessionLocks,
@@ -677,7 +681,9 @@ export class HostService {
       if (Date.now() >= deadlineAt) {
         throw new ProviderDiscoveryError("UPSTREAM_TIMEOUT", "provider discovery deadline exceeded");
       }
-      return discoverProviderModels(input, { ...this.discoveryOptions, deadlineAt });
+      return discoverProviderModels(input, {
+        ...this.discoveryOptions, allowedHttpProviderOrigins: this.config.allowedHttpProviderOrigins, deadlineAt
+      });
     })();
     try {
       return await Promise.race([work, deadline]);

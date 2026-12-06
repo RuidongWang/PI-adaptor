@@ -4,6 +4,7 @@
   "sessionDir": "/home/ubuntu/.pi-adaptor/data/sessions",
   "port": 19445,
   "hostId": "pi-adaptor-aarch64",
+  "allowedHttpProviderOrigins": [],
   "direct": {
     "enabled": true,
     "host": "0.0.0.0",

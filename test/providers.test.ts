@@ -1,17 +1,88 @@
-import { mkdtemp, readFile, readdir } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { once } from "node:events";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { DeterministicAgentDriver } from "../src/agent/driver.js";
-import { ensureHostDirectories, parseHostConfig } from "../src/config.js";
+import { WorkerAgentDriver } from "../src/agent/worker-driver.js";
+import { ensureHostDirectories, loadHostConfig, parseHostConfig } from "../src/config.js";
 import type { ProviderDiscoveryRequest, ProviderDiscoveryTestOnly } from "../src/providers/discovery.js";
-import { ProviderStore } from "../src/providers/store.js";
+import { ProviderStore, type ProviderModel } from "../src/providers/store.js";
 import { HostService, type AuthContext } from "../src/server/host-service.js";
 
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+});
+
+const gatewayAddress = Object.values(networkInterfaces()).flat().find(address =>
+  address?.family === "IPv4" && !address.internal && !address.address.startsWith("169.254.")
+)?.address;
+
+it.skipIf(gatewayAddress === undefined)("uses a configured remote HTTP origin for discovery, saved providers and real model calls", async () => {
+  const requests: Array<{ path: string | undefined; authorization: string | undefined }> = [];
+  const gateway = createServer((request, response) => {
+    requests.push({ path: request.url, authorization: request.headers.authorization });
+    if (request.url === "/v1/models") {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ data: [{ id: "fixture" }] }));
+      return;
+    }
+    if (request.url !== "/v1/chat/completions") {
+      response.writeHead(404).end();
+      return;
+    }
+    request.resume();
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    const chunk = (delta: object, finishReason: string | null) => `data: ${JSON.stringify({
+      id: "fixture", object: "chat.completion.chunk", created: 1, model: "fixture",
+      choices: [{ index: 0, delta, finish_reason: finishReason }]
+    })}\n\n`;
+    response.end(chunk({ role: "assistant", content: "HTTP fixture reply" }, null) + chunk({}, "stop") + "data: [DONE]\n\n");
+  });
+  gateway.listen(0, gatewayAddress!);
+  await once(gateway, "listening");
+  onTestFinished(() => new Promise<void>((resolve, reject) => {
+    gateway.close(error => error ? reject(error) : resolve());
+    gateway.closeAllConnections();
+  }));
+  const origin = `http://${gatewayAddress}:${(gateway.address() as { port: number }).port}`;
+  const baseUrl = `${origin}/v1`;
+  const root = await mkdtemp(join(tmpdir(), "pi-adaptor-http-provider-"));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, "config.json"), JSON.stringify({ allowedHttpProviderOrigins: [origin] }));
+  const config = loadHostConfig(["--home", root], {}, root);
+  await ensureHostDirectories(config);
+  const service = new HostService(config, new WorkerAgentDriver(config.agentDir));
+  onTestFinished(() => service.shutdown());
+  await service.init();
+  const paired = await service.pair({}, (await service.createPairingToken()).token);
+  const auth = { device: await service.tokens.authenticate(paired.deviceToken) };
+  const apiKey = "fixture-http-key";
+  const { models } = await service.handle("provider/discover", { baseUrl, apiKey }, auth) as { models: ProviderModel[] };
+  expect(models.map(model => model.id)).toEqual(["fixture"]);
+  const providerInput = {
+    name: "Fixture", vendorKey: "fixture", type: "openai_compatible", protocol: "openai-completions",
+    baseUrl, authKind: "api_key", apiKey, models
+  };
+  const { provider } = await service.handle("provider/create", { provider: providerInput }, auth) as { provider: { id: string } };
+  await expect(service.handle("provider/update", { providerId: provider.id, provider: { ...providerInput, name: "HTTP Fixture" } }, auth))
+    .resolves.toMatchObject({ provider: { id: provider.id, name: "HTTP Fixture" } });
+  const project = await service.meta.registerProject(root, "Test project");
+  const { session } = await service.handle("session/create", { projectId: project.id, providerId: provider.id, modelId: "fixture" }, auth) as { session: { id: string } };
+  const sessionId = session.id;
+  const providerBinding = { providerId: provider.id, baseUrl };
+  await expect(service.handle("session/suggest-title", { sessionId, instruction: "Title prompt", apiKey, providerBinding }, auth))
+    .resolves.toEqual({ title: "HTTP fixture reply" });
+  const { turn } = await service.handle("turn/start", { sessionId, input: { text: "Turn prompt" }, apiKey, providerBinding }, auth) as { turn: { id: string } };
+  await vi.waitFor(async () => {
+    await expect(service.handle("turn/get", { turnId: turn.id }, auth)).resolves.toMatchObject({ turn: { status: "completed" } });
+  }, { timeout: 8_000 });
+  expect(requests).toEqual(["/v1/models", "/v1/chat/completions", "/v1/chat/completions"].map(path => ({
+    path, authorization: `Bearer ${apiKey}`
+  })));
 });
 
 describe("provider store", () => {

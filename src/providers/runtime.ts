@@ -4,22 +4,28 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { isIP } from "node:net";
 import { Agent, fetch as guardedFetch, type RequestInit } from "undici";
 import { HostError } from "../errors.js";
-import { endpointHostname, parseEndpoint, resolveEndpointAddresses } from "../security/endpoint.js";
+import { endpointHostname, isConfiguredHttpProviderOrigin, parseEndpoint, resolveEndpointAddresses } from "../security/endpoint.js";
 
-const modelOrigin = new AsyncLocalStorage<string>();
-const dispatcher = new Agent({
-  connect: {
-    lookup(hostname, options, callback) {
-      resolveEndpointAddresses(hostname).then(addresses => {
-        const matching = addresses.filter(address => !options.family || address.family === options.family);
-        const first = matching[0];
-        if (!first) callback(new Error("no approved address for requested family"), "");
-        else if (options.all) callback(null, matching);
-        else callback(null, first.address, first.family);
-      }, error => callback(error as NodeJS.ErrnoException, ""));
+const modelEndpoint = new AsyncLocalStorage<{ origin: string; allowedHttpProviderOrigins: readonly string[] }>();
+
+function modelDispatcher(allowPrivateNetwork: boolean): Agent {
+  return new Agent({
+    connect: {
+      lookup(hostname, options, callback) {
+        resolveEndpointAddresses(hostname, { allowPrivateNetwork }).then(addresses => {
+          const matching = addresses.filter(address => !options.family || address.family === options.family);
+          const first = matching[0];
+          if (!first) callback(new Error("no approved address for requested family"), "");
+          else if (options.all) callback(null, matching);
+          else callback(null, first.address, first.family);
+        }, error => callback(error as NodeJS.ErrnoException, ""));
+      }
     }
-  }
-});
+  });
+}
+
+const dispatcher = modelDispatcher(false);
+const configuredHttpDispatcher = modelDispatcher(true);
 let fetchGuardInstalled = false;
 
 function installModelFetchGuard(): void {
@@ -29,21 +35,22 @@ function installModelFetchGuard(): void {
   // Gemini does not accept a custom fetch. Scope the shared hook to SDK model
   // requests so unrelated Host and extension traffic retains platform behavior.
   globalThis.fetch = async (input, init) => {
-    const origin = modelOrigin.getStore();
-    if (origin === undefined) return fetch(input, init);
-    const url = parseEndpoint(input instanceof Request ? input.url : String(input));
-    if (url.origin !== origin) throw new HostError("INVALID_ARGUMENT", "model request changed endpoint");
+    const endpoint = modelEndpoint.getStore();
+    if (endpoint === undefined) return fetch(input, init);
+    const url = parseEndpoint(input instanceof Request ? input.url : String(input), endpoint);
+    if (url.origin !== endpoint.origin) throw new HostError("INVALID_ARGUMENT", "model request changed endpoint");
     const hostname = endpointHostname(url);
+    const allowPrivateNetwork = isConfiguredHttpProviderOrigin(url, endpoint.allowedHttpProviderOrigins);
     // Node skips lookup for literals; named destinations are checked by the
     // connector and only the returned addresses can be dialed.
-    if (isIP(hostname)) await resolveEndpointAddresses(hostname);
+    if (isIP(hostname)) await resolveEndpointAddresses(hostname, { allowPrivateNetwork });
     const request = new Request(input, init);
     const options: RequestInit = {
       method: request.method,
       headers: [...request.headers],
       ...(request.body ? { body: request.body, duplex: "half" } : {}),
       signal: request.signal,
-      dispatcher,
+      dispatcher: allowPrivateNetwork ? configuredHttpDispatcher : dispatcher,
       redirect: "error"
     };
     // Fetch and dispatcher must come from the same Undici version.
@@ -61,9 +68,11 @@ const emptyCredentials: CredentialStore = {
 export async function createProviderRuntime(
   providerId: string,
   config: Omit<Parameters<ModelRuntime["registerProvider"]>[1], "apiKey">,
-  apiKey: string
+  apiKey: string,
+  allowedHttpProviderOrigins: readonly string[] = []
 ): Promise<ModelRuntime> {
-  const origin = parseEndpoint(config.baseUrl ?? "").origin;
+  const origin = parseEndpoint(config.baseUrl ?? "", { allowedHttpProviderOrigins }).origin;
+  const endpoint = { origin, allowedHttpProviderOrigins };
   installModelFetchGuard();
   const runtime = await ModelRuntime.create({ credentials: emptyCredentials, modelsPath: null });
   // The SDK interprets registered key configuration. The runtime credential is literal.
@@ -73,10 +82,10 @@ export async function createProviderRuntime(
   const streamSimple = runtime.streamSimple.bind(runtime);
   const complete = runtime.complete.bind(runtime);
   const completeSimple = runtime.completeSimple.bind(runtime);
-  runtime.stream = (...args) => modelOrigin.run(origin, () => stream(...args));
-  runtime.streamSimple = (...args) => modelOrigin.run(origin, () => streamSimple(...args));
-  runtime.complete = (...args) => modelOrigin.run(origin, () => complete(...args));
-  runtime.completeSimple = (...args) => modelOrigin.run(origin, () => completeSimple(...args));
+  runtime.stream = (...args) => modelEndpoint.run(endpoint, () => stream(...args));
+  runtime.streamSimple = (...args) => modelEndpoint.run(endpoint, () => streamSimple(...args));
+  runtime.complete = (...args) => modelEndpoint.run(endpoint, () => complete(...args));
+  runtime.completeSimple = (...args) => modelEndpoint.run(endpoint, () => completeSimple(...args));
   return runtime;
 }
 

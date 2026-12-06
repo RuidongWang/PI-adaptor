@@ -34,6 +34,7 @@ describe("host config", () => {
     expect(config.runDir).toBe(join(v2Home, "run"));
     expect(config.port).toBe(0);
     expect(config.providerSeedFile).toBeNull();
+    expect(config.allowedHttpProviderOrigins).toEqual([]);
     expect(config.direct).toEqual({
       enabled: false,
       host: "",
@@ -93,6 +94,22 @@ describe("host config", () => {
     expect(fromCli.port).toBe(44003);
     expect(fromCli.agentDir).toBe("/tmp/cli-agent");
     expect(fromCli.providerSeedFile).toBe("/tmp/from-flag.json");
+  });
+
+  it("accepts only exact HTTP provider origins in the server config", () => {
+    const config = parseHostConfig([], {}, "/home/tester", {
+      allowedHttpProviderOrigins: ["http://MODELS.example:80/", "http://models.example", "http://192.168.1.20:8080"]
+    });
+    expect(config.allowedHttpProviderOrigins).toEqual(["http://models.example", "http://192.168.1.20:8080"]);
+    for (const value of [
+      null, "http://models.example", [false], ["https://models.example"], ["http://models.example:0"],
+      ["http://*.example"], ["http://models.example/v1"], ["http://models.example/?"],
+      ["http://models.example/#"], ["http://user:secret@models.example"]
+    ]) {
+      expect(() => parseHostConfig([], {}, "/home/tester", {
+        allowedHttpProviderOrigins: value as string[]
+      })).toThrow(/allowedHttpProviderOrigins/);
+    }
   });
 
   it("keeps the namespaced env over the deprecated shared aliases", () => {

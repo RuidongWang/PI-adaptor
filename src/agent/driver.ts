@@ -7,13 +7,15 @@ import {
   createAgentSession,
   loadSkills,
   type ExtensionError,
-  type AgentSessionEvent
+  type AgentSessionEvent,
+  type CompactionEntry
 } from "@earendil-works/pi-coding-agent";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import { HostError } from "../errors.js";
 import { providerApi } from "../providers/protocol.js";
 import { createProviderRuntime, publicAssistantMessage } from "../providers/runtime.js";
 import { messageText, openNativeSessionForWrite } from "../pi/session-catalog.js";
+import { compactionItemFromEntry } from "../pi/session-item-projection.js";
 import { uuid } from "../util/id.js";
 import type { ExtensionRegistry } from "../extensions/registry.js";
 import { HOST_APPROVAL_PATH, hostApprovalExtension } from "../extensions/approval.js";
@@ -38,6 +40,7 @@ export type AgentTurnRequest = {
   cwd: string;
   sessionDir: string;
   sessionFile?: string | undefined;
+  allowedHttpProviderOrigins?: readonly string[];
   skills?: Array<{ name: string; filePath: string }>;
   provider?: {
     id: string;
@@ -225,7 +228,7 @@ export class PiAgentDriver implements AgentDriver {
             maxTokens: model.maxTokens,
             reasoning: model.thinkingLevels.length > 0
           }))
-        }, request.provider.apiKey ?? "none");
+        }, request.provider.apiKey ?? "none", request.allowedHttpProviderOrigins);
         const model = runtime.getModel(request.provider.id, request.modelId);
         if (!model) throw new HostError("PROVIDER_NOT_CONFIGURED", "model is not configured");
         const settings = SettingsManager.inMemory({
@@ -347,6 +350,15 @@ export class PiAgentDriver implements AgentDriver {
         // id for the whole message so clients can append deltas into one bubble.
         let streamItemId: string | null = null;
         const toolOutput = new ToolOutputDeltaTracker();
+        const publishedCompactions = new Set<string>();
+        const publishCompaction = (entry: CompactionEntry) => {
+          if (publishedCompactions.has(entry.id)) return;
+          publishedCompactions.add(entry.id);
+          request.onEvent({
+            kind: "item.completed",
+            payload: { item: compactionItemFromEntry(entry) }
+          });
+        };
         unsubscribe = session.subscribe((event: AgentSessionEvent) => {
           const type = event.type;
           if (type === "message_start") {
@@ -435,6 +447,13 @@ export class PiAgentDriver implements AgentDriver {
                 result: event.result ?? {}
               }
             });
+          } else if (type === "entry_appended") {
+            if (event.entry.type === "compaction") publishCompaction(event.entry);
+          } else if (type === "compaction_end") {
+            if (event.result && !event.aborted) {
+              const entry = session?.sessionManager.getBranch().findLast((candidate) => candidate.type === "compaction");
+              if (entry?.type === "compaction") publishCompaction(entry);
+            }
           } else if (type === "agent_settled") {
             // The prompt resolves after this callback. Terminal delivery waits for shutdown/dispose.
           }

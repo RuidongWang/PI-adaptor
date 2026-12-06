@@ -9,12 +9,15 @@ import { TextDecoder } from "node:util";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import {
   addressKind,
+  allowsProviderAddress,
   canonicalAllowlistEntry,
   isLocalOrMetadataHostname,
   isLoopbackHostname,
   parseAddress,
-  privateAddressAllowed
+  privateAddressAllowed,
+  type ParsedAddress
 } from "../security/address-policy.js";
+import { isConfiguredHttpProviderOrigin } from "../security/endpoint.js";
 import type { ProviderModel } from "./store.js";
 import { providerApi, type ProviderApi } from "./protocol.js";
 
@@ -97,7 +100,6 @@ export type ProviderDiscoveryConnectOptions = {
   servername: string | undefined;
   rejectUnauthorized: true;
   signal: AbortSignal;
-  /** Plain HTTP is only accepted for loopback gateways (no certificate to verify). */
   scheme?: "https" | "http";
 };
 
@@ -139,6 +141,7 @@ export type ProviderDiscoveryTestOnly = {
 };
 
 export type ProviderDiscoveryOptions = {
+  allowedHttpProviderOrigins?: readonly string[];
   testOnly?: ProviderDiscoveryTestOnly;
   /** Absolute epoch deadline shared with saved-provider snapshot reads, when supplied. */
   deadlineAt?: number;
@@ -151,6 +154,7 @@ type NormalizedEndpoint = {
   port: number;
   servername: string | undefined;
   scheme: "https" | "http";
+  allowPrivateNetwork: boolean;
 };
 
 function failure(
@@ -185,7 +189,7 @@ function rawHostname(raw: string): string | null {
   return colon < 0 ? withoutUserinfo : withoutUserinfo.slice(0, colon);
 }
 
-function normalizeEndpoint(raw: string): NormalizedEndpoint {
+function normalizeEndpoint(raw: string, allowedHttpProviderOrigins?: readonly string[]): NormalizedEndpoint {
   if (typeof raw !== "string" || raw.length === 0) throw invalidUrl("invalid_url");
   if (/\s/.test(raw)) throw invalidUrl("whitespace");
   if (raw.includes("?")) throw invalidUrl("query");
@@ -205,7 +209,8 @@ function normalizeEndpoint(raw: string): NormalizedEndpoint {
     ? bracketedHostname.slice(1, -1)
     : bracketedHostname;
   if (hostname === "") throw invalidUrl("hostname");
-  if (url.protocol === "http:" && !isLoopbackHostname(hostname)) throw invalidUrl("scheme");
+  const allowPrivateNetwork = isConfiguredHttpProviderOrigin(url, allowedHttpProviderOrigins);
+  if (url.protocol === "http:" && !isLoopbackHostname(hostname) && !allowPrivateNetwork) throw invalidUrl("scheme");
   const originalHostname = rawHostname(raw);
   if (!originalHostname || originalHostname.includes("%")) throw invalidUrl("hostname");
   const literal = parseAddress(hostname);
@@ -232,7 +237,8 @@ function normalizeEndpoint(raw: string): NormalizedEndpoint {
     hostHeader: url.host,
     port,
     servername: literal ? undefined : hostname.toLowerCase(),
-    scheme: url.protocol === "http:" ? "http" : "https"
+    scheme: url.protocol === "http:" ? "http" : "https",
+    allowPrivateNetwork
   };
 }
 
@@ -679,10 +685,13 @@ async function executeDiscovery(
     if (signal.aborted || Date.now() >= deadlineAt) throw timeoutFailure();
   };
   assertDeadline();
-  const endpoint = normalizeEndpoint(input.baseUrl);
+  const endpoint = normalizeEndpoint(input.baseUrl, options.allowedHttpProviderOrigins);
   validateApiKey(input.apiKey);
   assertDeadline();
   const allowlist = new Set((options.testOnly?.allowPrivateHosts ?? []).map(canonicalAllowlistEntry));
+  const addressAllowed = (address: ParsedAddress) =>
+    allowsProviderAddress(endpoint.hostname, address, true, endpoint.allowPrivateNetwork) ||
+    (allowlist.size > 0 && addressKind(address) !== "transition" && privateAddressAllowed(endpoint.hostname, address, allowlist));
   if (isLocalOrMetadataHostname(endpoint.hostname)
       && !isLoopbackHostname(endpoint.hostname)
       && !allowlist.has(canonicalAllowlistEntry(endpoint.hostname))) {
@@ -709,11 +718,7 @@ async function executeDiscovery(
   for (const answer of answers) {
     const parsed = parseAddress(answer.address);
     if (!parsed) throw rejected("dns");
-    const kind = addressKind(parsed);
-    if (kind === "transition") throw rejected("private_address");
-    if (kind === "private" && !privateAddressAllowed(endpoint.hostname, parsed, allowlist)) {
-      throw rejected("private_address");
-    }
+    if (!addressAllowed(parsed)) throw rejected("private_address");
     pinned.add(parsed.canonical);
   }
   if (pinned.size === 0) throw rejected("dns");
@@ -722,11 +727,7 @@ async function executeDiscovery(
     if (!remoteAddress) throw rejected("public_address_changed");
     const parsed = parseAddress(remoteAddress);
     if (!parsed) throw rejected("public_address_changed");
-    const kind = addressKind(parsed);
-    if (kind === "transition") throw rejected("private_address");
-    if (kind === "private" && !privateAddressAllowed(endpoint.hostname, parsed, allowlist)) {
-      throw rejected("private_address");
-    }
+    if (!addressAllowed(parsed)) throw rejected("private_address");
     if (!pinned.has(parsed.canonical)) throw rejected("public_address_changed");
   };
 

@@ -382,9 +382,16 @@ export class NativeSessionCatalog {
       const item = entries.find((candidate) => candidate.type === "message" && candidate.id === itemId)
         ?? entries.findLast((candidate) => candidate.type === "message"
           && candidate.message.role === "toolResult" && candidate.message.toolCallId === itemId);
-      if (!item || item.type !== "message") throw new HostError("NOT_FOUND", "history item no longer exists");
-      const message = item.message.role === "assistant" ? publicAssistantMessage(item.message) : item.message;
-      const body = Buffer.from(messageText("content" in message ? message.content : undefined), "utf8");
+      const compaction = entries.find((candidate) => candidate.type === "compaction" && candidate.id === itemId);
+      let body: Buffer;
+      if (item?.type === "message") {
+        const message = item.message.role === "assistant" ? publicAssistantMessage(item.message) : item.message;
+        body = Buffer.from(messageText("content" in message ? message.content : undefined), "utf8");
+      } else if (compaction?.type === "compaction") {
+        body = Buffer.from(compaction.summary, "utf8");
+      } else {
+        throw new HostError("NOT_FOUND", "history item no longer exists");
+      }
       entry = { sessionId, version, body };
     }
     const { body } = entry;

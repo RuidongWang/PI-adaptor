@@ -208,9 +208,21 @@ export function isLocalOrMetadataHostname(hostname: string): boolean {
     host === "metadata.oraclecloud.internal" || host.endsWith(".metadata.oraclecloud.internal");
 }
 
-export function allowsProviderAddress(hostname: string, address: string, allowLoopback: boolean): boolean {
-  const parsed = parseAddress(address);
-  if (!parsed) return false;
-  if (isLoopbackHostname(hostname)) return allowLoopback && isLoopbackAddress(parsed);
-  return !isLocalOrMetadataHostname(hostname) && addressKind(parsed) === "public";
+const PROVIDER_PRIVATE_IPV4_RANGES = [
+  ["10.0.0.0", 8], ["100.64.0.0", 10], ["172.16.0.0", 12], ["192.168.0.0", 16]
+] as const;
+
+function isPrivateProviderAddress(address: ParsedAddress): boolean {
+  if (address.version === 4) {
+    return address.canonical !== "100.100.100.200" &&
+      PROVIDER_PRIVATE_IPV4_RANGES.some(([base, bits]) => inIPv4Range(address.ipv4, base, bits));
+  }
+  return address.canonical !== "fd00:ec2::254" && address.canonical !== "fd20:ce::254" &&
+    inIPv6Range(address.words, "fc00::", 7);
+}
+
+export function allowsProviderAddress(hostname: string, address: ParsedAddress, allowLoopback: boolean, allowPrivateNetwork = false): boolean {
+  if (isLoopbackHostname(hostname)) return allowLoopback && isLoopbackAddress(address);
+  return !isLocalOrMetadataHostname(hostname) &&
+    (addressKind(address) === "public" || (allowPrivateNetwork && isPrivateProviderAddress(address)));
 }

@@ -44,6 +44,7 @@ export type HostConfig = {
   /** JSON file of providers (with plaintext keys) seeded into the v2 provider
    * store at startup, or null when disabled. Test/bootstrap only. */
   providerSeedFile: string | null;
+  allowedHttpProviderOrigins: readonly string[];
   port: number;
   pair: boolean;
   hostId: string;
@@ -54,8 +55,8 @@ export type HostConfig = {
 };
 
 /**
- * Config file shape at `<home>/config.json`. Every key is optional; a key set
- * here is a default that CLI flags and `PI_ADAPTOR_*` env vars still override.
+ * Config file shape at `<home>/config.json`. Every key is optional. Where
+ * supported, CLI flags and `PI_ADAPTOR_*` env vars override these values.
  */
 export type HostConfigFile = {
   dataDir?: string;
@@ -65,6 +66,7 @@ export type HostConfigFile = {
   pair?: boolean;
   hostId?: string;
   providerSeedFile?: string;
+  allowedHttpProviderOrigins?: string[];
   direct?: DirectConfigFile;
   extensions?: unknown;
 };
@@ -115,6 +117,18 @@ function numberFromPort(raw: unknown, source: string): number {
     throw new Error(`invalid port (${source}): ${String(raw)}`);
   }
   return port;
+}
+
+function parseAllowedHttpProviderOrigins(value: unknown): string[] {
+  if (value === undefined) return [];
+  const message = "invalid allowedHttpProviderOrigins: expected an array of HTTP origins, such as http://192.168.1.20:8080";
+  if (!Array.isArray(value)) throw new Error(message);
+  const origins = value.map((entry: unknown) => {
+    const url = typeof entry === "string" && /^http:\/\/[^/?#@*%\\\s]+\/?$/i.test(entry) ? URL.parse(entry) : null;
+    if (!url || url.port === "0") throw new Error(message);
+    return url.origin;
+  });
+  return [...new Set(origins)];
 }
 
 const DIRECT_CONFIG_KEYS = new Set([
@@ -292,6 +306,7 @@ export function parseHostConfig(
     runDir: join(homeDir, "run"),
     configFile: null,
     providerSeedFile: rawSeedFile ? resolve(rawSeedFile) : null,
+    allowedHttpProviderOrigins: parseAllowedHttpProviderOrigins(fileConfig.allowedHttpProviderOrigins),
     port,
     pair: args.includes("--pair") || env.PI_ADAPTOR_PAIR === "1" || fileConfig.pair === true,
     hostId: valueAfter(args, "--host-id") ?? env.PI_ADAPTOR_HOST_ID ?? fileConfig.hostId ?? "",

@@ -251,6 +251,21 @@ describe("provider model discovery address policy and DNS pinning", () => {
     expect(allowed.connect).toHaveBeenCalledTimes(1);
   });
 
+  it("discovers a configured HTTP provider through its pinned private address", async () => {
+    const origin = "http://models.internal:8080";
+    const harness = makeHarness({ addresses: ["192.168.1.20"] });
+    const options = { allowedHttpProviderOrigins: [origin], testOnly: harness.testOnly };
+    await expect(discoverProviderModels({ baseUrl: `${origin}/v1`, apiKey: "fixture-key" }, options))
+      .resolves.toMatchObject({ models: expect.any(Array) });
+    expect(harness.connectOptions).toMatchObject([{ address: "192.168.1.20", port: 8080, scheme: "http" }]);
+    expect(harness.requests).toMatchObject([{ path: "/v1/models", headers: { Authorization: "Bearer fixture-key" } }]);
+
+    const moved = makeHarness({ addresses: ["192.168.1.20"], remoteAddress: "192.168.1.21" });
+    await expect(discoverProviderModels({ baseUrl: `${origin}/v1`, apiKey: "fixture-key" }, { ...options, testOnly: moved.testOnly }))
+      .rejects.toMatchObject({ code: "ENDPOINT_REJECTED", data: { reason: "public_address_changed" } });
+    expect(moved.requests).toHaveLength(0);
+  });
+
   it("never lets the test-only allowlist enable mapped or transition addresses", async () => {
     const harness = makeHarness({
       addresses: ["::ffff:127.0.0.1"],

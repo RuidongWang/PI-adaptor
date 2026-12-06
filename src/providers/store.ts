@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { HostError } from "../errors.js";
 import { CachedJsonDocument } from "../util/cached-json-document.js";
 import { purgeSecretDirectory } from "../security/secrets.js";
-import { assertPublicHttpsEndpoint, type EndpointPolicy } from "../security/endpoint.js";
+import { assertProviderEndpoint, type EndpointPolicy } from "../security/endpoint.js";
 import { uuid } from "../util/id.js";
 import { SerialQueue } from "../util/serial-queue.js";
 
@@ -87,7 +87,7 @@ export class ProviderStore {
 
   async create(input: ProviderInput, now = new Date()) {
     return this.writes.run(async () => {
-      await assertPublicHttpsEndpoint(input.baseUrl, this.endpointPolicy);
+      await assertProviderEndpoint(input.baseUrl, this.endpointPolicy);
       if (input.authKind === "api_key" && !input.apiKey) {
         throw new HostError("INVALID_ARGUMENT", "apiKey is required for api_key provider");
       }
@@ -114,7 +114,7 @@ export class ProviderStore {
 
   async update(id: string, input: ProviderInput, now = new Date()) {
     return this.writes.run(async () => {
-      await assertPublicHttpsEndpoint(input.baseUrl, this.endpointPolicy);
+      await assertProviderEndpoint(input.baseUrl, this.endpointPolicy);
       const data = await this.load();
       const record = data.providers.find((entry) => entry.id === id);
       if (!record) throw new HostError("NOT_FOUND", "provider not found");

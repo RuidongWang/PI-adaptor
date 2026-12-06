@@ -55,6 +55,7 @@ export type SessionServiceDeps = {
   journal: EventJournal;
   blobs: BlobStore;
   providers: ProviderStore;
+  allowedHttpProviderOrigins: readonly string[];
   idempotency: IdempotencyStore;
   extensionSnapshots: ExtensionSnapshotStore;
   sessionLocks: KeyedMutex;
@@ -483,7 +484,8 @@ export class SessionService {
           }
         ]
       },
-      provider.authKind === "api_key" ? apiKey! : "none"
+      provider.authKind === "api_key" ? apiKey! : "none",
+      this.deps.allowedHttpProviderOrigins
     );
     const model = runtime.getModel(provider.id, modelId);
     if (!model) throw new HostError("PROVIDER_NOT_CONFIGURED", "model is not configured");

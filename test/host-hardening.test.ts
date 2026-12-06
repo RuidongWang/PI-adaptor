@@ -11,7 +11,7 @@ import type { TurnStore } from "../src/server/turn-store.js";
 import { EventJournal, type HostEvent } from "../src/events/journal.js";
 import { SkillRegistry } from "../src/skills/registry.js";
 import type { AuthContext } from "../src/server/host-service.js";
-import { assertPublicHttpsEndpoint, resolveEndpointAddresses } from "../src/security/endpoint.js";
+import { assertProviderEndpoint, resolveEndpointAddresses } from "../src/security/endpoint.js";
 
 /** A driver whose turns stay running until aborted, so busy/queue paths are testable. */
 class ControlledDriver implements AgentDriver {
@@ -134,7 +134,7 @@ it("applies the endpoint policy in test-named data directories and to resolved c
   await expect(resolveEndpointAddresses("provider.example", { lookup })).resolves.toEqual([{ address: "8.8.8.8", family: 4 }]);
   expect(lookup).toHaveBeenCalledOnce();
   await expect(resolveEndpointAddresses("provider.example", { lookup: async () => [{ address: "192.168.1.20" }] })).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
-  await expect(assertPublicHttpsEndpoint("http://127.0.0.1:1234/v1")).resolves.toBeInstanceOf(URL);
+  await expect(assertProviderEndpoint("http://127.0.0.1:1234/v1")).resolves.toBeInstanceOf(URL);
 });
 
 function makeService(config: ReturnType<typeof parseHostConfig>, driver: AgentDriver): HostService {
