@@ -73,7 +73,11 @@ make_production_tree() {
       --os=linux \
       --libc=glibc
   )
-  rm -rf "$destination/node_modules/.bin"
+  # These pnpm bookkeeping files are not needed at runtime and can contain
+  # the builder's absolute store path or workspace information.
+  rm -rf "$destination/node_modules/.bin" \
+    "$destination/node_modules/.modules.yaml" \
+    "$destination/node_modules/.pnpm-workspace-state-v1.json"
 }
 
 prune_target_native_dependencies() {
