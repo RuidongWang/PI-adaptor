@@ -3,11 +3,16 @@ import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { checkScenarios } from "./fixtures/scenarios.js";
 import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { SkillRegistry } from "../src/skills/registry.js";
 
 describe("skill registry", () => {
-  it("cleans cloned directories after success and failure", async () => {
+  it("cleans temporary clones and installs pinned history without fetching the default branch", async () => {
+    await checkScenarios(cloneCleanup, pinnedCommit);
+  });
+
+  async function cloneCleanup() {
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-skill-clone-"));
     const bin = join(root, "bin");
     await mkdir(bin);
@@ -26,8 +31,9 @@ describe("skill registry", () => {
       else process.env.PATH = originalPath;
       await rm(root, { recursive: true, force: true });
     }
-  });
-  it("installs an older pinned commit without fetching the default branch", async () => {
+  }
+
+  async function pinnedCommit() {
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-skill-pin-"));
     const originalPath = process.env.PATH;
     const originalRepo = process.env.PI_TEST_SKILL_GIT_REPO;
@@ -77,8 +83,13 @@ exec ${git} ${gitArgs.join(" ")} "\${args[@]}"
       else process.env.PI_TEST_SKILL_GIT_REPO = originalRepo;
       await rm(root, { recursive: true, force: true });
     }
+  }
+
+  it("installs and updates immutable directory versions only inside the permitted root", async () => {
+    await checkScenarios(invalidPaths, directoryVersions);
   });
-  it("rejects traversal names and source directories outside the allowed root", async () => {
+
+  async function invalidPaths() {
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-skill-safe-"));
     const source = join(root, "source");
     const outside = await mkdtemp(join(tmpdir(), "pi-adaptor-outside-"));
@@ -88,8 +99,9 @@ exec ${git} ${gitArgs.join(" ")} "\${args[@]}"
     await expect(registry.install({ type: "directory", path: source })).rejects.toMatchObject({ code: "SKILL_SOURCE_UNAVAILABLE" });
     await symlink(outside, join(source, "link"));
     await expect(registry.install({ type: "directory", path: source, subdir: "link" })).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
-  });
-  it("installs immutable directory versions, updates, and deletes", async () => {
+  }
+
+  async function directoryVersions() {
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-skill-"));
     const source = join(root, "source");
     await mkdir(source, { recursive: true });
@@ -111,5 +123,5 @@ exec ${git} ${gitArgs.join(" ")} "\${args[@]}"
     expect(await registry.list()).toHaveLength(0);
     expect(await registry.activeSkills()).toEqual([]);
     expect((await readdir(first.path)).includes("SKILL.md")).toBe(true);
-  });
+  }
 });

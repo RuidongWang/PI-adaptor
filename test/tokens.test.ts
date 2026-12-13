@@ -2,18 +2,23 @@ import { createHash } from "node:crypto";
 import { chmod, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it, onTestFinished } from "vitest";
+import { describe, expect, it } from "vitest";
+import { checkScenarios, onScenarioFinished } from "./fixtures/scenarios.js";
 import { HostError } from "../src/errors.js";
 import { TokenStore } from "../src/security/tokens.js";
 
 async function makeStore() {
   const root = await mkdtemp(join(tmpdir(), "pi-adaptor-tokens-"));
-  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  onScenarioFinished(() => rm(root, { recursive: true, force: true }));
   return { root, store: new TokenStore(root) };
 }
 
 describe("token store", () => {
-  it("authenticates alternating devices without writes and tolerates read-only metadata", async () => {
+  it("isolates device authentication and serializes pairing and revocation without read-side writes", async () => {
+    await checkScenarios(readOnlyAuthentication, concurrentPairAndRevoke, independentStores);
+  });
+
+  async function readOnlyAuthentication() {
     const { root, store } = await makeStore();
     const first = await store.pair((await store.createPairingToken()).token, "one");
     const second = await store.pair((await store.createPairingToken()).token, "two");
@@ -28,8 +33,9 @@ describe("token store", () => {
       expect((await cold.authenticate(first.deviceToken, new Date(Date.now() + 120_000))).deviceId).toBe(first.deviceId);
       await cold.waitForWrites();
     } finally { await chmod(join(root, "meta"), 0o700); }
-  });
-  it("serializes simultaneous pair and revoke operations", async () => {
+  }
+
+  async function concurrentPairAndRevoke() {
     const { store } = await makeStore();
     const pairing = await store.createPairingToken();
     const attempts = await Promise.allSettled([store.pair(pairing.token, "a"), store.pair(pairing.token, "b")]);
@@ -37,9 +43,9 @@ describe("token store", () => {
     const paired = attempts.find((result) => result.status === "fulfilled") as PromiseFulfilledResult<{ deviceId: string; deviceToken: string }>;
     await Promise.allSettled([store.authenticate(paired.value.deviceToken), store.revoke(paired.value.deviceId)]);
     await expect(store.authenticate(paired.value.deviceToken)).rejects.toMatchObject({ code: "UNAUTHORIZED" });
-  });
+  }
 
-  it("isolates paired devices across separate stores", async () => {
+  async function independentStores() {
     const { store: first } = await makeStore();
     const { store: second } = await makeStore();
     const firstPair = await first.createPairingToken();
@@ -51,9 +57,13 @@ describe("token store", () => {
     expect((await second.listDevices()).map(device => device.deviceId)).toEqual([secondDevice.deviceId]);
     await expect(first.authenticate(secondDevice.deviceToken)).rejects.toMatchObject({ code: "UNAUTHORIZED" });
     await expect(second.authenticate(firstDevice.deviceToken)).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+  }
+
+  it("accepts only live single-use pairing tokens and stores token hashes", async () => {
+    await checkScenarios(pairOnce, expiryAndRevocation);
   });
 
-  it("pairs once, authenticates, and stores only hashes", async () => {
+  async function pairOnce() {
     const { root, store } = await makeStore();
     const pairing = await store.createPairingToken(600, new Date("2026-01-01T00:00:00Z"));
     expect(pairing.token).toMatch(/^ppt2\./);
@@ -74,9 +84,9 @@ describe("token store", () => {
     await expect(store.pair(pairing.token, "replay", new Date("2026-01-01T00:03:00Z"))).rejects.toMatchObject({
       code: "PAIRING_FAILED"
     });
-  });
+  }
 
-  it("rejects expired pairing tokens and revoked devices", async () => {
+  async function expiryAndRevocation() {
     const { store } = await makeStore();
     const pairing = await store.createPairingToken(60, new Date("2026-01-01T00:00:00Z"));
     await expect(
@@ -89,9 +99,13 @@ describe("token store", () => {
     await expect(
       store.authenticate(paired.deviceToken, new Date("2026-01-01T00:02:00Z"))
     ).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+  }
+
+  it("keeps old credentials until confirmed rotation and discards unconfirmed rotation on restart", async () => {
+    await checkScenarios(rotationOverlap, unconfirmedRotation);
   });
 
-  it("retains the token overlap until the matching rotation is confirmed", async () => {
+  async function rotationOverlap() {
     const { store } = await makeStore();
     const pairing = await store.createPairingToken(60, new Date("2026-01-01T00:00:00Z"));
     const paired = await store.pair(pairing.token, "iPhone", new Date("2026-01-01T00:00:10Z"));
@@ -109,9 +123,9 @@ describe("token store", () => {
     await expect(
       store.authenticate(paired.deviceToken, new Date("2026-01-01T00:03:00Z"))
     ).rejects.toMatchObject({ code: "UNAUTHORIZED" });
-  });
+  }
 
-  it("voids an unconfirmed rotation after restart, keeping the old token valid", async () => {
+  async function unconfirmedRotation() {
     const { root, store } = await makeStore();
     const pairing = await store.createPairingToken(60, new Date("2026-01-01T00:00:00Z"));
     const paired = await store.pair(pairing.token, "iPhone", new Date("2026-01-01T00:00:10Z"));
@@ -127,5 +141,5 @@ describe("token store", () => {
     await expect(
       restarted.authenticate(rotated.deviceToken, new Date("2026-01-01T00:20:00Z"))
     ).rejects.toMatchObject({ code: "UNAUTHORIZED" });
-  });
+  }
 });

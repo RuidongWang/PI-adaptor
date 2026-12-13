@@ -2,24 +2,22 @@ import { describe, expect, it } from "vitest";
 import { SerialQueue } from "../src/util/serial-queue.js";
 
 describe("SerialQueue", () => {
-  it("runs work in submission order", async () => {
+  it("runs submissions in order and continues after a rejected job", async () => {
     const queue = new SerialQueue();
     const order: number[] = [];
     await Promise.all([1, 2, 3].map(value => queue.run(async () => {
       await Promise.resolve();
       order.push(value);
     })));
-    expect(order).toEqual([1, 2, 3]);
-  });
+    expect.soft(order).toEqual([1, 2, 3]);
 
-  it("keeps later work runnable after a failure", async () => {
-    const queue = new SerialQueue();
-    const failed = queue.run(async () => {
+    const retryQueue = new SerialQueue();
+    const failed = retryQueue.run(async () => {
       throw new Error("fixture");
     });
-    const next = queue.run(async () => "next");
-    await expect(failed).rejects.toThrow("fixture");
-    await expect(next).resolves.toBe("next");
-    await expect(queue.wait()).resolves.toBeUndefined();
+    const next = retryQueue.run(async () => "next");
+    await expect.soft(failed).rejects.toThrow("fixture");
+    await expect.soft(next).resolves.toBe("next");
+    await expect.soft(retryQueue.wait()).resolves.toBeUndefined();
   });
 });

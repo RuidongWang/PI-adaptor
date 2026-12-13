@@ -61,31 +61,27 @@ function cycles(): string[][] {
 }
 
 describe("Host architecture", () => {
-  it("has no cyclic local imports", () => {
-    expect(cycles()).toEqual([]);
-  });
+  it("enforces an acyclic graph with independent security and utility layers", () => {
+    expect.soft(cycles()).toEqual([]);
 
-  it("keeps security independent from business and server modules", () => {
     const forbidden = ["agent", "events", "extensions", "media", "meta", "pi", "providers", "server", "skills"];
-    const violations = [...graph].flatMap(([source, dependencies]) => {
+    const securityViolations = [...graph].flatMap(([source, dependencies]) => {
       if (!relative(sourceRoot, source).startsWith("security/")) return [];
       return dependencies
         .map(dependency => relative(sourceRoot, dependency))
         .filter(dependency => forbidden.some(layer => dependency.startsWith(`${layer}/`)))
         .map(dependency => `${relative(sourceRoot, source)} -> ${dependency}`);
     });
-    expect(violations).toEqual([]);
-  });
+    expect.soft(securityViolations).toEqual([]);
 
-  it("keeps generic utilities independent from application modules", () => {
-    const violations = [...graph].flatMap(([source, dependencies]) => {
+    const utilityViolations = [...graph].flatMap(([source, dependencies]) => {
       if (!relative(sourceRoot, source).startsWith("util/")) return [];
       return dependencies
         .map(dependency => relative(sourceRoot, dependency))
         .filter(dependency => !dependency.startsWith("util/") && dependency !== "errors.ts")
         .map(dependency => `${relative(sourceRoot, source)} -> ${dependency}`);
     });
-    expect(violations).toEqual([]);
+    expect.soft(utilityViolations).toEqual([]);
   });
 
   it("keeps async serialization in the one SerialQueue implementation", () => {

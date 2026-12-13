@@ -2,6 +2,7 @@ import { mkdtemp, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { checkScenarios, onScenarioFinished, variants } from "./fixtures/scenarios.js";
 import type { AgentDriver, AgentTurnHandle, AgentTurnRequest } from "../src/agent/driver.js";
 import { ensureHostDirectories, parseHostConfig } from "../src/config.js";
 import { HostService } from "../src/server/host-service.js";
@@ -42,6 +43,7 @@ class ApprovalToolDriver implements AgentDriver {
 
 async function setup(driver: AgentDriver = new ApprovalToolDriver()) {
   const root = await mkdtemp(join(tmpdir(), "pi-adaptor-approval-test-"));
+  onScenarioFinished(() => rm(root, { recursive: true, force: true }));
   const project = join(root, "project");
   await mkdir(project, { recursive: true });
   const config = parseHostConfig(
@@ -51,6 +53,7 @@ async function setup(driver: AgentDriver = new ApprovalToolDriver()) {
   );
   await ensureHostDirectories(config);
   const service = new HostService(config, driver);
+  onScenarioFinished(() => service.shutdown());
   await service.init();
   const pairing = await service.createPairingToken();
   const paired = await service.pair({ deviceLabel: "test" }, pairing.token);
@@ -75,7 +78,16 @@ async function setup(driver: AgentDriver = new ApprovalToolDriver()) {
 }
 
 describe("pending tool approvals", () => {
-  it("does not release the driver or grant session permission on a failed decision write", async () => {
+  it("preserves pending approval until committed resolution, expiry or interruption", async () => {
+    await checkScenarios(
+      decisionWriteFailure,
+      approvalExpiry,
+      replayPendingApproval,
+      interruptPendingApproval
+    );
+  });
+
+  async function decisionWriteFailure() {
     const decisions: boolean[] = [];
     const fixture = await hostFixture({ appendsPrompt: true, start(request) {
       const wait = (async () => {
@@ -100,9 +112,9 @@ describe("pending tool approvals", () => {
       await service.handle("approval/respond", { approvalId: [...service["pendingApprovals"].keys()][0], decision: "allow-once" }, auth);
       expect(decisions).toEqual([false, true]);
     } finally { vi.restoreAllMocks(); await service.shutdown(); await rm(fixture.root, { recursive: true, force: true }); }
-  });
+  }
 
-  it("expires a pending approval with a replayable resolution and an empty snapshot", async () => {
+  async function approvalExpiry() {
     const fixture = await hostFixture(new ApprovalToolDriver());
     const { service, auth, sessionId } = fixture;
     const after = service.journal.currentCursor();
@@ -119,8 +131,9 @@ describe("pending tool approvals", () => {
       expect(resolutions.map(event => event.payload)).toEqual([{ approvalId: approval.id, status: "expired" }]);
       await expect(service.handle("session/attach", { sessionId }, auth)).resolves.toMatchObject({ snapshot: { pendingApprovals: [] } });
     } finally { vi.useRealTimers(); await service.shutdown(); await rm(fixture.root, { recursive: true, force: true }); }
-  });
-  it("replays a live approval through session/attach", async () => {
+  }
+
+  async function replayPendingApproval() {
     const { service, auth, sessionId } = await setup();
     await service.handle("turn/start", { sessionId, input: { text: "run a tool" } }, auth);
     // The approval is created asynchronously after the turn starts.
@@ -141,9 +154,9 @@ describe("pending tool approvals", () => {
     )) as { resolved: boolean; alreadyResolved: boolean };
     expect(responded.resolved).toBe(true);
     expect(responded.alreadyResolved).toBe(false);
-  });
+  }
 
-  it("drops a pending approval once its turn is stopped", async () => {
+  async function interruptPendingApproval() {
     const { service, auth, sessionId } = await setup();
     const started = (await service.handle(
       "turn/start",
@@ -170,7 +183,7 @@ describe("pending tool approvals", () => {
     }
     expect(resolved).toHaveLength(1);
     expect(resolved[0]?.payload).toMatchObject({ status: "denied" });
-  });
+  }
 });
 
 describe("extension integration", () => {
@@ -179,7 +192,12 @@ describe("extension integration", () => {
       return super.start({ ...request, requestApproval: (_name, input) => request.requestApproval!("fixture_tool", input) });
     }
   }
-  it("routes extension tool approval through pending/deny and leaves no live approval", async () => {
+
+  it("clears pending extension approvals on denial and before abort cleanup", async () => {
+    await checkScenarios(denyExtensionTool, interruptBeforeAbortCleanup);
+  });
+
+  async function denyExtensionTool() {
     const { service, auth, sessionId } = await setup(new ExtensionToolDriver());
     await service.handle("turn/start", { sessionId, input: { text: "extension" } }, auth);
     for (let n = 0; n < 50 && service["pendingApprovals"].size === 0; n += 1) await new Promise(resolve => setTimeout(resolve, 10));
@@ -187,8 +205,9 @@ describe("extension integration", () => {
     expect(attached.snapshot.pendingApprovals[0]?.toolName).toBe("fixture_tool");
     await service.handle("approval/respond", { approvalId: attached.snapshot.pendingApprovals[0]!.id, decision: "deny" }, auth);
     expect(service["pendingApprovals"].size).toBe(0);
-  });
-  it("releases pending extension approval before awaiting abort cleanup", async () => {
+  }
+
+  async function interruptBeforeAbortCleanup() {
     class WaitingAbortDriver extends ExtensionToolDriver {
       override start(request: AgentTurnRequest) {
         const handle = super.start(request);
@@ -203,7 +222,7 @@ describe("extension integration", () => {
     expect(service["executingDrivers"].size).toBe(0);
     const terminal = service.journal.replay("session", sessionId, { epoch: service.journal.epoch, sequence: 0 }).filter(event => ["turn.completed", "turn.failed", "turn.interrupted"].includes(event.kind));
     expect(terminal.map(event => event.kind)).toEqual(["turn.interrupted"]);
-  });
+  }
 });
 
 describe("extension integration", () => {
@@ -257,7 +276,11 @@ describe("extension integration", () => {
     }
   });
 
-  it.each(["deny", "allow-once", "cancel"])("runs reviewed SDK tool through HostService approval decision=%s", async decision => {
+  it("enforces each reviewed SDK tool decision through HostService", async () => {
+    await checkScenarios(...variants(["deny", "allow-once", "cancel"], reviewedToolDecision));
+  });
+
+  async function reviewedToolDecision(decision: string) {
     const transport = await scriptedProvider();
     const entryPath = fileURLToPath(new URL("./fixtures/extensions/reviewed-tool.ts", import.meta.url));
     const fixture = await hostFixture({ appendsPrompt: true, start: request => new PiAgentDriver(join(request.cwd, "..", "agent")).start(request) }, { enabled: true, entries: [{ id: "reviewed", entryPath, compatibility: "headless-reviewed" }] });
@@ -281,5 +304,5 @@ describe("extension integration", () => {
       const terminal = service.journal.replay("session", sessionId, { epoch: service.journal.epoch, sequence: 0 }).filter(event => ["turn.completed", "turn.failed", "turn.interrupted"].includes(event.kind));
       expect(terminal.map(event => event.kind)).toEqual([decision === "cancel" ? "turn.interrupted" : "turn.completed"]);
     } finally { await service.shutdown(); await transport.close(); await rm(fixture.root, { recursive: true, force: true }); }
-  });
+  }
 });

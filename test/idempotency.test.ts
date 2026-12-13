@@ -2,9 +2,14 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { checkScenarios, variants } from "./fixtures/scenarios.js";
 import { IdempotencyStore, requestDigest } from "../src/server/idempotency.js";
 
-it("retains recent results after 5000 completed writes and restart", async () => {
+it("retains recent results and rejects expired pending and completed keys after restart", async () => {
+  await checkScenarios(recentResults, ...variants(["done", "pending"], expiredKey));
+});
+
+async function recentResults() {
   const root = await mkdtemp(join(tmpdir(), "pi-retry-window-"));
   try {
     const createdAt = new Date(Date.now() - 5_000).toISOString();
@@ -18,9 +23,9 @@ it("retains recent results after 5000 completed writes and restart", async () =>
     expect(await new IdempotencyStore(root).run("0", "turn/start", "d", work)).toBe("original");
     expect(work).not.toHaveBeenCalled();
   } finally { await rm(root, { recursive: true, force: true }); }
-});
+}
 
-it.each(["done", "pending"])("rejects expired %s keys after capacity cleanup and restart without repeating work", async expiredState => {
+async function expiredKey(expiredState: string) {
   const root = await mkdtemp(join(tmpdir(), "pi-expired-key-"));
   const first = new IdempotencyStore(root);
   const restarted = new IdempotencyStore(root);
@@ -36,7 +41,7 @@ it.each(["done", "pending"])("rejects expired %s keys after capacity cleanup and
     expect(duplicate).not.toHaveBeenCalled();
     expect(await restarted.run("0", "connection/revoke", "different", async () => true, "other")).toBe(true);
   } finally { first.close(); restarted.close(); await rm(root, { recursive: true, force: true }); }
-});
+}
 
 it("lets an unrelated request finish while a slow request and its retry wait", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-adaptor-idempotency-"));
@@ -62,28 +67,26 @@ it("lets an unrelated request finish while a slow request and its retry wait", a
 });
 
 describe("request digest redaction", () => {
-  it("redacts top-level and nested api keys before hashing", () => {
+  it("excludes secrets and retry-varying context from request digests", () => {
     const topA = requestDigest({ sessionId: "s", apiKey: "key-a", input: { text: "hi" } });
     const topB = requestDigest({ sessionId: "s", apiKey: "key-b", input: { text: "hi" } });
-    expect(topA).toBe(topB);
+    expect.soft(topA).toBe(topB);
     // A request without the field is still a distinguishable request shape.
-    expect(requestDigest({ sessionId: "s", input: { text: "hi" } })).not.toBe(topA);
-    expect(requestDigest({ sessionId: "s", apiKey: "key-a", input: { text: "bye" } })).not.toBe(topA);
+    expect.soft(requestDigest({ sessionId: "s", input: { text: "hi" } })).not.toBe(topA);
+    expect.soft(requestDigest({ sessionId: "s", apiKey: "key-a", input: { text: "bye" } })).not.toBe(topA);
 
     const nestedA = requestDigest({ providerId: "p", provider: { name: "x", apiKey: "key-a" } });
     const nestedB = requestDigest({ providerId: "p", provider: { name: "x", apiKey: "key-b" } });
-    expect(nestedA).toBe(nestedB);
-    expect(requestDigest({ providerId: "p", provider: { name: "y", apiKey: "key-a" } })).not.toBe(nestedA);
+    expect.soft(nestedA).toBe(nestedB);
+    expect.soft(requestDigest({ providerId: "p", provider: { name: "y", apiKey: "key-a" } })).not.toBe(nestedA);
 
     const arrayA = requestDigest({ providers: [{ apiKey: "key-a" }] });
     const arrayB = requestDigest({ providers: [{ apiKey: "key-b" }] });
-    expect(arrayA).toBe(arrayB);
-  });
+    expect.soft(arrayA).toBe(arrayB);
 
-  it("keeps excluding the retry-varying context", () => {
     const first = requestDigest({ sessionId: "s", input: { text: "hi" }, context: { requestId: "r1" } });
     const retry = requestDigest({ sessionId: "s", input: { text: "hi" }, context: { requestId: "r2" } });
-    expect(first).toBe(retry);
-    expect(first).not.toBe(requestDigest({ sessionId: "s", input: { text: "bye" } }));
+    expect.soft(first).toBe(retry);
+    expect.soft(first).not.toBe(requestDigest({ sessionId: "s", input: { text: "bye" } }));
   });
 });

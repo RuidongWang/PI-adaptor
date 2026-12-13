@@ -710,6 +710,31 @@
         "offset": 0,
         "length": 1
       }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 103,
+      "method": "turn/steer",
+      "params": {
+        "sessionId": "s",
+        "turnId": "t",
+        "text": "Keep the API unchanged.",
+        "context": {
+          "requestId": "guide",
+          "idempotencyKey": "guide-1"
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 104,
+      "method": "session/enhance-prompt",
+      "params": {
+        "sessionId": "s",
+        "providerId": "p",
+        "modelId": "m",
+        "draft": "Improve the test."
+      }
     }
   ],
   "responses": [
@@ -1662,6 +1687,21 @@
         "dataBase64": "AA==",
         "eof": false
       }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 103,
+      "result": {
+        "turnId": "t",
+        "accepted": true
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 104,
+      "result": {
+        "text": "Improve the existing test."
+      }
     }
   ],
   "notifications": [
@@ -2392,6 +2432,40 @@
           "sequence": 0
         }
       }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "events/event",
+      "params": {
+        "event": {
+          "scope": "host",
+          "kind": "session.activity.changed",
+          "sessionId": "s",
+          "payload": {
+            "status": "waiting_approval",
+            "activeTurnId": "t"
+          },
+          "epoch": "ep",
+          "sequence": 12
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "events/event",
+      "params": {
+        "event": {
+          "scope": "host",
+          "kind": "session.activity.changed",
+          "sessionId": "s",
+          "payload": {
+            "status": "idle",
+            "activeTurnId": null
+          },
+          "epoch": "ep",
+          "sequence": 13
+        }
+      }
     }
   ],
   "invalid": [
@@ -2528,6 +2602,36 @@
         "code": -32005,
         "message": "missing business code",
         "data": {}
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "id": 103,
+      "method": "turn/steer",
+      "params": {
+        "sessionId": "s",
+        "turnId": "t",
+        "text": "Keep the API unchanged.",
+        "context": {
+          "requestId": "guide"
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "events/event",
+      "params": {
+        "event": {
+          "scope": "host",
+          "kind": "session.activity.changed",
+          "sessionId": "s",
+          "payload": {
+            "status": "completed",
+            "activeTurnId": null
+          },
+          "epoch": "ep",
+          "sequence": 13
+        }
       }
     }
   ]

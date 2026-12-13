@@ -1,13 +1,18 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { checkScenarios, onScenarioFinished } from "./fixtures/scenarios.js";
 import { MetaStore } from "../src/meta/store.js";
 import * as storage from "../src/util/json-file.js";
 import { signal } from "./fixtures/history-stress.js";
 
 describe("metadata store", () => {
-  it("keeps the committed project visible while a staged update fails", async () => {
+  it("isolates committed projects and sessions across updates, archives and tombstones", async () => {
+    await checkScenarios(failedStagedUpdate, concurrentRegistrations, projectTombstones, archivedSessions);
+  });
+
+  async function failedStagedUpdate() {
     const root = await mkdtemp(join(tmpdir(), "pi-meta-commit-"));
     const store = new MetaStore(root);
     const first = await store.registerProject("/tmp/project", "Alpha");
@@ -18,7 +23,7 @@ describe("metadata store", () => {
       await failWrite.promise;
       throw new Error("fixture catalog write failed before rename");
     });
-    onTestFinished(() => rm(root, { recursive: true, force: true }));
+    onScenarioFinished(() => rm(root, { recursive: true, force: true }));
     const failure = expect(store.updateProject(first.id, { label: "Beta" })).rejects.toThrow("fixture catalog write failed");
     try {
       await writing.promise;
@@ -33,16 +38,17 @@ describe("metadata store", () => {
     edited.label = "caller mutation";
     expect(first.label).toBe("Alpha");
     expect((await store.getProject(first.id)).label).toBe("Gamma");
-  });
+  }
 
-  it("preserves concurrent registrations and isolates empty stores", async () => {
+  async function concurrentRegistrations() {
     const store = new MetaStore(await mkdtemp(join(tmpdir(), "pi-adaptor-meta-race-")));
     await Promise.all(Array.from({ length: 10 }, (_, i) => store.registerProject(`/tmp/p${i}`, `p${i}`)));
     expect(await store.listProjects()).toHaveLength(10);
     const other = new MetaStore(await mkdtemp(join(tmpdir(), "pi-adaptor-meta-empty-")));
     expect(await other.listProjects()).toEqual([]);
-  });
-  it("registers projects idempotently and preserves tombstones", async () => {
+  }
+
+  async function projectTombstones() {
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-meta-"));
     const store = new MetaStore(root);
     const first = await store.registerProject("/tmp/project", "One");
@@ -53,9 +59,9 @@ describe("metadata store", () => {
     expect(await store.listProjects()).toHaveLength(0);
     const restored = await store.registerProject("/tmp/project", "Restored");
     expect(restored.id).not.toBe(first.id);
-  });
+  }
 
-  it("archives sessions and keeps deleted sessions hidden", async () => {
+  async function archivedSessions() {
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-meta-"));
     const store = new MetaStore(root);
     const now = "2026-01-01T00:00:00.000Z";
@@ -79,5 +85,5 @@ describe("metadata store", () => {
     expect(await store.listSessions(false)).toHaveLength(0);
     await store.deleteSession("s1");
     expect(await store.listSessions(true)).toHaveLength(0);
-  });
+  }
 });

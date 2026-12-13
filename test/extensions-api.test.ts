@@ -1,22 +1,25 @@
 import { createHash } from "node:crypto";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { checkScenarios, onScenarioFinished } from "./fixtures/scenarios.js";
 import { DeterministicAgentDriver } from "../src/agent/driver.js";
 import { EventJournal } from "../src/events/journal.js";
 import { HostService } from "../src/server/host-service.js";
 import type { SnapshotPair } from "../src/extensions/types.js";
 import * as storage from "../src/util/json-file.js";
 import { hostFixture, SnapshotDriver, snapshotFor } from "./fixtures/extensions/host-fixture.js";
-const roots: string[] = [];
-afterEach(async () => { for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }); });
 async function setup(driver?: SnapshotDriver) {
   const fixture = await hostFixture(driver, driver ? { enabled: true } : undefined);
-  roots.push(fixture.root);
+  onScenarioFinished(() => rm(fixture.root, { recursive: true, force: true }));
   return fixture;
 }
 describe("extensions API", () => {
-  it("advertises v2 protocol version, requires authentication, and returns authoritative null without mutating revision/journal", async () => {
+  it("enforces authenticated read-only extension queries and sanitized errors", async () => {
+    await checkScenarios(authenticatedReads, malformedQueries, missingAndCorruptHistory);
+  });
+
+  async function authenticatedReads() {
     const { service, auth, sessionId } = await setup();
     expect((await service.initialize({ protocolVersion: "2.0.0" })).capabilities).toMatchObject({ extensionInventory: true, sessionExtensions: true, extensionManagement: false, extensionUI: false });
     await expect(service.initialize({ protocolVersion: "1.0" })).rejects.toMatchObject({ code: "PROTOCOL_MISMATCH" });
@@ -25,8 +28,9 @@ describe("extensions API", () => {
     expect(await service.handle("extension/list", {}, auth)).toMatchObject({ userLoadingEnabled: false, entries: [] });
     expect(await service.handle("session/extensions", { sessionId }, auth)).toMatchObject({ runningTurnId: null, latestAttempt: null, previousCompleted: null });
     expect(await service.meta.getSession(sessionId)).toEqual(before); expect(service.journal.currentCursor()).toEqual(cursor);
-  });
-  it("rejects malformed read-only extension requests", async () => {
+  }
+
+  async function malformedQueries() {
     const { service, auth } = await setup();
     for (const [method, params] of [
       ["extension/list", { cwd: "/tmp" }],
@@ -37,14 +41,20 @@ describe("extensions API", () => {
       await expect.soft(service.handle(method, params, auth), `${method} ${JSON.stringify(params)}`)
         .rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
     }
-  });
-  it("returns NOT_FOUND for missing sessions and sanitized INTERNAL for corrupt history", async () => {
+  }
+
+  async function missingAndCorruptHistory() {
     const { service, auth, sessionId } = await setup();
     await expect(service.handle("session/extensions", { sessionId: "absent" }, auth)).rejects.toMatchObject({ code: "NOT_FOUND" });
     await writeFile(service.extensionSnapshots.path(sessionId), "{apiKey=supersecret");
     await expect(service.handle("session/extensions", { sessionId }, auth)).rejects.toMatchObject({ code: "INTERNAL", message: "Extension snapshot is unreadable or corrupt." });
+  }
+
+  it("serializes round snapshots and ignores callbacks after cleanup", async () => {
+    await checkScenarios(snapshotOrdering, queuedRoundCleanup);
   });
-  it("orders direct Snapshot events with original turn events, retains history, and rejects late old callbacks", async () => {
+
+  async function snapshotOrdering() {
     const driver = new SnapshotDriver();
     const { service, auth, sessionId } = await setup(driver);
     for (let n = 0; n < 2; n += 1) {
@@ -62,8 +72,9 @@ describe("extensions API", () => {
     expect(extensionEvents[0]!.payload).toMatchObject({ phase: "loading", revision: 1 }); expect(extensionEvents[0]!.payload).not.toHaveProperty("snapshot");
     expect(events.map(event => event.sequence)).toEqual(events.map(event => event.sequence).sort((a, b) => a! - b!));
     expect(events.findIndex(event => event.kind === "session.extensions.updated")).toBeLessThan(events.findIndex(event => event.kind === "turn.completed"));
-  });
-  it("does not start the next queued round until the previous handle finishes cleanup", async () => {
+  }
+
+  async function queuedRoundCleanup() {
     const driver = new SnapshotDriver(true), { service, auth, sessionId } = await setup(driver);
     await service.handle("turn/start", { sessionId, input: { text: "one" } }, auth);
     await vi.waitFor(() => expect(service["turns"].get(driver.requests[0]!.turnId)?.status).toBe("completed"));
@@ -71,8 +82,13 @@ describe("extensions API", () => {
     expect(driver.requests).toHaveLength(1);
     driver.release[0]!(); await vi.waitFor(() => expect(driver.requests).toHaveLength(2), { timeout: 5_000 });
     driver.release[1]!(); await vi.waitFor(() => expect(service["executingDrivers"].size).toBe(0), { timeout: 5_000 });
+  }
+
+  it("recovers extension results according to the project deletion commit boundary", async () => {
+    await checkScenarios(restartRecovery, failedProjectDeletion, uncertainSync, resumeCommittedCleanup);
   });
-  it("recovers loading after process restart and deletes results with session and project", async () => {
+
+  async function restartRecovery() {
     const { service, auth, sessionId, projectId, config } = await setup();
     const now = new Date().toISOString();
     await service.extensionSnapshots.put({ id: "incomplete", hostId: service.hostId, sessionId, turnId: "old", configRevision: "old-config", revision: 1, startedAt: now, completedAt: null, phase: "loading", entries: [], diagnostics: [] });
@@ -84,8 +100,9 @@ describe("extensions API", () => {
     await restarted.extensionSnapshots.put({ id: "done", hostId: restarted.hostId, sessionId: next.session.id, turnId: "t", configRevision: "old-config", revision: 1, startedAt: now, completedAt: now, phase: "ready", entries: [], diagnostics: [] });
     await restarted.handle("project/delete", { projectId, confirmProjectId: projectId }, auth);
     expect((await restarted.extensionSnapshots.get(next.session.id)).latestAttempt).toBeNull();
-  });
-  it("preserves extension snapshots when project deletion fails before the catalog commit", async () => {
+  }
+
+  async function failedProjectDeletion() {
     const { service, auth, sessionId, projectId } = await setup();
     const now = new Date().toISOString();
     await service.extensionSnapshots.put({ id: "original", hostId: service.hostId, sessionId, turnId: "original", configRevision: "fixture", revision: 1, startedAt: now, completedAt: now, phase: "ready", entries: [], diagnostics: [] });
@@ -98,8 +115,9 @@ describe("extensions API", () => {
     expect(await service.meta.getProject(projectId)).toMatchObject({ id: projectId });
     expect(await service.handle("session/extensions", { sessionId }, auth)).toMatchObject({ latestAttempt: { id: "original" } });
     expect(await readFile(path, "utf8")).toBe(original);
-  });
-  it("confirms a project tombstone after uncertain sync before deleting its sidecar", async () => {
+  }
+
+  async function uncertainSync() {
     const { service, auth, config, sessionId, projectId } = await setup();
     const now = new Date().toISOString();
     await service.extensionSnapshots.put({ id: "original", hostId: service.hostId, sessionId, turnId: "original", configRevision: "fixture", revision: 1, startedAt: now, completedAt: now, phase: "ready", entries: [], diagnostics: [] });
@@ -124,8 +142,9 @@ describe("extensions API", () => {
     await expect(service.handle("project/delete", params, auth)).resolves.toEqual(receipt);
     await expect(service.handle("session/extensions", { sessionId }, auth)).resolves.toMatchObject({ latestAttempt: null, previousCompleted: null });
     await expect(readFile(service.extensionSnapshots.path(sessionId))).rejects.toMatchObject({ code: "ENOENT" });
-  });
-  it("resumes committed project cleanup at startup and preserves new extension results", async () => {
+  }
+
+  async function resumeCommittedCleanup() {
     const { service, auth, config, sessionId, projectId } = await setup();
     const extra = await service.handle("session/create", { projectId }, auth) as { session: { id: string } };
     const now = new Date().toISOString();
@@ -149,8 +168,13 @@ describe("extensions API", () => {
       await expect(restarted.handle("session/extensions", { sessionId }, auth)).resolves.toMatchObject({ latestAttempt: { id: "new" }, previousCompleted: null });
       await expect(restarted.handle("project/delete", params, auth)).resolves.toEqual({ deleted: true, projectId });
     } finally { await restarted.shutdown(); }
+  }
+
+  it("isolates extension snapshots during branch and concurrent deletion", async () => {
+    await checkScenarios(branchIsolation, concurrentDeletion);
   });
-  it("does not copy extension snapshots when branching native session history", async () => {
+
+  async function branchIsolation() {
     const { service, auth, sessionId } = await setup(new SnapshotDriver());
     await service.handle("turn/start", { sessionId, input: { text: "branch fixture" } }, auth);
     await vi.waitFor(() => expect(service["executingDrivers"].size).toBe(0));
@@ -160,8 +184,9 @@ describe("extensions API", () => {
     const branched = await service.handle("session/branch", { sessionId, fromItemId: item.id }, auth) as { session: { id: string } };
     expect(branched.session.id).not.toBe(sessionId);
     expect(await service.handle("session/extensions", { sessionId: branched.session.id }, auth)).toMatchObject({ latestAttempt: null, previousCompleted: null });
-  });
-  it("serializes snapshot deletion against concurrent turn admission", async () => {
+  }
+
+  async function concurrentDeletion() {
     const driver = new SnapshotDriver();
     const { service, auth, sessionId } = await setup(driver);
     let release!: () => void, entered = false;
@@ -174,8 +199,13 @@ describe("extensions API", () => {
     release(); await deletion; await start;
     expect(driver.requests).toHaveLength(0);
     expect((await service.extensionSnapshots.get(sessionId)).latestAttempt).toBeNull();
+  }
+
+  it("releases execution slots and waits for cleanup before shutdown", async () => {
+    await checkScenarios(gracefulShutdown, failedDriverConstruction);
   });
-  it("blocks new work and waits for outstanding cleanup on host shutdown", async () => {
+
+  async function gracefulShutdown() {
     const driver = new SnapshotDriver(true), { service, auth, sessionId } = await setup(driver);
     let releaseEvent!: () => void;
     const eventGate = new Promise<void>(resolve => { releaseEvent = resolve; });
@@ -205,8 +235,9 @@ describe("extensions API", () => {
     expect(service["executingDrivers"].size).toBe(0);
     expect(service["turns"].get(driver.requests[0]!.turnId)?.handle).toBeUndefined();
     expect(service["turnEventChains"].size).toBe(0);
-  });
-  it("releases the execution slot if driver construction throws synchronously", async () => {
+  }
+
+  async function failedDriverConstruction() {
     class FailingStartDriver extends SnapshotDriver {
       failed = false;
       override start(request: Parameters<SnapshotDriver["start"]>[0]) {
@@ -220,7 +251,7 @@ describe("extensions API", () => {
     await service.handle("turn/start", { sessionId, input: { text: "retry" } }, auth);
     await vi.waitFor(() => expect(service["executingDrivers"].size).toBe(0));
     expect((await service.extensionSnapshots.get(sessionId)).latestAttempt?.phase).toBe("ready");
-  });
+  }
 });
 
 describe("host committed results", () => {

@@ -72,8 +72,8 @@ function compileResponseForMethod(schema: Schema, resultDefinition: string) {
 }
 
 describe("pi-adaptor contract", () => {
-  it("validates every golden request, response, and notification", async () => {
-    const schema = JSON.parse(await readFile(fileURLToPath(schemaURL), "utf8")) as object;
+  it("covers each method exactly once with validated golden fixtures", async () => {
+    const schema = JSON.parse(await readFile(fileURLToPath(schemaURL), "utf8")) as Schema;
     const golden = JSON.parse(
       await readFile(fileURLToPath(goldenURL), "utf8")
     ) as FixtureGroups;
@@ -88,39 +88,32 @@ describe("pi-adaptor contract", () => {
       }
       for (const [index, fixture] of (fixtures as unknown[]).entries()) {
         const valid = validate(fixture);
-        expect(valid, `${group}[${index}] ${JSON.stringify(validate.errors)}`).toBe(true);
+        expect.soft(valid, `${group}[${index}] ${JSON.stringify(validate.errors)}`).toBe(true);
       }
     }
     for (const [index, fixture] of golden.invalid.entries()) {
-      expect(validate(fixture), `invalid[${index}] unexpectedly passed`).toBe(false);
+      expect.soft(validate(fixture), `invalid[${index}] unexpectedly passed`).toBe(false);
     }
-  });
-
-  it("has exactly one request and one matching result fixture for every method", async () => {
-    const schema = JSON.parse(await readFile(fileURLToPath(schemaURL), "utf8")) as Schema;
-    const golden = JSON.parse(
-      await readFile(fileURLToPath(goldenURL), "utf8")
-    ) as FixtureGroups;
 
     const entries = schema.$defs.request.oneOf;
     const schemaMethods = entries.map((entry) => entry.properties.method.const);
     const goldenMethods = golden.requests.map((request) => request.method);
 
     // Duplicate or missing methods must fail: equal totals alone cannot catch them.
-    expect(new Set(schemaMethods).size).toBe(schemaMethods.length);
-    expect(new Set(goldenMethods).size).toBe(goldenMethods.length);
-    expect(goldenMethods.slice().sort()).toEqual(schemaMethods.slice().sort());
-    expect(golden.responses).toHaveLength(schemaMethods.length);
+    expect.soft(new Set(schemaMethods).size).toBe(schemaMethods.length);
+    expect.soft(new Set(goldenMethods).size).toBe(goldenMethods.length);
+    expect.soft(goldenMethods.slice().sort()).toEqual(schemaMethods.slice().sort());
+    expect.soft(golden.responses).toHaveLength(schemaMethods.length);
 
     // Pair each request with the response in the same slot, then require the result to be
     // the one defined for that method (the generic successResponse accepts any result type).
     for (const [index, entry] of entries.entries()) {
       const method = entry.properties.method.const;
       const resultDefinition = resultDefinitionFor(entry);
-      expect(schema.$defs[resultDefinition], `${method} 缺少 ${resultDefinition}`).toBeDefined();
+      expect.soft(schema.$defs[resultDefinition], `${method} 缺少 ${resultDefinition}`).toBeDefined();
       const validateResponse = compileResponseForMethod(schema, resultDefinition);
       const response = golden.responses[index];
-      expect(
+      expect.soft(
         validateResponse(response),
         `${method} 的 response[${index}] 不是该方法的 result：${JSON.stringify(validateResponse.errors)}`
       ).toBe(true);
@@ -129,26 +122,26 @@ describe("pi-adaptor contract", () => {
 });
 
 describe("extensions frozen contract", () => {
-  it("validates disabled, partial failure and previous configuration fixtures against their method results", async () => {
+  it("validates extensions results and requires the exact snapshot envelope", async () => {
     const schema = JSON.parse(await readFile(fileURLToPath(schemaURL), "utf8")) as Schema;
-    const golden = JSON.parse(await readFile(fileURLToPath(goldenURL), "utf8")) as { extensionScenarios: unknown[] };
-    expect(golden.extensionScenarios).toHaveLength(3);
+    const golden = JSON.parse(await readFile(fileURLToPath(goldenURL), "utf8")) as {
+      extensionScenarios: unknown[];
+      events: Array<{ params: { event: { kind: string; payload: Record<string, unknown> } } }>;
+    };
+    expect.soft(golden.extensionScenarios).toHaveLength(3);
     for (const [index, fixture] of golden.extensionScenarios.entries()) {
       const validate = compileResponseForMethod(schema, index === 0 ? "result_extensionList" : "result_sessionExtensions");
-      expect(validate(fixture), JSON.stringify(validate.errors)).toBe(true);
+      expect.soft(validate(fixture), JSON.stringify(validate.errors)).toBe(true);
     }
-  });
-  it("requires every Snapshot field and rejects the extra snapshot wrapper", async () => {
-    const schema = JSON.parse(await readFile(fileURLToPath(schemaURL), "utf8")) as Schema;
-    const golden = JSON.parse(await readFile(fileURLToPath(goldenURL), "utf8")) as { events: Array<{ params: { event: { kind: string; payload: Record<string, unknown> } } }> };
+
     const fixture = golden.events.find(value => value.params.event.kind === "session.extensions.updated")!.params.event;
     const ajv = new Ajv2020({ strict: true, allErrors: true }); addFormats(ajv);
     const validate = ajv.compile({ $schema: schema.$schema, $defs: schema.$defs, $ref: "#/$defs/extensionEvent" });
-    expect(validate(fixture)).toBe(true);
-    expect(validate({ ...fixture, payload: { snapshot: fixture.payload } })).toBe(false);
+    expect.soft(validate(fixture)).toBe(true);
+    expect.soft(validate({ ...fixture, payload: { snapshot: fixture.payload } })).toBe(false);
     for (const field of Object.keys(fixture.payload)) {
       const payload = { ...fixture.payload }; delete payload[field];
-      expect(validate({ ...fixture, payload }), `missing ${field}`).toBe(false);
+      expect.soft(validate({ ...fixture, payload }), `missing ${field}`).toBe(false);
     }
   });
 });

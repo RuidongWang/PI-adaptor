@@ -9,7 +9,8 @@ import { join } from "node:path";
 import { request as httpsRequest } from "node:https";
 import { promisify } from "node:util";
 import WebSocket from "ws";
-import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { checkScenarios, onScenarioFinished } from "./fixtures/scenarios.js";
 import { DeterministicAgentDriver } from "../src/agent/driver.js";
 import { ensureHostDirectories, parseHostConfig, type HostConfig } from "../src/config.js";
 import { loadDirectTlsIdentity } from "../src/security/direct-tls.js";
@@ -36,7 +37,7 @@ type DirectFixture = TlsFixture & {
 
 async function makeTempDirectory(prefix: string): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), prefix));
-  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  onScenarioFinished(() => rm(root, { recursive: true, force: true }));
   return root;
 }
 
@@ -106,14 +107,14 @@ async function makeDirectFixture(overrides: Partial<HostConfig["direct"]> = {}):
   Object.assign(config.direct, overrides);
   await ensureHostDirectories(config);
   const service = new HostService(config, new DeterministicAgentDriver());
-  onTestFinished(() => service.shutdown());
+  onScenarioFinished(() => service.shutdown());
   await service.init();
   const pairing = await service.createPairingToken();
   const device = await service.tokens.pair(pairing.token, "direct-test");
   const unusedPairing = await service.createPairingToken();
   const registry = new SocketDeviceRegistry(service);
   const server = await startDirectWebSocketServer(service, config.direct, registry);
-  onTestFinished(() => server.close());
+  onScenarioFinished(() => server.close());
   return {
     ...tls,
     config,
@@ -247,7 +248,7 @@ function spawnHost(args: string[]): {
   child.stderr!.setEncoding("utf8");
   child.stderr!.on("data", (chunk: string) => { stderr += chunk; });
   const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
-  onTestFinished(async () => {
+  onScenarioFinished(async () => {
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
     const timer = setTimeout(() => child.kill("SIGKILL"), 2_000);
     try {
@@ -286,7 +287,11 @@ function identityConfig(tls: TlsFixture, certificateFile = tls.certificateFile, 
 }
 
 describe("direct OpenSSL identity", () => {
-  it("loads one matching leaf and hashes its complete DER bytes", async () => {
+  it("accepts only valid matching leaf identities and hashes their complete DER", async () => {
+    await checkScenarios(matchingLeaf, strongerSignatures, invalidIdentities);
+  });
+
+  async function matchingLeaf() {
     const tls = await makeCertificate();
     const config = parseHostConfig([
       "--direct",
@@ -302,16 +307,16 @@ describe("direct OpenSSL identity", () => {
     expect(identity.certificatePem.match(/BEGIN CERTIFICATE/g)).toHaveLength(1);
     expect(Date.parse(identity.notBefore)).toBeLessThan(Date.now());
     expect(Date.parse(identity.notAfter)).toBeGreaterThan(Date.now());
-  });
+  }
 
-  it("accepts SHA-384 signatures and RSA-3072 while keeping a SHA-256 DER pin", async () => {
+  async function strongerSignatures() {
     const tls = await makeCertificate({ rsaBits: 3072, signatureHash: "sha384" });
     const identity = await loadDirectTlsIdentity(identityConfig(tls).direct);
     const { X509Certificate } = await import("node:crypto");
     expect(identity.certificateSha256).toBe(createHash("sha256").update(new X509Certificate(tls.certificatePem).raw).digest("hex"));
-  });
+  }
 
-  it("fails closed for invalid extensions, validity, chains, key permissions, symlinks, and key mismatch", async () => {
+  async function invalidIdentities() {
     const invalidExtensions: Array<[{ basicConstraints?: string; keyUsage?: string; extendedKeyUsage?: string; subjectAltName?: string }, RegExp]> = [
       [{ basicConstraints: "critical,CA:TRUE" }, /CA:FALSE|self-signed/],
       [{ basicConstraints: "CA:FALSE" }, /critical/],
@@ -358,7 +363,7 @@ describe("direct OpenSSL identity", () => {
     const first = await makeCertificate();
     const second = await makeCertificate();
     await expect(loadDirectTlsIdentity(identityConfig(first, first.certificateFile, second.privateKeyFile).direct)).rejects.toThrow(/do not match/);
-  });
+  }
 });
 
 describe("native direct HTTPS/WSS entry", () => {
@@ -401,7 +406,17 @@ describe("native direct HTTPS/WSS entry", () => {
 });
 
 describe("direct admission, frames, and shared revocation", () => {
-  it("bounds preAuth windows with LRU eviction and expires old entries", async () => {
+  it("enforces admission windows and releases rejected connections at the correct stage", async () => {
+    await checkScenarios(
+      preAuthWindow,
+      preUpgradeLimit,
+      postUpgradeLimit,
+      acceptDeadline,
+      rejectedUpgradeRelease
+    );
+  });
+
+  async function preAuthWindow() {
     const { DirectPreAuthRateLimiter } = await import("../src/server/ws.js") as any;
     const limiter = new DirectPreAuthRateLimiter({ count: 1, windowMs: 1_000 }, 2);
     expect(limiter.consume("192.0.2.1", 0).allowed).toBe(true);
@@ -413,9 +428,9 @@ describe("direct admission, frames, and shared revocation", () => {
     expect(limiter.consume("192.0.2.3", 4).allowed).toBe(false);
     expect(limiter.consume("192.0.2.2", 2_000).allowed).toBe(true);
     expect(limiter.size).toBe(1);
-  });
+  }
 
-  it("enforces N before writing 101", async () => {
+  async function preUpgradeLimit() {
     const fixture = await makeDirectFixture({ maxConnections: 1 });
     const first = await connectDirect(fixture);
     const second = await upgradeError(fixture).then(
@@ -429,9 +444,9 @@ describe("direct admission, frames, and shared revocation", () => {
       expect(second.error.message).toMatch(/hang up|reset|closed/i);
     }
     await closeSocket(first);
-  });
+  }
 
-  it("enforces R after upgrade with a structured error and rate-limited close", async () => {
+  async function postUpgradeLimit() {
     const fixture = await makeDirectFixture({ messageRateCount: 4, messageRateWindowMs: 1_000 });
     const socket = await connectDirect(fixture);
     await initializeDirect(socket, 10);
@@ -444,9 +459,66 @@ describe("direct admission, frames, and shared revocation", () => {
     expect(limited.error.data).toMatchObject({ code: "RATE_LIMITED" });
     expect(limited.error.data.retryAfterMs).toBeGreaterThan(0);
     expect(await closed).toEqual({ code: 1008, reason: "rate limited" });
+  }
+
+  async function acceptDeadline() {
+    const fixture = await makeDirectFixture({ unauthenticatedTimeoutMs: 1_000 });
+    const response = await new Promise<string>((resolve, reject) => {
+      let raw = "";
+      const socket = tlsConnect({ host: "127.0.0.1", port: fixture.server.port, ca: fixture.certificatePem });
+      socket.setEncoding("utf8");
+      socket.on("data", (chunk: string) => { raw += chunk; });
+      socket.on("end", () => resolve(raw));
+      socket.on("error", reject);
+      const timer = setTimeout(() => {
+        socket.destroy();
+        reject(new Error("authentication timeout was not enforced"));
+      }, 3_000);
+      socket.on("close", () => {
+        clearTimeout(timer);
+        if (raw) resolve(raw);
+      });
+    });
+    expect(response).toContain(" 429 ");
+    expect(response).toContain("authentication_timeout");
+    expect(response).not.toContain("1008");
+    const recovered = await connectDirect(fixture);
+    await initializeDirect(recovered, 1);
+    await closeSocket(recovered);
+  }
+
+  async function rejectedUpgradeRelease() {
+    const fixture = await makeDirectFixture({ maxConnections: 1 });
+    const authenticated = vi.spyOn(fixture.registry, "authenticate");
+    const ordinary = await new Promise<number>((resolve, reject) => {
+      const request = httpsRequest({
+        host: "127.0.0.1",
+        port: fixture.server.port,
+        path: DIRECT_PATH,
+        agent: false,
+        ca: fixture.certificatePem
+      }, (response) => {
+        response.resume();
+        response.on("end", () => resolve(response.statusCode ?? 0));
+      });
+      request.on("error", reject);
+      request.end();
+    });
+    expect(ordinary).toBe(426);
+    const first = await connectDirect(fixture).catch(error => { throw new Error("WebSocket after ordinary HTTPS response", { cause: error }); });
+    const serverSocket = authenticated.mock.calls[0]?.[0];
+    expect(serverSocket).toBeDefined();
+    await Promise.all([once(serverSocket!, "close"), closeSocket(first)]);
+    expect((await upgradeError(fixture).catch(error => { throw new Error("Upgrade after server-side WebSocket close", { cause: error }); })).status).toBe(401);
+    const second = await connectDirect(fixture).catch(error => { throw new Error("WebSocket after rejected Upgrade response", { cause: error }); });
+    await closeSocket(second);
+  }
+
+  it("distinguishes large chunked content from invalid or oversized control frames", async () => {
+    await checkScenarios(largeAttachment, largeToolResult, frameBoundaries);
   });
 
-  it("reads a full 20 MiB attachment over direct WSS without using the control message budget", async () => {
+  async function largeAttachment() {
     const fixture = await makeDirectFixture();
     const bytes = Buffer.alloc(MAX_IMAGE_BYTES);
     for (let offset = 0; offset < bytes.length; offset += 4) {
@@ -476,9 +548,9 @@ describe("direct admission, frames, and shared revocation", () => {
     } finally {
       await closeSocket(socket);
     }
-  });
+  }
 
-  it("reads an oversized tool result over WSS without consuming the control budget", async () => {
+  async function largeToolResult() {
     const fixture = await makeDirectFixture();
     const auth = { device: await fixture.service.tokens.authenticate(fixture.device.deviceToken) };
     const { session } = await fixture.service.handle("session/create", {}, auth) as { session: { id: string } };
@@ -511,62 +583,9 @@ describe("direct admission, frames, and shared revocation", () => {
     } finally {
       await closeSocket(socket);
     }
-  });
+  }
 
-  it("enforces T from TCP accept without using a WebSocket close before 101", async () => {
-    const fixture = await makeDirectFixture({ unauthenticatedTimeoutMs: 1_000 });
-    const response = await new Promise<string>((resolve, reject) => {
-      let raw = "";
-      const socket = tlsConnect({ host: "127.0.0.1", port: fixture.server.port, ca: fixture.certificatePem });
-      socket.setEncoding("utf8");
-      socket.on("data", (chunk: string) => { raw += chunk; });
-      socket.on("end", () => resolve(raw));
-      socket.on("error", reject);
-      const timer = setTimeout(() => {
-        socket.destroy();
-        reject(new Error("authentication timeout was not enforced"));
-      }, 3_000);
-      socket.on("close", () => {
-        clearTimeout(timer);
-        if (raw) resolve(raw);
-      });
-    });
-    expect(response).toContain(" 429 ");
-    expect(response).toContain("authentication_timeout");
-    expect(response).not.toContain("1008");
-    const recovered = await connectDirect(fixture);
-    await initializeDirect(recovered, 1);
-    await closeSocket(recovered);
-  });
-
-  it("releases N admission after ordinary HTTP and rejected Upgrade responses", async () => {
-    const fixture = await makeDirectFixture({ maxConnections: 1 });
-    const authenticated = vi.spyOn(fixture.registry, "authenticate");
-    const ordinary = await new Promise<number>((resolve, reject) => {
-      const request = httpsRequest({
-        host: "127.0.0.1",
-        port: fixture.server.port,
-        path: DIRECT_PATH,
-        agent: false,
-        ca: fixture.certificatePem
-      }, (response) => {
-        response.resume();
-        response.on("end", () => resolve(response.statusCode ?? 0));
-      });
-      request.on("error", reject);
-      request.end();
-    });
-    expect(ordinary).toBe(426);
-    const first = await connectDirect(fixture).catch(error => { throw new Error("WebSocket after ordinary HTTPS response", { cause: error }); });
-    const serverSocket = authenticated.mock.calls[0]?.[0];
-    expect(serverSocket).toBeDefined();
-    await Promise.all([once(serverSocket!, "close"), closeSocket(first)]);
-    expect((await upgradeError(fixture).catch(error => { throw new Error("Upgrade after server-side WebSocket close", { cause: error }); })).status).toBe(401);
-    const second = await connectDirect(fixture).catch(error => { throw new Error("WebSocket after rejected Upgrade response", { cause: error }); });
-    await closeSocket(second);
-  });
-
-  it("accepts exactly 1 MiB, closes oversized messages with 1009 and binary with 1003", async () => {
+  async function frameBoundaries() {
     const fixture = await makeDirectFixture();
     const socket = await connectDirect(fixture);
     const parsed = new Promise<Frame>((resolve) => socket.once("message", (raw) => resolve(JSON.parse(raw.toString()) as Frame)));
@@ -580,9 +599,13 @@ describe("direct admission, frames, and shared revocation", () => {
     const binaryClosed = new Promise<number>((resolve) => binary.once("close", (code) => resolve(code)));
     binary.send(Buffer.from([1, 2, 3]));
     expect(await binaryClosed).toBe(1003);
+  }
+
+  it("serves HTTPS without redirect or implicit port fallback", async () => {
+    await checkScenarios(ordinaryHTTPS, fixedPort);
   });
 
-  it("uses explicit ordinary HTTPS request handling without redirects", async () => {
+  async function ordinaryHTTPS() {
     const fixture = await makeDirectFixture();
     const response = await new Promise<{ status: number; body: any; location?: string }>((resolve, reject) => {
       const request = httpsRequest({
@@ -605,9 +628,9 @@ describe("direct admission, frames, and shared revocation", () => {
     expect(response.status).toBe(426);
     expect(response.body.code).toBe("UPGRADE_REQUIRED");
     expect(response.location).toBeUndefined();
-  });
+  }
 
-  it("keeps a fixed direct port on conflict instead of selecting another listener", async () => {
+  async function fixedPort() {
     const fixture = await makeDirectFixture();
     await expect(startDirectWebSocketServer(fixture.service, fixture.config.direct, fixture.registry)).rejects.toThrow(/EADDRINUSE/);
     expect(fixture.server.port).toBe(fixture.config.direct.port);
@@ -615,12 +638,12 @@ describe("direct admission, frames, and shared revocation", () => {
     await initializeDirect(socket, 10);
     expect((await rpc(socket, 1, "connection/ping")).result.hostId).toBe(fixture.service.hostId);
     await closeSocket(socket);
-  });
+  }
 
   it("revokes every loopback and direct socket through the shared registry", async () => {
     const fixture = await makeDirectFixture();
     const loopback = await startWebSocketServer(fixture.service, 0, fixture.registry);
-    onTestFinished(() => loopback.close());
+    onScenarioFinished(() => loopback.close());
     const loopUrl = `ws://127.0.0.1:${loopback.port}${DIRECT_PATH}`;
     const loop = await new Promise<WebSocket>((resolve, reject) => {
       const socket = new WebSocket(loopUrl, { headers: { Authorization: `Bearer ${fixture.device.deviceToken}` } });
@@ -658,7 +681,11 @@ describe("direct admission, frames, and shared revocation", () => {
 });
 
 describe("direct handshake and credential lifecycle", () => {
-  it("requires initialize then initialized before business and never answers the notification", async () => {
+  it("gates business requests and scopes subscription lifetime to the authorized socket", async () => {
+    await checkScenarios(handshakeOrder, unauthorizedCleanup, repeatedUnsubscribe, subscriptionOwnership);
+  });
+
+  async function handshakeOrder() {
     const fixture = await makeDirectFixture();
     const socket = await connectDirect(fixture);
     expect((await rpc(socket, 1, "connection/ping")).error.data.code).toBe("PROTOCOL_MISMATCH");
@@ -674,9 +701,9 @@ describe("direct handshake and credential lifecycle", () => {
     expect((await rpc(socket, 5, "not/a-method")).error.data.code).toBe("INVALID_ARGUMENT");
     expect((await rpc(socket, 6, "connection/ping")).result.pong).toBe(true);
     await closeSocket(socket);
-  });
+  }
 
-  it("closes method-level unauthorized sockets and synchronously releases their subscriptions", async () => {
+  async function unauthorizedCleanup() {
     const fixture = await makeDirectFixture();
     const socket = await connectDirect(fixture);
     await initializeDirect(socket, 1);
@@ -693,9 +720,9 @@ describe("direct handshake and credential lifecycle", () => {
     expect(terminal).toEqual({ code: 1008, reason: "device revoked" });
     expect((fixture.service as any).subscriptions.size).toBe(0);
     expect((fixture.registry as any).bySocket.size).toBe(0);
-  });
+  }
 
-  it("makes registry unsubscribe and repeated release idempotent without closing the socket", async () => {
+  async function repeatedUnsubscribe() {
     const fixture = await makeDirectFixture();
     const socket = await connectDirect(fixture);
     await initializeDirect(socket, 1);
@@ -711,9 +738,9 @@ describe("direct handshake and credential lifecycle", () => {
     expect((fixture.registry as any).bySocket.size).toBe(0);
     expect((fixture.service as any).subscriptions.size).toBe(0);
     await closeSocket(socket);
-  });
+  }
 
-  it("does not let another socket unsubscribe or delete the owner's subscription", async () => {
+  async function subscriptionOwnership() {
     const fixture = await makeDirectFixture();
     const owner = await connectDirect(fixture);
     const other = await connectDirect(fixture);
@@ -745,7 +772,7 @@ describe("direct handshake and credential lifecycle", () => {
     expect((await rpc(reopened, 24, "connection/ping")).result.pong).toBe(true);
     await closeSocket(reopened);
     await closeSocket(other);
-  });
+  }
 
   it("closes only the previous credential generation across listeners after rotation confirmation", async () => {
     const fixture = await makeDirectFixture();
@@ -753,7 +780,7 @@ describe("direct handshake and credential lifecycle", () => {
     await initializeDirect(oldDirect, 1);
     await rpc(oldDirect, 2, "events/subscribe", { scope: "host" });
     const loopback = await startWebSocketServer(fixture.service, 0, fixture.registry);
-    onTestFinished(() => loopback.close());
+    onScenarioFinished(() => loopback.close());
     const oldLoop = await new Promise<WebSocket>((resolve, reject) => {
       const socket = new WebSocket(`ws://127.0.0.1:${loopback.port}${DIRECT_PATH}`, {
         headers: { Authorization: `Bearer ${fixture.device.deviceToken}` }
@@ -793,7 +820,12 @@ describe("direct handshake and credential lifecycle", () => {
 });
 
 describe("main direct lifecycle and bootstrap trust", () => {
-  it("keeps full loopback pairing available and emits no trust when direct TLS fails", async () => {
+  // Four sequential processes each have their own 8s readiness and 2s shutdown deadlines.
+  it("publishes trust only for a successful current direct listener attempt", { timeout: 4 * 15_000 }, async () => {
+    await checkScenarios(failedTLS, disabledListener, disabledRetry, stagedTrust);
+  });
+
+  async function failedTLS() {
     const root = await makeTempDirectory("pi-adaptor-main-direct-failure-");
     const bootstrapDir = join(root, ".bootstrap");
     await mkdir(bootstrapDir, { recursive: true, mode: 0o700 });
@@ -836,9 +868,9 @@ describe("main direct lifecycle and bootstrap trust", () => {
     const ping = await rpc(socket, 2, "connection/ping");
     expect(ping.result).toMatchObject({ ok: true, pong: true, hostId: ready.hostId });
     await closeSocket(socket);
-  });
+  }
 
-  it("invalidates stale trust when a new attempt has direct disabled", async () => {
+  async function disabledListener() {
     const root = await makeTempDirectory("pi-adaptor-main-direct-disabled-");
     const bootstrapDir = join(root, ".bootstrap");
     await mkdir(bootstrapDir, { recursive: true, mode: 0o700 });
@@ -847,9 +879,9 @@ describe("main direct lifecycle and bootstrap trust", () => {
     const host = spawnHost(["--home", root, "--port", "0"]);
     await host.waitFor(() => host.lines.some((line) => line.startsWith("PI_HOST_READY ")));
     await expect(stat(join(bootstrapDir, "direct-trust.json"))).rejects.toMatchObject({ code: "ENOENT" });
-  });
+  }
 
-  it("invalidates a previous valid trust when restarting the same attempt with direct disabled", async () => {
+  async function disabledRetry() {
     const root = await makeTempDirectory("pi-adaptor-main-same-attempt-disabled-");
     const bootstrapDir = join(root, ".bootstrap");
     await mkdir(bootstrapDir, { recursive: true, mode: 0o700 });
@@ -865,9 +897,9 @@ describe("main direct lifecycle and bootstrap trust", () => {
     const host = spawnHost(["--home", root, "--port", "0"]);
     await host.waitFor(() => host.lines.some((line) => line.startsWith("PI_HOST_READY ")));
     await expect(stat(join(bootstrapDir, "direct-trust.json"))).rejects.toMatchObject({ code: "ENOENT" });
-  });
+  }
 
-  it("emits independent trust and atomically staged owner-only metadata for the current attempt", async () => {
+  async function stagedTrust() {
     const tls = await makeCertificate();
     const bootstrapDir = join(tls.root, ".bootstrap");
     await mkdir(bootstrapDir, { recursive: true, mode: 0o700 });
@@ -916,5 +948,5 @@ describe("main direct lifecycle and bootstrap trust", () => {
     host.child.kill("SIGTERM");
     await new Promise<void>((resolve) => host.child.once("exit", () => resolve()));
     await expect(stat(trustPath)).rejects.toMatchObject({ code: "ENOENT" });
-  });
+  }
 });

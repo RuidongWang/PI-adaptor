@@ -222,9 +222,21 @@ export async function openNativeSessionForWrite(path: string, expectedId?: strin
 
 const MAX_CACHED_TEXT_BYTES = 32 * 1024 * 1024;
 const MAX_CACHED_TEXT_ITEMS = 16;
+const MAX_CACHED_HISTORY_BYTES = 16 * 1024 * 1024;
+const MAX_CACHED_HISTORIES = 4;
+
+type HistorySnapshot = {
+  sessionId: string;
+  version: BigIntStats;
+  supported: boolean;
+  entries: SessionEntry[];
+  readOnlyReason: string | null;
+};
 
 export class NativeSessionCatalog {
   private readonly summaries = new Map<string, { version: BigIntStats; summary: NativeSession }>();
+  private readonly histories = new Map<string, HistorySnapshot>();
+  private cachedHistoryBytes = 0;
   private readonly textCache = new Map<string, { sessionId: string; version: BigIntStats; body: Buffer }>();
   private cachedTextBytes = 0;
 
@@ -362,13 +374,57 @@ export class NativeSessionCatalog {
     return entries.slice(1) as SessionEntry[];
   }
 
-  private async historySnapshot(sessionPath: string, expectedId?: string): Promise<{ entries: SessionEntry[]; version: BigIntStats }> {
-    const { header, entries, version } = await readSession(sessionPath);
-    if (header?.version !== 3) throw new HostError("SESSION_READ_ONLY", "unsupported_session_version");
-    if (expectedId !== undefined && header.id !== expectedId) {
+  private async readHistory(sessionPath: string, expectedId?: string): Promise<HistorySnapshot> {
+    const cached = this.histories.get(sessionPath);
+    if (cached) {
+      const current = await stat(sessionPath, { bigint: true }).catch(() => undefined);
+      if (this.histories.get(sessionPath) === cached) {
+        this.dropCachedHistory(sessionPath);
+        if (current?.isFile() && sameVersion(cached.version, current)
+            && (expectedId === undefined || expectedId === cached.sessionId)) {
+          this.cacheHistory(sessionPath, cached);
+          return cached;
+        }
+      }
+    }
+    const { header, entries, version, readOnlyReason } = await readSession(sessionPath);
+    if (header && expectedId !== undefined && header.id !== expectedId) {
       throw new HostError("SESSION_READ_ONLY", "external_write_conflict");
     }
-    return { entries: activeBranch(header, entries), version };
+    const result = {
+      sessionId: header?.id ?? "", version,
+      supported: header?.version === 3,
+      entries: header?.version === 3 ? activeBranch(header, entries) : [],
+      readOnlyReason
+    };
+    if (!result.readOnlyReason) this.cacheHistory(sessionPath, result);
+    return result;
+  }
+
+  private async historySnapshot(sessionPath: string, expectedId?: string): Promise<HistorySnapshot> {
+    const result = await this.readHistory(sessionPath, expectedId);
+    if (!result.supported) {
+      throw new HostError("SESSION_READ_ONLY", "unsupported_session_version");
+    }
+    return result;
+  }
+
+  private cacheHistory(path: string, snapshot: HistorySnapshot): void {
+    const bytes = Number(snapshot.version.size);
+    if (bytes > MAX_CACHED_HISTORY_BYTES || snapshot.entries.length > 50_000) return;
+    this.dropCachedHistory(path);
+    while (this.histories.size >= MAX_CACHED_HISTORIES || this.cachedHistoryBytes + bytes > MAX_CACHED_HISTORY_BYTES) {
+      this.dropCachedHistory(this.histories.keys().next().value!);
+    }
+    this.histories.set(path, snapshot);
+    this.cachedHistoryBytes += bytes;
+  }
+
+  private dropCachedHistory(path: string): void {
+    const cached = this.histories.get(path);
+    if (!cached) return;
+    this.histories.delete(path);
+    this.cachedHistoryBytes -= Number(cached.version.size);
   }
 
   async historyTextChunk(sessionPath: string, sessionId: string, itemId: string, offset: number, length: number) {
@@ -457,7 +513,10 @@ export class NativeSessionCatalog {
     return false;
   }
 
-  forgetHistoryText(sessionId: string): void {
+  forgetHistory(sessionId: string): void {
+    for (const [path, entry] of this.histories) {
+      if (entry.sessionId === sessionId) this.dropCachedHistory(path);
+    }
     for (const [key, entry] of this.textCache) {
       if (entry.sessionId === sessionId) this.dropCachedText(key);
     }
@@ -465,9 +524,8 @@ export class NativeSessionCatalog {
 
   async historyForAttach(sessionPath: string, expectedId: string): Promise<{ entries: SessionEntry[]; readOnlyReason: string | null }> {
     try {
-      const { header, entries, readOnlyReason } = await readSession(sessionPath);
-      if (header && header.id !== expectedId) return { entries: [], readOnlyReason: "external_write_conflict" };
-      return { entries: header?.version === 3 ? activeBranch(header, entries) : [], readOnlyReason };
+      const { entries, readOnlyReason } = await this.readHistory(sessionPath, expectedId);
+      return { entries, readOnlyReason };
     } catch (error) {
       return { entries: [], readOnlyReason: error instanceof HostError ? error.message : "lease_unavailable" };
     }

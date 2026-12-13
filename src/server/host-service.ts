@@ -38,6 +38,7 @@ const IDEMPOTENT_METHODS = new Set([
   "session/branch",
   "session/delete",
   "turn/start",
+  "turn/steer",
   "turn/interrupt",
   "turn/cancel",
   "provider/create",
@@ -325,7 +326,10 @@ export class HostService {
         nativePiSessions: true,
         directTransport: true,
         providerDiscovery: true,
-        providerClientKeys: true
+        providerClientKeys: true,
+        sessionActivity: true,
+        turnSteering: this.driver.supportsSteering === true,
+        promptEnhancement: true
       }
     };
   }
@@ -371,6 +375,15 @@ export class HostService {
       return this.pair(params, pairingToken);
     }
     if (!auth) throw new HostError("UNAUTHORIZED", "device authentication is required");
+    if (method === "turn/steer" || method === "session/enhance-prompt") {
+      if (auth.device.role !== "owner") throw new HostError("FORBIDDEN", "operation requires owner");
+      if (method === "turn/steer") {
+        const key = idempotencyKeyFrom(params);
+        if (!key || key.length > 512) {
+          throw new HostError("INVALID_ARGUMENT", "steering requires a valid idempotency key", { field: "context.idempotencyKey" });
+        }
+      }
+    }
     if (IDEMPOTENT_METHODS.has(method)) {
       const key = idempotencyKeyFrom(params);
       if (key) {
@@ -468,6 +481,8 @@ export class HostService {
         return { session: this.sessionService.summarize(await this.sessionService.renameSession(params)) };
       case "session/suggest-title":
         return this.sessionService.suggestSessionTitle(params);
+      case "session/enhance-prompt":
+        return this.sessionService.enhancePrompt(params);
       case "session/archive":
         return { session: this.sessionService.summarize(await this.sessionService.archiveSession(params)) };
       case "session/branch":
@@ -484,6 +499,8 @@ export class HostService {
         return { acknowledged: true };
       case "turn/start":
         return this.turnCoordinator.startTurn(params);
+      case "turn/steer":
+        return this.turnCoordinator.steerTurn(params);
       case "turn/get":
         return { turn: this.turnCoordinator.publicTurn(this.turnCoordinator.getTurn(str(params.turnId, "turnId"))) };
       case "turn/interrupt":

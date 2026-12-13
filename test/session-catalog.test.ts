@@ -3,10 +3,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
+import { checkScenarios } from "./fixtures/scenarios.js";
 import { NativeSessionCatalog, openNativeSessionForWrite } from "../src/pi/session-catalog.js";
 
 describe("native session catalog", () => {
-  it("summarizes the active history and retains a title and inactive entries in the native tree", async () => {
+  it("reuses active history only until the native file changes", async () => {
+    await checkScenarios(activeHistory, modifiedFile, branchParse);
+  });
+
+  async function activeHistory() {
     const root = await mkdtemp(join(tmpdir(), "pi-active-branch-"));
     try {
       const catalog = new NativeSessionCatalog([root]);
@@ -23,9 +28,9 @@ describe("native session catalog", () => {
       expect(await catalog.scan()).toMatchObject([{ title: "Across branches", messageCount: 1, hasNativeTitle: true }]);
       expect((await catalog.allEntriesForMaintenance(file, "branched")).map(entry => entry.id)).toEqual(["first", "name", "current"]);
     } finally { await rm(root, { recursive: true, force: true }); }
-  });
+  }
 
-  it("reuses unchanged summaries but reparses a modified session", async () => {
+  async function modifiedFile() {
     const root = await mkdtemp(join(tmpdir(), "pi-summary-cache-"));
     const parse = vi.spyOn(SessionManager, "inMemory");
     try {
@@ -39,8 +44,39 @@ describe("native session catalog", () => {
       expect(await catalog.scan()).toMatchObject([{ title: "new name" }]);
       expect(parse).toHaveBeenCalledTimes(1);
     } finally { parse.mockRestore(); await rm(root, { recursive: true, force: true }); }
+  }
+
+  async function branchParse() {
+    const root = await mkdtemp(join(tmpdir(), "pi-history-cache-"));
+    const parse = vi.spyOn(SessionManager, "inMemory");
+    try {
+      const catalog = new NativeSessionCatalog([root]);
+      const path = await catalog.createFile(root, root, "history");
+      const header = await readFile(path, "utf8");
+      const first = { type: "message", id: "first", parentId: null, timestamp: new Date().toISOString(), message: { role: "user", content: "before", timestamp: 1 } };
+      const row = (body: object) => `${header}${JSON.stringify(body)}\n`;
+      await writeFile(path, row(first));
+      expect(await catalog.historyForAttach(path, "history")).toMatchObject({ readOnlyReason: null, entries: [first] });
+      for (let i = 0; i < 24; i++) expect(await catalog.history(path, "history")).toEqual([first]);
+      expect(parse).toHaveBeenCalledTimes(1);
+      const changed = { ...first, message: { ...first.message, content: "after!" } };
+      await writeFile(path, row(changed));
+      expect(await catalog.history(path, "history")).toEqual([changed]);
+      expect(parse).toHaveBeenCalledTimes(2);
+      await writeFile(path, row(changed) + '{"type":');
+      for (let i = 0; i < 2; i++) {
+        expect(await catalog.historyForAttach(path, "history")).toMatchObject({ readOnlyReason: "append_unverified", entries: [changed] });
+      }
+      expect(parse).toHaveBeenCalledTimes(4);
+      await expect(catalog.history(path, "other")).rejects.toMatchObject({ code: "SESSION_READ_ONLY" });
+    } finally { parse.mockRestore(); await rm(root, { recursive: true, force: true }); }
+  }
+
+  it("preserves truncated files and refuses stale native append targets", async () => {
+    await checkScenarios(truncatedFile, staleWriter);
   });
-  it("preserves a truncated native file and blocks writes to it", async () => {
+
+  async function truncatedFile() {
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-tail-"));
     try {
       const catalog = new NativeSessionCatalog([root]);
@@ -54,9 +90,9 @@ describe("native session catalog", () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
-  });
+  }
 
-  it("blocks a stale writer when a native Pi writer advances the leaf", async () => {
+  async function staleWriter() {
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-leaf-"));
     try {
       const catalog = new NativeSessionCatalog([root]);
@@ -71,7 +107,7 @@ describe("native session catalog", () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
-  });
+  }
 
   it("scans, appends, renames, and branches real Pi v3 sessions", async () => {
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-session-"));

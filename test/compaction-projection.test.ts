@@ -2,6 +2,7 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { SessionManager, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
+import { checkScenarios } from "./fixtures/scenarios.js";
 import { BlobStore } from "../src/media/blob-store.js";
 import { NativeSessionCatalog } from "../src/pi/session-catalog.js";
 import { compactionItemFromEntry } from "../src/pi/session-item-projection.js";
@@ -37,7 +38,11 @@ function entries(): SessionEntry[] {
 }
 
 describe("compaction session projection", () => {
-  it("keeps compaction entries in history order with their summary metadata", async () => {
+  it("projects compaction consistently across live events, ordered pages and summary reads", async () => {
+    await checkScenarios(historyOrder, pageCursor, liveCompaction, summaryChunk);
+  });
+
+  async function historyOrder() {
     await withDirectory(async root => {
       const page = await historyPage(new BlobStore(root), "session", entries(), undefined, 20, 2);
       expect(page.items.map(item => item.id)).toEqual(["user-1", "compaction-1", "assistant-1"]);
@@ -51,17 +56,17 @@ describe("compaction session projection", () => {
         firstKeptEntryId: "assistant-1"
       });
     });
-  });
+  }
 
-  it("uses the compaction id as a valid history page cursor", async () => {
+  async function pageCursor() {
     await withDirectory(async root => {
       const page = await historyPage(new BlobStore(root), "session", entries(), "compaction-1", 20, 2);
       expect(page.items.map(item => item.id)).toEqual(["user-1"]);
       expect(page.hasMore).toBe(false);
     });
-  });
+  }
 
-  it("produces the same item shape for the live compaction event", () => {
+  function liveCompaction() {
     const compaction = entries()[1];
     if (compaction?.type !== "compaction") throw new Error("fixture must contain a compaction");
     expect(compactionItemFromEntry(compaction)).toMatchObject({
@@ -74,9 +79,9 @@ describe("compaction session projection", () => {
         timestamp: Date.parse("2026-12-04T00:01:00.000Z")
       }
     });
-  });
+  }
 
-  it("serves the full compaction summary through the history text chunk path", async () => {
+  async function summaryChunk() {
     await withDirectory(async root => {
       const sessionRoot = join(root, "sessions");
       await mkdir(sessionRoot, { recursive: true });
@@ -91,5 +96,5 @@ describe("compaction session projection", () => {
       expect(Buffer.from(chunk.dataBase64, "base64").toString("utf8")).toBe("full compaction summary");
       expect(chunk.totalBytes).toBe(Buffer.byteLength("full compaction summary"));
     });
-  });
+  }
 });

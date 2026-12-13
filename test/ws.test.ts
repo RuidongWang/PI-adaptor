@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import WebSocket from "ws";
 import { describe, expect, it, vi } from "vitest";
+import { checkScenarios } from "./fixtures/scenarios.js";
 import { DeterministicAgentDriver } from "../src/agent/driver.js";
 import type { AgentDriver, AgentTurnHandle, AgentTurnRequest } from "../src/agent/driver.js";
 import { ensureHostDirectories, parseHostConfig } from "../src/config.js";
@@ -74,6 +75,7 @@ describe("RACP v2 websocket", () => {
       expect((await rpc(fast, 22, "connection/ping")).result.ok).toBe(true);
     } finally { slow.terminate(); fast.terminate(); await server.close(); await service.shutdown(); await rm(fixture.root, { recursive: true, force: true }); }
   });
+
   it("pairs, authenticates, registers a project, and streams a turn", async () => {
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-ws-"));
     const project = join(root, "project");
@@ -314,7 +316,11 @@ describe("RACP v2 websocket", () => {
     await server.close();
   });
 
-  it("acknowledges self-revoke and closes the socket even with a full ordinary idempotency window", async () => {
+  it("closes only a newly self-revoked socket and leaves repeated revocation idempotent", async () => {
+    await checkScenarios(revokeCurrentSocket, repeatedRevocation);
+  });
+
+  async function revokeCurrentSocket() {
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-revoke-"));
     const config = parseHostConfig(
       ["--data-dir", join(root, "data"), "--agent-dir", join(root, "agent"), "--port", "0"],
@@ -353,9 +359,9 @@ describe("RACP v2 websocket", () => {
     expect(unauthorized.error.data.code).toBe("UNAUTHORIZED");
     rejected.close();
     await server.close();
-  });
+  }
 
-  it("answers a repeated revoke with revoked=false without dropping the caller", async () => {
+  async function repeatedRevocation() {
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-revoke-repeat-"));
     const config = parseHostConfig(
       ["--data-dir", join(root, "data"), "--agent-dir", join(root, "agent"), "--port", "0"],
@@ -392,7 +398,7 @@ describe("RACP v2 websocket", () => {
     expect(secondRevoke.result.revoked).toBe(false);
     owner.close();
     await server.close();
-  });
+  }
 
   it("rejects a wrong loopback path before entering RACP", async () => {
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-loopback-path-"));

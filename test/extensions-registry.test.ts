@@ -1,13 +1,16 @@
 import { mkdtemp, mkdir, writeFile, symlink, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
+import { checkScenarios, onScenarioFinished } from "./fixtures/scenarios.js";
 import { ExtensionRegistry, parseExtensionsConfig } from "../src/extensions/registry.js";
-const roots: string[] = [];
-afterEach(async () => { for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }); });
 describe("extensions registry", () => {
-  it("never imports during inventory/prepare, filters adaptation and enabled flags, and diagnoses canonical duplicates", async () => {
-    const root = await mkdtemp(join(tmpdir(), "pi-extensions-registry-")); roots.push(root);
+  it("inventories only reviewed local entries and requires restart after source changes", async () => {
+    await checkScenarios(inventoryAndDuplicates, reviewedEntries, localScriptsOnly, entryChanges);
+  });
+
+  async function inventoryAndDuplicates() {
+    const root = await mkdtemp(join(tmpdir(), "pi-extensions-registry-")); onScenarioFinished(() => rm(root, { recursive: true, force: true }));
     const entry = join(root, "entry.ts"), link = join(root, "link.ts"), dir = join(root, "directory.ts");
     await writeFile(entry, 'throw new Error("must never import")'); await symlink(entry, link); await mkdir(dir);
     const config = parseExtensionsConfig({ enabled: true, entries: [
@@ -22,21 +25,24 @@ describe("extensions registry", () => {
     expect(prepared.entries[1]!.diagnostics[0]!.code).toBe("DUPLICATE_ENTRY");
     expect(new ExtensionRegistry(config).configRevision).toBe(registry.configRevision);
     config.enabled = false; expect(registry.config.enabled).toBe(true);
-  });
-  it("loads only enabled reviewed valid entries and defaults disabled at host level", async () => {
-    const root = await mkdtemp(join(tmpdir(), "pi-extensions-reviewed-")); roots.push(root);
+  }
+
+  async function reviewedEntries() {
+    const root = await mkdtemp(join(tmpdir(), "pi-extensions-reviewed-")); onScenarioFinished(() => rm(root, { recursive: true, force: true }));
     const entry = join(root, "entry.mjs"); await writeFile(entry, 'throw new Error("not imported")');
     const raw = { entries: [{ id: "reviewed", entryPath: entry, compatibility: "headless-reviewed" }] };
     expect((await new ExtensionRegistry(parseExtensionsConfig(raw)).prepare()).entries[0]!.skipReason).toBe("host-disabled");
     expect([...(await new ExtensionRegistry(parseExtensionsConfig({ ...raw, enabled: true })).prepare()).paths.values()]).toEqual([await realpath(entry)]);
-  });
-  it("rejects extension sources other than explicit local script paths", () => {
+  }
+
+  function localScriptsOnly() {
     for (const entryPath of ["https://example.com/x.ts", "npm:pkg", "git:repo", "./entry.ts", "/tmp/*.ts", "/tmp/entry.json"]) {
       expect.soft(() => parseExtensionsConfig({ entries: [{ id: "x", entryPath }] }), entryPath).toThrow();
     }
-  });
-  it("requires restart after entry replacement or repairing an entry missing at startup", async () => {
-    const root = await mkdtemp(join(tmpdir(), "pi-extensions-restart-")); roots.push(root);
+  }
+
+  async function entryChanges() {
+    const root = await mkdtemp(join(tmpdir(), "pi-extensions-restart-")); onScenarioFinished(() => rm(root, { recursive: true, force: true }));
     const entryPath = join(root, "entry.ts");
     const config = parseExtensionsConfig({ enabled: true, entries: [{ id: "fixture", entryPath, compatibility: "headless-reviewed" }] });
     const missingAtStartup = new ExtensionRegistry(config); await missingAtStartup.initialize();
@@ -47,5 +53,5 @@ describe("extensions registry", () => {
     expect((await running.prepare()).paths.size).toBe(0);
     expect((await running.inventory("host")).entries[0]!.diagnostics[0]!.code).toBe("ENTRY_CHANGED_RESTART_REQUIRED");
     expect((await new ExtensionRegistry(config).prepare()).paths.size).toBe(1);
-  });
+  }
 });

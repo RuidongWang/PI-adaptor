@@ -1,14 +1,19 @@
 import { appendFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { checkScenarios, onScenarioFinished } from "./fixtures/scenarios.js";
 import * as storage from "../src/util/json-file.js";
 import { EventJournal } from "../src/events/journal.js";
 
 describe("event journal", () => {
-  it("keeps the JSON value submitted for append when inputs and returned events are mutated", async () => {
+  it("protects immutable journal entries and sequence continuity through append and sync failures", async () => {
+    await checkScenarios(immutableAppend, sequenceExhaustion, suffixRepair, failedDirectorySync);
+  });
+
+  async function immutableAppend() {
     const root = await mkdtemp(join(tmpdir(), "pi-event-snapshot-"));
-    onTestFinished(() => rm(root, { recursive: true, force: true }));
+    onScenarioFinished(() => rm(root, { recursive: true, force: true }));
     const journal = new EventJournal(root);
     await journal.load();
     const after = journal.currentCursor();
@@ -21,11 +26,11 @@ describe("event journal", () => {
     journal.replay("host", undefined, after)[0]!.payload.value = {};
     const path = join(root, "meta", "events.jsonl");
     expect(journal.replay("host", undefined, after)).toEqual([JSON.parse(await readFile(path, "utf8"))]);
-  });
+  }
 
-  it("preserves the last safe sequence across rejected appends and restart", async () => {
+  async function sequenceExhaustion() {
     const root = await mkdtemp(join(tmpdir(), "pi-event-sequence-"));
-    onTestFinished(() => rm(root, { recursive: true, force: true }));
+    onScenarioFinished(() => rm(root, { recursive: true, force: true }));
     const journal = new EventJournal(root);
     await journal.load();
     const path = join(root, "meta", "events.jsonl");
@@ -45,9 +50,9 @@ describe("event journal", () => {
     await reopened.load();
     expect(reopened.currentCursor().sequence).toBe(max);
     expect(reopened.replay("host", undefined, { epoch: reopened.epoch, sequence: max - 1 })).toEqual([last]);
-  });
+  }
 
-  it("repairs only the active suffix and preserves a complete unterminated record", async () => {
+  async function suffixRepair() {
     const root = await mkdtemp(join(tmpdir(), "pi-tail-"));
     const journal = new EventJournal(root);
     await journal.load();
@@ -61,9 +66,9 @@ describe("event journal", () => {
     await journal.load();
     await journal.load();
     expect(journal.replay("host", undefined, { epoch: journal.epoch, sequence: 0 }).map(event => event.sequence)).toEqual([1, 2, 3]);
-  });
+  }
 
-  it("does not reuse an occupied sequence after directory sync failure", async () => {
+  async function failedDirectorySync() {
     const root = await mkdtemp(join(tmpdir(), "pi-sync-"));
     const journal = new EventJournal(root);
     await journal.load();
@@ -75,9 +80,13 @@ describe("event journal", () => {
     await journal.load();
     const rows = (await readFile(join(root, "meta", "events.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
     expect(rows.map(entry => entry.sequence)).toEqual([1, 2]);
+  }
+
+  it("replays ordered retained events and preserves terminal state across rotation and restart", async () => {
+    await checkScenarios(unconfirmedTerminals, concurrentAppends, cursorExpiry);
   });
 
-  it("remembers unconfirmed terminals after memory and disk rotation across restart", async () => {
+  async function unconfirmedTerminals() {
     const root = await mkdtemp(join(tmpdir(), "pi-terminal-"));
     const journal = new EventJournal(root, 1, 128, 1);
     await journal.load();
@@ -92,8 +101,9 @@ describe("event journal", () => {
     expect(restarted.hasTransition("turn.failed", "session", "pending")).toBe(true);
     restarted.confirmTransition("pending");
     expect(restarted.hasTransition("turn.failed", "session", "pending")).toBe(false);
-  });
-  it("persists and replays concurrent appends in sequence order", async () => {
+  }
+
+  async function concurrentAppends() {
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-events-race-"));
     const journal = new EventJournal(root);
     await journal.load();
@@ -101,8 +111,9 @@ describe("event journal", () => {
     const lines = (await readFile(join(root, "meta", "events.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
     expect(lines.map((event) => event.sequence)).toEqual(events.map((event) => event.sequence));
     expect(journal.replay("host", undefined, { epoch: journal.epoch, sequence: 1 }).map((event) => event.sequence)).toEqual(events.slice(1).map((event) => event.sequence));
-  });
-  it("replays only events after the cursor and expires old epochs", async () => {
+  }
+
+  async function cursorExpiry() {
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-events-"));
     const journal = new EventJournal(root);
     await journal.load();
@@ -112,5 +123,5 @@ describe("event journal", () => {
     const replayed = journal.replay("session", "s1", { epoch: journal.epoch, sequence: first.sequence! });
     expect(replayed).toHaveLength(1);
     expect(() => journal.replay("session", "s1", { epoch: "old", sequence: 1 })).toThrow();
-  });
+  }
 });

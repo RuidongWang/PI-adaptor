@@ -2,7 +2,8 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { VERSION as PI_VERSION } from "@earendil-works/pi-coding-agent";
-import { describe, expect, it, onTestFinished } from "vitest";
+import { describe, expect, it } from "vitest";
+import { checkScenarios, onScenarioFinished } from "./fixtures/scenarios.js";
 import {
   DEFAULT_HOME_DIR_NAME,
   ensureHostDirectories,
@@ -13,16 +14,20 @@ import {
 } from "../src/config.js";
 
 describe("host config", () => {
-  it("creates owner-only directories", async () => {
+  it("resolves isolated defaults and owner-only paths in config, env and CLI precedence order", async () => {
+    await checkScenarios(ownerOnlyDirectories, isolatedDefaults, fileAndCLIOverrides, namespacedEnvironment);
+  });
+
+  async function ownerOnlyDirectories() {
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-config-"));
-    onTestFinished(() => rm(root, { recursive: true, force: true }));
+    onScenarioFinished(() => rm(root, { recursive: true, force: true }));
     const config = parseHostConfig(["--data-dir", root, "--agent-dir", join(root, "agent")], {}, root);
     await ensureHostDirectories(config);
     expect((await stat(root)).mode & 0o777).toBe(0o700);
     expect((await stat(join(root, "meta"))).mode & 0o777).toBe(0o700);
-  });
+  }
 
-  it("sets isolated v2 defaults and applies explicit CLI paths, port and pairing", () => {
+  function isolatedDefaults() {
     const home = "/home/tester";
     const config = parseHostConfig([], {}, home);
     const v2Home = join(home, DEFAULT_HOME_DIR_NAME);
@@ -57,11 +62,11 @@ describe("host config", () => {
       ["--data-dir", "/tmp/data", "--agent-dir", "/tmp/agent", "--port", "44271", "--pair"], {}, home
     );
     expect(explicit).toMatchObject({ dataDir: "/tmp/data", agentDir: "/tmp/agent", port: 44271, pair: true });
-  });
+  }
 
-  it("reads file defaults overridden by environment and CLI, including the provider seed", async () => {
+  async function fileAndCLIOverrides() {
     const home = await mkdtemp(join(tmpdir(), "pi-adaptor-home-"));
-    onTestFinished(() => rm(home, { recursive: true, force: true }));
+    onScenarioFinished(() => rm(home, { recursive: true, force: true }));
     await mkdir(join(home, DEFAULT_HOME_DIR_NAME), { recursive: true });
     await writeFile(
       join(home, DEFAULT_HOME_DIR_NAME, "config.json"),
@@ -94,9 +99,24 @@ describe("host config", () => {
     expect(fromCli.port).toBe(44003);
     expect(fromCli.agentDir).toBe("/tmp/cli-agent");
     expect(fromCli.providerSeedFile).toBe("/tmp/from-flag.json");
+  }
+
+  function namespacedEnvironment() {
+    const config = parseHostConfig(
+      [],
+      { PI_ADAPTOR_AGENT_DIR: "/tmp/v2-agent", PI_AGENT_DIR: "/tmp/shared-agent" },
+      "/home/tester"
+    );
+    expect(config.agentDir).toBe("/tmp/v2-agent");
+    // The shared alias is still honored when it is the only source.
+    expect(parseHostConfig([], { PI_AGENT_DIR: "/tmp/shared-agent" }, "/home/tester").agentDir).toBe("/tmp/shared-agent");
+  }
+
+  it("rejects malformed config and accepts only exact HTTP provider origins", async () => {
+    await checkScenarios(exactProviderOrigins, malformedConfig);
   });
 
-  it("accepts only exact HTTP provider origins in the server config", () => {
+  function exactProviderOrigins() {
     const config = parseHostConfig([], {}, "/home/tester", {
       allowedHttpProviderOrigins: ["http://MODELS.example:80/", "http://models.example", "http://192.168.1.20:8080"]
     });
@@ -110,26 +130,15 @@ describe("host config", () => {
         allowedHttpProviderOrigins: value as string[]
       })).toThrow(/allowedHttpProviderOrigins/);
     }
-  });
+  }
 
-  it("keeps the namespaced env over the deprecated shared aliases", () => {
-    const config = parseHostConfig(
-      [],
-      { PI_ADAPTOR_AGENT_DIR: "/tmp/v2-agent", PI_AGENT_DIR: "/tmp/shared-agent" },
-      "/home/tester"
-    );
-    expect(config.agentDir).toBe("/tmp/v2-agent");
-    // The shared alias is still honored when it is the only source.
-    expect(parseHostConfig([], { PI_AGENT_DIR: "/tmp/shared-agent" }, "/home/tester").agentDir).toBe("/tmp/shared-agent");
-  });
-
-  it("fails loudly on a malformed config file", async () => {
+  async function malformedConfig() {
     const home = await mkdtemp(join(tmpdir(), "pi-adaptor-badcfg-"));
-    onTestFinished(() => rm(home, { recursive: true, force: true }));
+    onScenarioFinished(() => rm(home, { recursive: true, force: true }));
     await mkdir(join(home, DEFAULT_HOME_DIR_NAME), { recursive: true });
     await writeFile(join(home, DEFAULT_HOME_DIR_NAME, "config.json"), "{ not json", "utf8");
     expect(() => readHostConfigFile(join(home, DEFAULT_HOME_DIR_NAME))).toThrow(/invalid config file/);
-  });
+  }
 });
 
 describe("release version", () => {
@@ -179,7 +188,11 @@ describe("direct listener config", () => {
     }
   };
 
-  it("binds the complete config/env/CLI set in precedence order", () => {
+  it("validates direct listener settings and ships matching config and systemd bindings", async () => {
+    await checkScenarios(listenerPrecedence, incompatibleFlags, invalidListenerSettings, deploymentBindings);
+  });
+
+  function listenerPrecedence() {
     const fromFile = parseHostConfig([], {}, "/home/tester", completeFile);
     expect(fromFile.direct).toEqual({
       enabled: true,
@@ -239,15 +252,15 @@ describe("direct listener config", () => {
       unauthenticatedTimeoutMs: 3_002
     });
     expect(parseHostConfig(["--no-direct"], env, "/home/tester", completeFile).direct.enabled).toBe(false);
-  });
+  }
 
-  it("rejects mutually exclusive enable flags and non-boolean env values", () => {
+  function incompatibleFlags() {
     expect(() => parseHostConfig(["--direct", "--no-direct"], {}, "/home/tester")).toThrow(/mutually exclusive/);
     expect(() => parseHostConfig([], { PI_ADAPTOR_DIRECT_ENABLED: "true" }, "/home/tester")).toThrow(/DIRECT_ENABLED/);
     expect(parseHostConfig([], { PI_ADAPTOR_DIRECT_ENABLED: "0" }, "/home/tester").direct.enabled).toBe(false);
-  });
+  }
 
-  it("fails closed on unknown keys, missing enabled inputs, and every invalid range", () => {
+  function invalidListenerSettings() {
     const invalid = [
       { direct: { directName: "host.example" } },
       { direct: { directRateCount: 60 } },
@@ -269,9 +282,9 @@ describe("direct listener config", () => {
       expect(() => parseHostConfig([], {}, "/home/tester", value as never), JSON.stringify(value)).toThrow();
     }
     expect(() => parseHostConfig(["--direct-port", "0"], {}, "/home/tester")).toThrow(/direct.port/);
-  });
+  }
 
-  it("ships the complete direct example and matching systemd env bindings", async () => {
+  async function deploymentBindings() {
     const example = JSON.parse(await readFile(new URL("../config.example.json", import.meta.url), "utf8")) as HostConfigFile;
     expect(parseHostConfig([], {}, "/home/tester", example).direct).toEqual({
       enabled: true,
@@ -298,22 +311,19 @@ describe("direct listener config", () => {
     ]) {
       expect(unit).toContain(`Environment=${name}=`);
     }
-  });
+  }
 });
 
 describe("extensions", () => {
-  it("defaults off and normalizes declared metadata", () => {
-    expect(parseHostConfig([], {}, "/tmp").extensions).toEqual({ enabled: false, entries: [] });
+  it("defaults extensions off and rejects invalid or duplicate declarations", () => {
+    expect.soft(parseHostConfig([], {}, "/tmp").extensions).toEqual({ enabled: false, entries: [] });
     const config = parseHostConfig([], {}, "/tmp", { extensions: { entries: [{ id: "a", entryPath: "/tmp/a.ts" }] } });
-    expect(config.extensions.entries[0]).toEqual({ id: "a", entryPath: "/tmp/a.ts", name: "a.ts", enabled: true, version: null, compatibility: "unknown" });
-  });
-  it("rejects invalid extension config shapes and top-level fields", () => {
+    expect.soft(config.extensions.entries[0]).toEqual({ id: "a", entryPath: "/tmp/a.ts", name: "a.ts", enabled: true, version: null, compatibility: "unknown" });
+
     for (const extensions of [null, [], true, { enabled: "true" }, { entries: {} }, { extra: true }]) {
       expect.soft(() => parseHostConfig([], {}, "/tmp", { extensions }), JSON.stringify(extensions)).toThrow();
     }
-  });
 
-  it("rejects malformed or duplicate extension entries", () => {
     const valid = { id: "a", entryPath: "/tmp/a.ts" };
     for (const entries of [
       [null], [{ ...valid, id: "bad id" }], [{ ...valid, enabled: 1 }], [{ ...valid, compatibility: "reviewed" }],

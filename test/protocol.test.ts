@@ -22,19 +22,17 @@ describe("provider protocol mapping", () => {
 });
 
 describe("session title generation helpers", () => {
-  it("strips quotes, punctuation and whitespace, and caps long titles", () => {
-    expect(sanitizeSessionTitle('  “修复登录超时。”\n')).toBe("修复登录超时");
-    expect(sanitizeSessionTitle("Fix   the   login\nflow")).toBe("Fix the login flow");
-    expect(sanitizeSessionTitle("   ")).toBeUndefined();
-    expect(sanitizeSessionTitle(undefined)).toBeUndefined();
+  it("sanitizes and bounds titles with first-line fallback", () => {
+    expect.soft(sanitizeSessionTitle('  “修复登录超时。”\n')).toBe("修复登录超时");
+    expect.soft(sanitizeSessionTitle("Fix   the   login\nflow")).toBe("Fix the login flow");
+    expect.soft(sanitizeSessionTitle("   ")).toBeUndefined();
+    expect.soft(sanitizeSessionTitle(undefined)).toBeUndefined();
     const title = sanitizeSessionTitle("a".repeat(80));
-    expect(title?.endsWith("…")).toBe(true);
-    expect(title?.length).toBe(41);
-  });
+    expect.soft(title?.endsWith("…")).toBe(true);
+    expect.soft(title?.length).toBe(41);
 
-  it("falls back to the first instruction line when the model returns nothing", () => {
-    expect(fallbackSessionTitle("帮我检查磁盘使用率\n第二行不要")).toBe("帮我检查磁盘使用率");
-    expect(fallbackSessionTitle("")).toBe("New session");
-    expect(fallbackSessionTitle("x".repeat(40))).toBe(`${"x".repeat(24)}…`);
+    expect.soft(fallbackSessionTitle("帮我检查磁盘使用率\n第二行不要")).toBe("帮我检查磁盘使用率");
+    expect.soft(fallbackSessionTitle("")).toBe("New session");
+    expect.soft(fallbackSessionTitle("x".repeat(40))).toBe(`${"x".repeat(24)}…`);
   });
 });

@@ -2,14 +2,19 @@ import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { checkScenarios, onScenarioFinished } from "./fixtures/scenarios.js";
 import { BlobStore, MAX_IMAGE_BYTES } from "../src/media/blob-store.js";
 import { JsonCommitUncertainError } from "../src/util/json-file.js";
 
 describe("blob store", () => {
-  it("repairs missing and same-length corrupt blobs on reimport without changing attachment identity", async () => {
+  it("repairs imported bytes and retries completion without losing staged or committed data", async () => {
+    await checkScenarios(reimportCorruptBlob, retryCompletion);
+  });
+
+  async function reimportCorruptBlob() {
     const root = await mkdtemp(join(tmpdir(), "pi-media-repair-"));
-    onTestFinished(() => rm(root, { recursive: true, force: true }));
+    onScenarioFinished(() => rm(root, { recursive: true, force: true }));
     const store = new BlobStore(root);
     await store.init();
     const bytes = Buffer.from("original");
@@ -21,10 +26,11 @@ describe("blob store", () => {
       expect((await store.importImageBase64(input)).id).toBe(first.id);
       expect((await store.readForTurn(first.id, "s")).dataBase64).toBe(input.dataBase64);
     }
-  });
-  it("retries completion after the index rename without losing the staged or ready bytes", async () => {
+  }
+
+  async function retryCompletion() {
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-media-commit-"));
-    onTestFinished(() => rm(root, { recursive: true, force: true }));
+    onScenarioFinished(() => rm(root, { recursive: true, force: true }));
     const store = new BlobStore(root);
     await store.init();
     const bytes = Buffer.from("fixture image");
@@ -47,16 +53,21 @@ describe("blob store", () => {
     expect(await restarted.read(created.id, 0, bytes.length)).toMatchObject({ dataBase64: bytes.toString("base64"), eof: true });
     expect(await restarted.complete(created.id, hash)).toMatchObject({ id: created.id, state: "ready" });
     await expect(stat(part)).rejects.toMatchObject({ code: "ENOENT" });
+  }
+
+  it("preserves concurrent registrations and shared blobs through upload, import and garbage collection", async () => {
+    await checkScenarios(concurrentRegistrations, imageLifecycle, sharedImages);
   });
 
-  it("preserves concurrent upload registrations", async () => {
+  async function concurrentRegistrations() {
     const store = new BlobStore(await mkdtemp(join(tmpdir(), "pi-adaptor-media-race-")));
     await store.init();
     const inputs = Array.from({ length: 4 }, (_, i) => store.create({ sessionId: "s", fileName: `${i}.png`, mimeType: "image/png", byteLength: 1, sha256: "0".repeat(64) }));
     const records = await Promise.all(inputs);
     await Promise.all(records.map((record) => store.appendChunk(record.id, 0, "YQ==")));
-  });
-  it("uploads, verifies, reads, and garbage-collects images", async () => {
+  }
+
+  async function imageLifecycle() {
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-media-"));
     const store = new BlobStore(root);
     await store.init();
@@ -79,9 +90,51 @@ describe("blob store", () => {
     expect(Buffer.from(read.dataBase64, "base64").equals(bytes.subarray(0, 3))).toBe(true);
     expect(await store.gc(new Set([created.id]))).toBe(0);
     expect(await store.gc(new Set(), new Date(Date.now() + 25 * 60 * 60 * 1000))).toBe(1);
+  }
+
+  async function sharedImages() {
+    const root = await mkdtemp(join(tmpdir(), "pi-adaptor-media-"));
+    const store = new BlobStore(root);
+    await store.init();
+    const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x01, 0x02]);
+    const encoded = bytes.toString("base64");
+    const first = await store.importImageBase64({
+      sessionId: "session-a",
+      dataBase64: encoded,
+      mimeType: "image/png",
+      fileName: "output.png",
+      kind: "output"
+    });
+    const duplicate = await store.importImageBase64({
+      sessionId: "session-a",
+      dataBase64: encoded,
+      mimeType: "image/png",
+      fileName: "duplicate.png",
+      kind: "output"
+    });
+    expect(duplicate.id).toBe(first.id);
+    const branch = await store.importImageBase64({
+      sessionId: "session-b",
+      dataBase64: encoded,
+      mimeType: "image/png",
+      fileName: "branch.png",
+      kind: "output"
+    });
+
+    expect(await store.deleteSession("session-a")).toBe(1);
+    const read = await store.read(branch.id, 0, bytes.length);
+    expect(Buffer.from(read.dataBase64, "base64").equals(bytes)).toBe(true);
+    expect(await store.deleteSession("session-b")).toBe(1);
+    await expect(store.read(branch.id, 0, bytes.length)).rejects.toMatchObject({
+      code: "NOT_FOUND"
+    });
+  }
+
+  it("rejects invalid digest, size and legacy paths without accessing external files", async () => {
+    await checkScenarios(invalidUpload, malformedDigest, poisonedIndex);
   });
 
-  it("rejects oversized images and hash mismatch", async () => {
+  async function invalidUpload() {
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-media-"));
     const store = new BlobStore(root);
     await store.init();
@@ -107,9 +160,9 @@ describe("blob store", () => {
     await expect(store.complete(created.id, "f".repeat(64))).rejects.toMatchObject({
       code: "ATTACHMENT_INVALID"
     });
-  });
+  }
 
-  it("rejects sha256 values that are not 64 lowercase hex characters", async () => {
+  async function malformedDigest() {
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-media-"));
     const store = new BlobStore(root);
     await store.init();
@@ -131,9 +184,9 @@ describe("blob store", () => {
     await expect(store.complete(created.id, "../index.json")).rejects.toMatchObject({
       code: "ATTACHMENT_INVALID"
     });
-  });
+  }
 
-  it("never deletes outside the blob directory from a poisoned legacy index", async () => {
+  async function poisonedIndex() {
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-media-"));
     const store = new BlobStore(root);
     await store.init();
@@ -185,43 +238,5 @@ describe("blob store", () => {
     );
     await store.gc(new Set(), new Date(Date.now() + 25 * 60 * 60 * 1000));
     expect(await readFile(other, "utf8")).toBe("keep me too");
-  });
-
-  it("imports output images and preserves blobs shared by another session", async () => {
-    const root = await mkdtemp(join(tmpdir(), "pi-adaptor-media-"));
-    const store = new BlobStore(root);
-    await store.init();
-    const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x01, 0x02]);
-    const encoded = bytes.toString("base64");
-    const first = await store.importImageBase64({
-      sessionId: "session-a",
-      dataBase64: encoded,
-      mimeType: "image/png",
-      fileName: "output.png",
-      kind: "output"
-    });
-    const duplicate = await store.importImageBase64({
-      sessionId: "session-a",
-      dataBase64: encoded,
-      mimeType: "image/png",
-      fileName: "duplicate.png",
-      kind: "output"
-    });
-    expect(duplicate.id).toBe(first.id);
-    const branch = await store.importImageBase64({
-      sessionId: "session-b",
-      dataBase64: encoded,
-      mimeType: "image/png",
-      fileName: "branch.png",
-      kind: "output"
-    });
-
-    expect(await store.deleteSession("session-a")).toBe(1);
-    const read = await store.read(branch.id, 0, bytes.length);
-    expect(Buffer.from(read.dataBase64, "base64").equals(bytes)).toBe(true);
-    expect(await store.deleteSession("session-b")).toBe(1);
-    await expect(store.read(branch.id, 0, bytes.length)).rejects.toMatchObject({
-      code: "NOT_FOUND"
-    });
-  });
+  }
 });

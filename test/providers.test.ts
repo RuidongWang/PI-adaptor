@@ -5,6 +5,7 @@ import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { checkScenarios } from "./fixtures/scenarios.js";
 import { DeterministicAgentDriver } from "../src/agent/driver.js";
 import { WorkerAgentDriver } from "../src/agent/worker-driver.js";
 import { ensureHostDirectories, loadHostConfig, parseHostConfig } from "../src/config.js";
@@ -86,7 +87,11 @@ it.skipIf(gatewayAddress === undefined)("uses a configured remote HTTP origin fo
 });
 
 describe("provider store", () => {
-  it("preserves the default provider when deleting another and serializes creation", async () => {
+  it("serializes metadata updates and validates authentication without persisting keys", async () => {
+    await checkScenarios(deletionAndCreation, apiKeyRedaction, modelUpdates, invalidAuth);
+  });
+
+  async function deletionAndCreation() {
     const store = new ProviderStore(await mkdtemp(join(tmpdir(), "pi-adaptor-provider-race-")), { allowPrivateHosts: true });
     const input = { name: "mock", type: "openai_compatible", protocol: "openai_compatible", baseUrl: "https://example.com", authKind: "none" as const, models: [] };
     const [first, second] = await Promise.all([store.create({ ...input, vendorKey: "one" }), store.create({ ...input, vendorKey: "two" })]);
@@ -94,8 +99,9 @@ describe("provider store", () => {
     expect((await store.list()).map(entry => entry.vendorKey)).toEqual(["one", "two"]);
     await store.delete(second.id);
     expect((await store.list()).find((entry) => entry.id === first.id)?.isDefault).toBe(true);
-  });
-  it("keeps provider metadata without persisting the api key", async () => {
+  }
+
+  async function apiKeyRedaction() {
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-provider-"));
     const store = new ProviderStore(root, { allowPrivateHosts: true });
     const created = await store.create({
@@ -118,9 +124,9 @@ describe("provider store", () => {
     await expect(readdir(join(root, "providers", "secrets"))).rejects.toMatchObject({ code: "ENOENT" });
     await store.delete(created.id);
     expect(await store.list()).toHaveLength(0);
-  });
+  }
 
-  it("updates every model while retaining the default flag and creation time", async () => {
+  async function modelUpdates() {
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-provider-update-"));
     const store = new ProviderStore(root, { allowPrivateHosts: true });
     const created = await store.create({
@@ -159,8 +165,9 @@ describe("provider store", () => {
     // An update carrying a key still leaves nothing on disk.
     expect(await readFile(join(root, "providers", "providers.json"), "utf8")).not.toContain(updateSecret);
     await expect(readdir(join(root, "providers", "secrets"))).rejects.toMatchObject({ code: "ENOENT" });
-  });
-  it("rejects invalid auth combinations", async () => {
+  }
+
+  async function invalidAuth() {
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-provider-"));
     const store = new ProviderStore(root, { allowPrivateHosts: true });
     await expect(
@@ -174,7 +181,7 @@ describe("provider store", () => {
         models: []
       })
     ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
-  });
+  }
 });
 
 function makeDiscoveryHarness() {
@@ -235,7 +242,17 @@ async function persistedText(path: string): Promise<string> {
 }
 
 describe("HostService provider/discover", () => {
-  it("discovers saved providers only when they need no key, and never reads a server secret", async () => {
+  it("enforces saved and ad-hoc discovery credentials, protocol and ownership across test and discovery", async () => {
+    await checkScenarios(
+      savedDiscovery,
+      adHocKeyLifetime,
+      protocolForwarding,
+      requestValidation,
+      providerTest
+    );
+  });
+
+  async function savedDiscovery() {
     const { service, harness, auth } = await makeDiscoveryService();
     const saved = await service.providers.create({
       name: "Saved", vendorKey: "saved", type: "openai_compatible", protocol: "openai_compatible",
@@ -264,9 +281,9 @@ describe("HostService provider/discover", () => {
     expect(result).not.toHaveProperty("apiKey");
     expect(harness.requests[0]?.path).toBe("/v2/models");
     expect(harness.requests[0]?.headers).not.toHaveProperty("Authorization");
-  });
+  }
 
-  it("uses an ad-hoc key only in memory without provider or idempotency persistence", async () => {
+  async function adHocKeyLifetime() {
     const { service, harness, auth } = await makeDiscoveryService();
     const idempotencyRun = vi.spyOn((service as any).idempotency, "run");
     const temporaryKey = "temporary-discovery-key-never-persist";
@@ -282,9 +299,9 @@ describe("HostService provider/discover", () => {
     expect(await service.providers.list()).toHaveLength(0);
     expect(await persistedText(service.config.dataDir)).not.toContain(temporaryKey);
     expect(JSON.stringify(result)).not.toContain(temporaryKey);
-  });
+  }
 
-  it("forwards the ad-hoc wire protocol to discovery auth and rejects unknown protocols", async () => {
+  async function protocolForwarding() {
     const { service, harness, auth } = await makeDiscoveryService();
     await service.handle("provider/discover", {
       baseUrl: "https://provider.unit/v1",
@@ -304,9 +321,9 @@ describe("HostService provider/discover", () => {
       code: "INVALID_ARGUMENT",
       data: expect.objectContaining({ field: "protocol", reason: "unsupported" })
     });
-  });
+  }
 
-  it("validates the two request shapes, ownership, saved secrets, and fixed provider errors", async () => {
+  async function requestValidation() {
     const { service, harness, auth } = await makeDiscoveryService();
     const invalid = [
       {},
@@ -356,9 +373,31 @@ describe("HostService provider/discover", () => {
       expect(JSON.stringify(envelope)).not.toContain("sensitive upstream body");
       expect(JSON.stringify(envelope)).not.toContain("temporary");
     }
+  }
+
+  async function providerTest() {
+    const { service, auth } = await makeDiscoveryService();
+    const none = await service.providers.create({
+      name: "None", vendorKey: "none", type: "openai_compatible", protocol: "openai_compatible",
+      baseUrl: "https://provider.unit/v2", authKind: "none", models: []
+    });
+    const keyed = await service.providers.create({
+      name: "Keyed", vendorKey: "keyed", type: "openai_compatible", protocol: "openai_compatible",
+      baseUrl: "https://provider.unit/v1", authKind: "api_key", apiKey: "key", models: []
+    });
+    expect(await service.handle("provider/test", { providerId: none.id }, auth)).toMatchObject({ ok: true });
+    expect(await service.handle("provider/test", { providerId: keyed.id }, auth)).toMatchObject({ ok: false });
+    await expect(service.handle("provider/test", { providerId: "missing" }, auth)).rejects.toMatchObject({
+      code: "NOT_FOUND",
+      data: expect.objectContaining({ field: "providerId" })
+    });
+  }
+
+  it("serializes provider snapshots with updates within the aggregate deadline", async () => {
+    await checkScenarios(serializedSnapshot, snapshotDeadline);
   });
 
-  it("takes a saved provider's endpoint as one snapshot serialized with updates", async () => {
+  async function serializedSnapshot() {
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-provider-snapshot-"));
     const store = new ProviderStore(root, { allowPrivateHosts: true });
     const created = await store.create({
@@ -377,27 +416,9 @@ describe("HostService provider/discover", () => {
       expect(["https://provider-a.unit/v1", "https://provider-b.unit/v1"]).toContain(snapshot.baseUrl);
       expect(snapshot.apiKey).toBeUndefined();
     }
-  });
+  }
 
-  it("reports provider/test ok only for providers that need no client key", async () => {
-    const { service, auth } = await makeDiscoveryService();
-    const none = await service.providers.create({
-      name: "None", vendorKey: "none", type: "openai_compatible", protocol: "openai_compatible",
-      baseUrl: "https://provider.unit/v2", authKind: "none", models: []
-    });
-    const keyed = await service.providers.create({
-      name: "Keyed", vendorKey: "keyed", type: "openai_compatible", protocol: "openai_compatible",
-      baseUrl: "https://provider.unit/v1", authKind: "api_key", apiKey: "key", models: []
-    });
-    expect(await service.handle("provider/test", { providerId: none.id }, auth)).toMatchObject({ ok: true });
-    expect(await service.handle("provider/test", { providerId: keyed.id }, auth)).toMatchObject({ ok: false });
-    await expect(service.handle("provider/test", { providerId: "missing" }, auth)).rejects.toMatchObject({
-      code: "NOT_FOUND",
-      data: expect.objectContaining({ field: "providerId" })
-    });
-  });
-
-  it("includes saved provider snapshot reads in the single seven-second deadline", async () => {
+  async function snapshotDeadline() {
     const { service, auth } = await makeDiscoveryService();
     const saved = await service.providers.create({
       name: "Slow", vendorKey: "slow", type: "openai_compatible", protocol: "openai_compatible",
@@ -423,5 +444,5 @@ describe("HostService provider/discover", () => {
       (error: { toJSONRPC(id: string): any }) => error.toJSONRPC("req_slow_saved")
     );
     expect(envelope.error).toMatchObject({ code: -32028, data: { code: "UPSTREAM_TIMEOUT" } });
-  });
+  }
 });

@@ -279,6 +279,7 @@ Host 只持久化令牌 SHA-256 哈希，不保存明文。设备记录至少包
   "modelId": "model-id",
   "thinkingLevel": "high",
   "revision": 12,
+  "status": "running",
   "activeTurnId": "turn_uuid",
   "archived": false,
   "readOnlyReason": null,
@@ -290,6 +291,8 @@ Host 只持久化令牌 SHA-256 哈希，不保存明文。设备记录至少包
 ```
 
 `readOnlyReason` 非空时，所有会写 JSONL 的操作必须拒绝，并返回 `SESSION_READ_ONLY`。
+
+`capabilities.sessionActivity` 为 `true` 时，Host 提供可选的 `status`（`idle`、`running`、`waiting_approval`、`waiting_input`、`queued`），并随状态变化发布 `session.activity.changed`。`activeTurnId` 仅表示当前未结束、非排队的轮次；没有这样的轮次时为 `null`。归档仍用 `archived` 表示，不属于运行状态。
 
 ### 3.5 Item
 
@@ -403,6 +406,7 @@ Host 只持久化令牌 SHA-256 哈希，不保存明文。设备记录至少包
 | `session/history` | owner | 否 | 分页历史 |
 | `session/configure` | owner | 是 | 模式/权限/provider/model/thinking |
 | `session/rename` | owner | 是 | 写入 `session_info` |
+| `session/enhance-prompt` | owner | 否 | 用会话模型改写草稿，不发送 |
 | `session/archive` | owner | 是 | Host 元数据归档 |
 | `session/branch` | owner | 是 | 从指定 item 创建新 JSONL |
 | `session/delete` | owner | 是 | 删除 JSONL 与独占媒体 |
@@ -410,6 +414,7 @@ Host 只持久化令牌 SHA-256 哈希，不保存明文。设备记录至少包
 | `events/unsubscribe` | owner | 否 | 取消订阅 |
 | `events/ack` | owner | 否 | 确认持久游标 |
 | `turn/start` | owner | 是 | 开始或排队 turn |
+| `turn/steer` | owner | 是 | 给正在运行的指定 turn 追加引导文字 |
 | `turn/get` | owner | 否 | 查询 turn |
 | `turn/interrupt` | owner | 是 | 中断运行中 turn |
 | `turn/cancel` | owner | 是 | 取消排队 turn |
@@ -582,6 +587,10 @@ Host 持久化 project tombstone 与 session archive tombstone。目录扫描只
 
 首次写入在配置的 `sessionDir` 创建正文。刷新及首次写入重试会重新关联唯一可验证的原文件，并兼容旧默认目录中的正文。遇到重复 ID 时，列表保留其他会话并在该条目标记 `external_write_conflict`；访问冲突会话返回 `CONFLICT`。
 
+### 6.12 `session/enhance-prompt`
+
+仅在 `capabilities.promptEnhancement` 为 `true` 时提供。请求 `{sessionId,providerId,modelId,draft,apiKey?,providerBinding?}`。绑定必须与当前会话配置一致，变化时返回 `CONFLICT`；密钥沿用 `turn/start` 的绑定规则。草稿限非空 16 KiB UTF-8，响应 `{text}`。Host 用内置改写指令请求当前模型，只提供草稿，不附带历史、附件和工具，不写会话或幂等库。每会话只允许一个在途增强请求。返回文字是建议，客户端不自动发送。
+
 ## 7. 事件
 
 ### 7.1 订阅
@@ -635,6 +644,7 @@ ACK 仅推进本连接对应订阅的已投递游标。回放和实时事件共�
 | `turn.failed` | session | `{turn,error}` |
 | `session.changed` | host | `{session}` |
 | `session.created` | host | `{session}` |
+| `session.activity.changed` | host | `{status,activeTurnId}`，事件顶层含 `sessionId` |
 | `session.deleted` | host | `{sessionId}` |
 | `host.changed` | host | `{revision,entities}` |
 | `resync.required` | host | `{reason}` |
@@ -687,6 +697,10 @@ ACK 仅推进本连接对应订阅的已投递游标。回放和实时事件共�
 可选顶层 `apiKey`（字符串，1..16384 字符，不得含 CR/LF）：会话绑定 provider 的 `authKind==="api_key"` 时**必须**提供，否则返回 `PROVIDER_SECRET_MISSING`（`data.field:"apiKey"`），且不会创建 turn；`authKind==="none"` 时该字段被忽略。密钥只用于本次执行（排队时留在 Host 进程内存的队列条目里），不落盘、不进响应/事件/`turn/get`/幂等结果。
 
 `attachments` 只能引用同会话、`ready`、总数 ≤10 的图片。单条消息所有图片的声明字节总和不得超过 200 MiB（209,715,200 bytes）。纯图片消息允许 `text:""`。
+
+### 8.1.1 `turn/steer`
+
+仅在 `capabilities.turnSteering` 为 `true` 时提供。请求 `{sessionId,turnId,text,context}`，要求当前运行的准确轮次、非空纯文本（最多 16 KiB UTF-8）及 `context.idempotencyKey`。接受时返回 `{turnId,accepted:true}`，同设备同键重试不重复投递。一轮最多接收 16 条引导。收到的文字由 Pi 注入同轮上下文，在下次模型推理前处理；不会启动另一轮、修改权限或撤销已执行的工具。轮次未开始、已结束或正在停止时返回 `CONFLICT`；不属于所给会话返回 `NOT_FOUND`。若未收到确定回执，应先核对该轮，不得自动按新消息发送。
 
 ### 8.2 中断与取消
 

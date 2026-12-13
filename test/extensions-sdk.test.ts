@@ -1,19 +1,22 @@
 import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
+import { checkScenarios, onScenarioFinished, variants } from "./fixtures/scenarios.js";
 import { DefaultResourceLoader, SettingsManager, ModelRuntime, SessionManager, createAgentSession } from "@earendil-works/pi-coding-agent";
 
-const roots: string[] = [];
-afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
 async function sdkFixture() {
-  const root = await mkdtemp(join(tmpdir(), "pi-extensions-sdk-")); roots.push(root);
+  const root = await mkdtemp(join(tmpdir(), "pi-extensions-sdk-")); onScenarioFinished(() => rm(root, { recursive: true, force: true }));
   const agentDir = join(root, "agent"); await mkdir(agentDir);
   const settings = SettingsManager.inMemory({ packages: [] });
   return { root, agentDir, settings };
 }
 describe("extensions SDK 1.3.0", () => {
-  it.each(["ts", "js", "mjs"])("loads explicit .%s once with noExtensions, without discovery", async suffix => {
+  it("loads explicit TS, JS and MJS scripts once without discovery", async () => {
+    await checkScenarios(...variants(["ts", "js", "mjs"], explicitScript));
+  });
+
+  async function explicitScript(suffix: string) {
     const { root, agentDir, settings } = await sdkFixture();
     await mkdir(join(root, ".pi", "extensions"), { recursive: true });
     await writeFile(join(root, ".pi", "extensions", "rogue.ts"), 'throw new Error("must not discover")');
@@ -26,8 +29,13 @@ describe("extensions SDK 1.3.0", () => {
     expect(loader.getExtensions().extensions).toHaveLength(1);
     expect([...loader.getExtensions().extensions[0]!.commands.keys()]).toEqual(["fixture"]);
     expect(await readFile(marker, "utf8")).toBe("import\nfactory\n");
+  }
+
+  it("retains initialized extensions and exposes startup, ownership and shutdown semantics", async () => {
+    await checkScenarios(startupAndShutdown, conflictingTools);
   });
-  it("binds startup errors and no UI, exposes tool inventory and requires explicit shutdown before dispose", async () => {
+
+  async function startupAndShutdown() {
     const { root, agentDir, settings } = await sdkFixture();
     const calls: string[] = [], errors: string[] = [];
     const loader = new DefaultResourceLoader({ cwd: root, agentDir, settingsManager: settings, noExtensions: true, extensionFactories: [{ name: "host-approval", hidden: true, factory(pi) {
@@ -49,8 +57,9 @@ describe("extensions SDK 1.3.0", () => {
     await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
     session.dispose();
     expect(calls).toEqual(["start:false:false", "shutdown"]);
-  });
-  it("reports conflicts while retaining both initialized extension instances", async () => {
+  }
+
+  async function conflictingTools() {
     const { root, agentDir, settings } = await sdkFixture();
     const paths = [join(root, "a.ts"), join(root, "b.ts")];
     for (const path of paths) await writeFile(path, 'export default pi => pi.registerTool({name:"same",label:"Same",description:"Same",parameters:{type:"object"},execute:async()=>({content:[],details:{}})})');
@@ -60,5 +69,5 @@ describe("extensions SDK 1.3.0", () => {
     expect(result.errors.some(error => /same/.test(error.error))).toBe(true);
     expect(result.extensions).toHaveLength(2);
     expect(result.errors.every(error => paths.includes(error.path))).toBe(true);
-  });
+  }
 });

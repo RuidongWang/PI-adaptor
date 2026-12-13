@@ -964,6 +964,15 @@
           "type": "integer",
           "minimum": 0
         },
+        "status": {
+          "enum": [
+            "idle",
+            "running",
+            "waiting_approval",
+            "waiting_input",
+            "queued"
+          ]
+        },
         "activeTurnId": {
           "type": [
             "string",
@@ -2504,6 +2513,100 @@
               "const": "host"
             },
             "kind": {
+              "const": "session.activity.changed"
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "epoch": {
+              "type": "string",
+              "minLength": 1
+            },
+            "sequence": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "afterSequence": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "turnId": {
+              "type": "string"
+            },
+            "payload": {
+              "type": "object",
+              "properties": {
+                "status": {
+                  "enum": [
+                    "idle",
+                    "running",
+                    "waiting_approval",
+                    "waiting_input",
+                    "queued"
+                  ]
+                },
+                "activeTurnId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "status",
+                "activeTurnId"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "scope",
+            "kind",
+            "payload",
+            "sessionId"
+          ],
+          "additionalProperties": false,
+          "anyOf": [
+            {
+              "required": [
+                "epoch",
+                "sequence"
+              ],
+              "properties": {
+                "epoch": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "sequence": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            {
+              "required": [
+                "afterSequence"
+              ],
+              "properties": {
+                "afterSequence": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "scope": {
+              "const": "host"
+            },
+            "kind": {
               "const": "session.deleted"
             },
             "sessionId": {
@@ -2923,6 +3026,15 @@
               "type": "boolean"
             },
             "nativePiSessions": {
+              "type": "boolean"
+            },
+            "sessionActivity": {
+              "type": "boolean"
+            },
+            "turnSteering": {
+              "type": "boolean"
+            },
+            "promptEnhancement": {
               "type": "boolean"
             }
           },
@@ -3956,6 +4068,114 @@
       },
       "required": [
         "turn"
+      ],
+      "additionalProperties": false
+    },
+    "params_turnSteer": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/$defs/id"
+        },
+        "turnId": {
+          "$ref": "#/$defs/id"
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16384,
+          "description": "The Host enforces at most 16384 UTF-8 bytes."
+        },
+        "context": {
+          "$ref": "#/$defs/writeContext"
+        }
+      },
+      "required": [
+        "sessionId",
+        "turnId",
+        "text",
+        "context"
+      ],
+      "additionalProperties": false
+    },
+    "result_turnSteer": {
+      "type": "object",
+      "properties": {
+        "turnId": {
+          "$ref": "#/$defs/id"
+        },
+        "accepted": {
+          "const": true
+        }
+      },
+      "required": [
+        "turnId",
+        "accepted"
+      ],
+      "additionalProperties": false
+    },
+    "params_sessionEnhancePrompt": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "$ref": "#/$defs/id"
+        },
+        "providerId": {
+          "$ref": "#/$defs/id"
+        },
+        "modelId": {
+          "$ref": "#/$defs/id"
+        },
+        "draft": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16384,
+          "description": "The Host enforces at most 16384 UTF-8 bytes."
+        },
+        "apiKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16384,
+          "pattern": "^[^\\r\\n]*$"
+        },
+        "providerBinding": {
+          "type": "object",
+          "properties": {
+            "providerId": {
+              "$ref": "#/$defs/id"
+            },
+            "baseUrl": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "providerId",
+            "baseUrl"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "sessionId",
+        "providerId",
+        "modelId",
+        "draft"
+      ],
+      "additionalProperties": false
+    },
+    "result_sessionEnhancePrompt": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16384,
+          "description": "The Host enforces at most 16384 UTF-8 bytes."
+        }
+      },
+      "required": [
+        "text"
       ],
       "additionalProperties": false
     },
@@ -5828,6 +6048,54 @@
               "$ref": "#/$defs/params_attachmentRead"
             }
           }
+        },
+        {
+          "type": "object",
+          "required": [
+            "jsonrpc",
+            "id",
+            "method",
+            "params"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "jsonrpc": {
+              "$ref": "#/$defs/jsonRpc"
+            },
+            "id": {
+              "$ref": "#/$defs/requestId"
+            },
+            "method": {
+              "const": "turn/steer"
+            },
+            "params": {
+              "$ref": "#/$defs/params_turnSteer"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "jsonrpc",
+            "id",
+            "method",
+            "params"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "jsonrpc": {
+              "$ref": "#/$defs/jsonRpc"
+            },
+            "id": {
+              "$ref": "#/$defs/requestId"
+            },
+            "method": {
+              "const": "session/enhance-prompt"
+            },
+            "params": {
+              "$ref": "#/$defs/params_sessionEnhancePrompt"
+            }
+          }
         }
       ]
     },
@@ -5997,6 +6265,12 @@
             },
             {
               "$ref": "#/$defs/result_attachmentRead"
+            },
+            {
+              "$ref": "#/$defs/result_turnSteer"
+            },
+            {
+              "$ref": "#/$defs/result_sessionEnhancePrompt"
             }
           ]
         }

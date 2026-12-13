@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
+import { checkScenarios } from "./fixtures/scenarios.js";
 import { BOOTSTRAP_HOST, directTrustLine, pairingTokenLine, readyLine } from "../src/bootstrap-output.js";
 import { HOST_VERSION } from "../src/config.js";
 
@@ -35,7 +36,11 @@ function readLines(stream: NodeJS.ReadableStream): {
 }
 
 describe("bootstrap stdout", () => {
-  it("formats pairing and ready records as the bootstrap JSON contract", () => {
+  it("separates ready and pairing records from attempt-scoped direct trust", async () => {
+    await checkScenarios(pairingAndReadyRecords, directTrustFields, trustInvalidation);
+  });
+
+  function pairingAndReadyRecords() {
     const token = "ppt2." + "test-token";
     const pairing = JSON.parse(
       pairingTokenLine({
@@ -66,9 +71,9 @@ describe("bootstrap stdout", () => {
       port: 43871,
       fingerprint: "abc123"
     });
-  });
+  }
 
-  it("formats direct trust independently without endpoint or credentials", () => {
+  function directTrustFields() {
     const payload = {
       schemaVersion: 1 as const,
       attemptId: "boot_test",
@@ -83,9 +88,9 @@ describe("bootstrap stdout", () => {
     expect(line).not.toContain("endpoint");
     expect(line).not.toContain("privateKey");
     expect(() => directTrustLine({ ...payload, certificateSha256: "ABC" })).toThrow(/certificateSha256/);
-  });
+  }
 
-  it("invalidates trust only for the matching or stale attempt", async () => {
+  async function trustInvalidation() {
     const { removeDirectTrustFile, removeStaleDirectTrustFile } = await import("../src/bootstrap-output.js");
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-trust-cleanup-"));
     const directory = join(root, ".bootstrap");
@@ -111,7 +116,7 @@ describe("bootstrap stdout", () => {
     await writeFile(path, trust("boot_b"), { mode: 0o600 });
     await removeStaleDirectTrustFile(root, "boot_b");
     expect((await stat(path)).isFile()).toBe(true);
-  });
+  }
 
   it("emits pairing and ready records from the real host process", async () => {
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-output-"));

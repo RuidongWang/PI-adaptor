@@ -2,6 +2,7 @@ import { mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { checkScenarios } from "./fixtures/scenarios.js";
 import { ProviderStore } from "../src/providers/store.js";
 import { applyProviderSeed, loadProviderSeed, parseProviderSeed } from "../src/providers/seed.js";
 
@@ -25,7 +26,11 @@ const ENTRY = {
 };
 
 describe("provider seed", () => {
-  it("normalizes wrapped and bare provider arrays to the same entries with model defaults", () => {
+  it("validates wrapped and bare seed files and applies them idempotently without persisting keys", async () => {
+    await checkScenarios(seedShapes, malformedProviders, idempotentSeed, unreadableSeed);
+  });
+
+  function seedShapes() {
     const entries = parseProviderSeed({ providers: [ENTRY] });
     expect(entries).toHaveLength(1);
     expect(parseProviderSeed([ENTRY])).toEqual(entries);
@@ -35,15 +40,15 @@ describe("provider seed", () => {
     expect(model.defaultThinkingLevel).toBeNull();
     expect(model.supportsImages).toBe(false);
     expect(model.contextWindow).toBe(128000);
-  });
+  }
 
-  it("rejects an api_key provider without a key and a malformed shape", () => {
+  function malformedProviders() {
     const { apiKey: _apiKey, ...noKey } = ENTRY;
     expect(() => parseProviderSeed({ providers: [noKey] })).toThrow(/requires apiKey/);
     expect(() => parseProviderSeed({ nope: true })).toThrow(/expected a JSON array/);
-  });
+  }
 
-  it("creates providers then idempotently updates on re-seed without persisting keys", async () => {
+  async function idempotentSeed() {
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-seed-"));
     const store = new ProviderStore(root, { allowPrivateHosts: true });
 
@@ -68,9 +73,9 @@ describe("provider seed", () => {
     expect(list[0]!.name).toBe("DeepSeek Official");
     expect(await readFile(join(root, "providers", "providers.json"), "utf8")).not.toContain(rotatedKey);
     await expect(readdir(join(root, "providers", "secrets"))).rejects.toMatchObject({ code: "ENOENT" });
-  });
+  }
 
-  it("fails loudly when the seed file is missing or not JSON", async () => {
+  async function unreadableSeed() {
     await expect(loadProviderSeed(join(tmpdir(), "pi-adaptor-seed-does-not-exist.json"))).rejects.toThrow(
       /not readable/
     );
@@ -78,5 +83,5 @@ describe("provider seed", () => {
     const path = join(root, "bad.json");
     await writeFile(path, "{ not json", "utf8");
     await expect(loadProviderSeed(path)).rejects.toThrow(/not valid JSON/);
-  });
+  }
 });

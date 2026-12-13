@@ -31,6 +31,13 @@ const MAX_PENDING_SESSION_APPROVALS = 16;
 const MAX_QUEUED_TURNS_PER_SESSION = 20;
 const MAX_QUEUED_TURNS_TOTAL = 200;
 const MAX_QUEUED_TEXT_BYTES_TOTAL = 8 * 1024 * 1024;
+const MAX_STEERING_TEXT_BYTES = 16 * 1024;
+const MAX_STEERING_MESSAGES_PER_TURN = 16;
+
+type SessionActivity = {
+  status: "idle" | "running" | "waiting_approval" | "waiting_input" | "queued";
+  activeTurnId: string | null;
+};
 
 export type LiveItem = {
   itemId: string;
@@ -50,7 +57,8 @@ export type TurnState = {
   settledAt: string | null;
   settledReason?: string;
   stopRequested?: boolean;
-  handle?: { abort(): Promise<void>; wait(): Promise<void> };
+  handle?: AgentTurnHandle;
+  steeringMessages?: number;
 };
 
 export type PendingApproval = {
@@ -170,6 +178,26 @@ export class TurnCoordinator {
     return this.executingDrivers.get(sessionId) ?? this.admittedTurns.get(sessionId) ?? null;
   }
 
+  sessionActivity(sessionId: string): SessionActivity {
+    const activeId = this.activeTurnIdFor(sessionId);
+    const turn = activeId ? this.turns.get(activeId) : undefined;
+    if (turn && ACTIVE_TURN_STATUSES.has(turn.status) && turn.status !== "queued") {
+      const waitingApproval = [...this.pendingApprovals.values()].some(pending => pending.turnId === turn.id);
+      return {
+        status: waitingApproval ? "waiting_approval" : turn.status === "waiting_input" ? "waiting_input" : "running",
+        activeTurnId: turn.id
+      };
+    }
+    return { status: this.queuedStarts.get(sessionId)?.length ? "queued" : "idle", activeTurnId: null };
+  }
+
+  private async publishActivity(sessionId: string, before?: SessionActivity): Promise<void> {
+    const current = this.sessionActivity(sessionId);
+    if (before?.status === current.status && before.activeTurnId === current.activeTurnId) return;
+    try { await this.deps.emit("host", "session.activity.changed", current, { sessionId }); }
+    catch { console.warn("Could not publish session activity"); }
+  }
+
   sessionBusy(sessionId: string): boolean {
     return this.activeTurnIdFor(sessionId) !== null || (this.queuedStarts.get(sessionId)?.length ?? 0) > 0;
   }
@@ -279,6 +307,7 @@ export class TurnCoordinator {
       const provider = await this.sessionProvider(session);
       this.assertProviderKey(provider, apiKey, params.providerBinding);
       if (this.deps.isShuttingDown()) throw new HostError("CAPABILITY_UNAVAILABLE", "host is shutting down");
+      const previousActivity = this.sessionActivity(sessionId);
       if (this.sessionBusy(sessionId)) {
         if (admission === "reject_if_busy") {
           throw new HostError("SESSION_BUSY", "session already has a running or queued turn");
@@ -331,6 +360,7 @@ export class TurnCoordinator {
           this.removeQueuedStart(sessionId, queuedId);
           throw error;
         }
+        await this.publishActivity(sessionId, previousActivity);
         return { kind: "queued" as const, turn: queued };
       }
       const turnId = uuid();
@@ -343,6 +373,7 @@ export class TurnCoordinator {
       };
       this.turns.set(turnId, placeholder);
       this.admittedTurns.set(sessionId, turnId);
+      await this.publishActivity(sessionId, previousActivity);
       return { kind: "running" as const, turnId, session, provider };
     });
 
@@ -367,6 +398,42 @@ export class TurnCoordinator {
       void this.drainQueue(sessionId);
       throw error;
     }
+  }
+
+  async steerTurn(params: Record<string, unknown>) {
+    if (!this.deps.driver.supportsSteering) throw new HostError("CAPABILITY_UNAVAILABLE", "turn steering is unavailable");
+    const sessionId = str(params.sessionId, "sessionId");
+    const turnId = str(params.turnId, "turnId");
+    const text = str(params.text, "text");
+    if (!text.trim() || Buffer.byteLength(text, "utf8") > MAX_STEERING_TEXT_BYTES) {
+      throw new HostError("INVALID_ARGUMENT", "steering text must be nonempty and at most 16 KiB", { field: "text" });
+    }
+    const { turn, delivery } = await this.deps.sessionLocks.run(sessionId, async () => {
+      const session = await this.deps.requireSession(sessionId);
+      const turn = this.getTurn(turnId);
+      if (turn.sessionId !== sessionId) throw new HostError("NOT_FOUND", "turn not found in this session");
+      if (session.readOnlyReason) throw new HostError("SESSION_READ_ONLY", session.readOnlyReason);
+      if (this.sessionActivity(sessionId).activeTurnId !== turnId || turn.stopRequested || this.settlements.has(turnId) || !turn.handle?.steer) {
+        throw new HostError("CONFLICT", "turn is no longer accepting steering");
+      }
+      if ((turn.steeringMessages ?? 0) >= MAX_STEERING_MESSAGES_PER_TURN) {
+        throw new HostError("RATE_LIMITED", "steering limit reached for this turn");
+      }
+      turn.steeringMessages = (turn.steeringMessages ?? 0) + 1;
+      // Initiate delivery before releasing the turn check, but never hold the
+      // session lock while the worker might need to ask for tool approval.
+      return { turn, delivery: turn.handle.steer(text).catch(() => undefined) };
+    });
+    const accepted = await delivery;
+    if (accepted === undefined) {
+      // Ambiguous delivery must leave the idempotency reservation pending.
+      throw new HostError("INTERNAL", "steering acknowledgement unavailable; check the current turn before retrying");
+    }
+    if (!accepted) {
+      turn.steeringMessages = (turn.steeringMessages ?? 1) - 1;
+      throw new HostError("CONFLICT", "turn has not started or has already finished");
+    }
+    return { turnId, accepted: true };
   }
 
   getTurn(turnId: string): TurnState {
@@ -439,8 +506,10 @@ export class TurnCoordinator {
       tools.add(pending.toolName);
       this.allowedSessionTools.set(pending.sessionId, tools);
     }
+    const before = this.sessionActivity(pending.sessionId);
     this.pendingApprovals.delete(approvalId);
     pending.resolve(status === "allowed");
+    await this.publishActivity(pending.sessionId, before);
   }
 
   private removeQueuedStart(sessionId: string, turnId: string): void {
@@ -641,11 +710,13 @@ export class TurnCoordinator {
       }
       clearTimeout(pending.timer);
       this.settlements.delete(turnId);
+      const before = this.sessionActivity(turn.sessionId);
       Object.assign(turn, this.toRecord(candidate));
       this.removeQueuedStart(turn.sessionId, turnId);
       this.liveItems.delete(turnId);
       await this.settleApprovalsForTurn(turnId);
       if (this.admittedTurns.get(turn.sessionId) === turnId) this.admittedTurns.delete(turn.sessionId);
+      await this.publishActivity(turn.sessionId, before);
       return true;
     });
   }
@@ -692,13 +763,18 @@ export class TurnCoordinator {
         const queue = this.queuedStarts.get(sessionId);
         if (!queue || queue.length === 0) return undefined;
         if (this.settlements.has(queue[0]!.turnId)) return undefined;
+        const before = this.sessionActivity(sessionId);
         const item = queue.shift()!;
         if (queue.length === 0) this.queuedStarts.delete(sessionId);
         const turn = this.turns.get(item.turnId);
-        if (!turn || turn.status !== "queued") return undefined;
+        if (!turn || turn.status !== "queued") {
+          await this.publishActivity(sessionId, before);
+          return undefined;
+        }
         turn.status = "running";
         this.admittedTurns.set(sessionId, turn.id);
         turn.stopRequested = false;
+        await this.publishActivity(sessionId, before);
         return item;
       });
       if (!next) return;
@@ -725,21 +801,8 @@ export class TurnCoordinator {
     const turn = this.turns.get(turnId);
     if (this.deps.isShuttingDown() || !turn || turn.stopRequested || !ACTIVE_TURN_STATUSES.has(turn.status)) return false;
     if (this.allowedSessionTools.get(session.id)?.has(toolName)) return true;
-    if (
-      [...this.pendingApprovals.values()].filter((pending) => pending.sessionId === session.id).length >=
-      MAX_PENDING_SESSION_APPROVALS
-    ) {
-      return false;
-    }
     const encoded = Buffer.from(JSON.stringify(input) ?? "null", "utf8");
     if (encoded.length > MAX_APPROVAL_INPUT_BYTES) return false;
-    if (encoded.length > APPROVAL_INLINE_BYTES) {
-      const pendingBytes = [...this.pendingApprovals.values()].reduce(
-        (total, pending) => total + (pending.fullInput?.length ?? 0),
-        0
-      );
-      if (pendingBytes + encoded.length > MAX_PENDING_APPROVAL_BYTES) return false;
-    }
     const approvalId = uuid();
     const revision = ++this.approvalRevision;
     const fullInput = encoded.length > APPROVAL_INLINE_BYTES ? encoded : undefined;
@@ -777,21 +840,28 @@ export class TurnCoordinator {
           resolve(allowed);
         }
       };
-      this.pendingApprovals.set(approvalId, pending);
-      this.deps
-        .trackWork(
-          this.deps.emit(
-            "session",
-            "approval.requested",
-            { approval: this.approvalProjection(approvalId, pending) },
-            { sessionId: session.id, turnId, revision }
-          )
-        )
-        .catch(() => {
-          clearTimeout(timer);
+      void this.deps.trackWork(this.deps.sessionLocks.run(session.id, async () => {
+        const active = [...this.pendingApprovals.values()];
+        if (this.deps.isShuttingDown() || turn.stopRequested || !ACTIVE_TURN_STATUSES.has(turn.status)
+            || Date.now() >= pending.expiresAt
+            || active.filter(entry => entry.sessionId === session.id).length >= MAX_PENDING_SESSION_APPROVALS
+            || (fullInput && active.reduce((bytes, entry) => bytes + (entry.fullInput?.length ?? 0), 0)
+                + fullInput.length > MAX_PENDING_APPROVAL_BYTES)) {
+          pending.resolve(false);
+          return;
+        }
+        const before = this.sessionActivity(session.id);
+        this.pendingApprovals.set(approvalId, pending);
+        try {
+          await this.deps.emit("session", "approval.requested", { approval: this.approvalProjection(approvalId, pending) },
+            { sessionId: session.id, turnId, revision });
+        } catch {
           this.pendingApprovals.delete(approvalId);
-          resolve(false);
-        });
+          pending.resolve(false);
+          return;
+        }
+        await this.publishActivity(session.id, before);
+      })).catch(() => pending.resolve(false));
     });
   }
 

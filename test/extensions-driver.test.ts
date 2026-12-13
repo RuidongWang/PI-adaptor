@@ -3,6 +3,7 @@ import { mkdtemp, mkdir, readFile, readdir, writeFile, rm } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { checkScenarios, onScenarioFinished, variants } from "./fixtures/scenarios.js";
 import { DefaultResourceLoader, SessionManager, AgentSession } from "@earendil-works/pi-coding-agent";
 import { PiAgentDriver, type AgentEvent, type AgentTurnRequest } from "../src/agent/driver.js";
 import { ExtensionRegistry, parseExtensionsConfig } from "../src/extensions/registry.js";
@@ -12,13 +13,13 @@ import { NativeSessionCatalog } from "../src/pi/session-catalog.js";
 import { HostService } from "../src/server/host-service.js";
 import { WorkerAgentDriver } from "../src/agent/worker-driver.js";
 
-const cleanups: Array<() => Promise<unknown>> = [];
-afterEach(async () => { vi.restoreAllMocks(); for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+afterEach(() => { vi.restoreAllMocks(); });
+
 // Local scripted OpenAI transport exercises the actual SDK agent/tool/approval path;
 // it is deliberately not a real model acceptance test.
 export async function driverFixture(options: { hang?: boolean; source?: string; modelError?: string; beforeModelReply?: () => void } = {}) {
   const root = await mkdtemp(join(tmpdir(), "pi-extensions-driver-"));
-  cleanups.push(() => rm(root, { recursive: true, force: true }));
+  onScenarioFinished(() => rm(root, { recursive: true, force: true }));
   const agentDir = join(root, "agent"), sessionDir = join(root, "sessions");
   await mkdir(agentDir); await mkdir(sessionDir);
   const entry = join(root, "entry.ts"), marker = join(root, "marker");
@@ -52,7 +53,7 @@ export default pi => {
     chunk({}, tool ? "tool_calls" : "stop"); res.end("data: [DONE]\n\n");
   });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
-  cleanups.push(() => new Promise<void>((resolve, reject) => { server.closeAllConnections(); server.close(error => error ? reject(error) : resolve()); }));
+  onScenarioFinished(() => new Promise<void>((resolve, reject) => { server.closeAllConnections(); server.close(error => error ? reject(error) : resolve()); }));
   const address = server.address() as { port: number };
   const registry = new ExtensionRegistry(parseExtensionsConfig({ enabled: true, entries: [{ id: "fixture", entryPath: entry, compatibility: "headless-reviewed" }] }));
   const snapshots: ExtensionSnapshot[] = [], events: AgentEvent[] = [];
@@ -61,7 +62,11 @@ export default pi => {
 }
 
 describe("extensions driver", () => {
-  it("runs verified writes off the Host thread and relays approvals and completion", async () => {
+  it("publishes completion only for verified native entries on worker and SDK paths", async () => {
+    await checkScenarios(workerWrites, verifiedSDKMessage, lostNativeEntry);
+  });
+
+  async function workerWrites() {
     const fixture = await driverFixture();
     const catalog = new NativeSessionCatalog([fixture.request.sessionDir]);
     fixture.request.sessionFile = await catalog.createFile(fixture.root, fixture.request.sessionDir, fixture.request.sessionId);
@@ -71,8 +76,9 @@ describe("extensions driver", () => {
     expect(await readFile(fixture.marker, "utf8")).not.toContain("execute");
     expect(fixture.events.at(-1)?.kind).toBe("turn.completed");
     expect(await catalog.history(fixture.request.sessionFile)).not.toHaveLength(0);
-  });
-  it("links ordinary completed SDK messages to the verified native entries", async () => {
+  }
+
+  async function verifiedSDKMessage() {
     const fixture = await driverFixture();
     const catalog = new NativeSessionCatalog([fixture.request.sessionDir]);
     const file = await catalog.createFile(fixture.root, fixture.request.sessionDir, fixture.request.sessionId);
@@ -91,9 +97,33 @@ describe("extensions driver", () => {
       entry.type === "message" && (entry.message.role === "user" || entry.message.role === "assistant")
         ? [entry.id] : []
     ));
+  }
+
+  async function lostNativeEntry() {
+    let nativeFile = "";
+    const fixture = await driverFixture({ beforeModelReply: () => {
+      SessionManager.open(nativeFile).appendMessage({ role: "user", content: "saved by native Pi", timestamp: Date.now() });
+    } });
+    const catalog = new NativeSessionCatalog([fixture.request.sessionDir]);
+    nativeFile = await catalog.createFile(fixture.root, fixture.request.sessionDir, fixture.request.sessionId);
+    fixture.request.sessionFile = nativeFile;
+    const markReadOnly = vi.fn(async (_reason: string) => {});
+    fixture.request.onSessionReadOnly = markReadOnly;
+
+    await fixture.driver.start(fixture.request).wait();
+
+    expect(markReadOnly).toHaveBeenCalledWith("external_write_conflict");
+    expect(fixture.events.at(-1)).toMatchObject({ kind: "turn.failed" });
+    const completed = fixture.events.filter(event => event.kind === "item.completed");
+    expect(completed.map(event => (event.payload.item as { role: string }).role)).toEqual(["user"]);
+    expect((await catalog.history(nativeFile)).at(-1)).toMatchObject({ message: { content: "saved by native Pi" } });
+  }
+
+  it("keeps runtime credentials literal without leaking upstream failures in turns or suggestions", async () => {
+    await checkScenarios(literalTurnCredentials, literalSuggestionCredentials);
   });
 
-  it("uses literal runtime credentials and omits upstream error text from events and native history", async () => {
+  async function literalTurnCredentials() {
     const marker = "fixture-private-model-error";
     const key = "fixture-$LITERAL_SEGMENT";
     const fixture = await driverFixture({ modelError: `${marker} ${key}` });
@@ -107,9 +137,9 @@ describe("extensions driver", () => {
       expect(serialized.includes(marker)).toBe(false);
       expect(serialized.includes(key)).toBe(false);
     }
-  });
+  }
 
-  it("uses the literal credential for suggestions and falls back when the model returns an error", async () => {
+  async function literalSuggestionCredentials() {
     const key = "fixture-$LITERAL_SEGMENT";
     const marker = "fixture-private-title-error";
     const fixture = await driverFixture({ modelError: `${marker} ${key}` });
@@ -133,27 +163,7 @@ describe("extensions driver", () => {
     }, auth);
     expect(fixture.authorization()).toBe(`Bearer ${key}`);
     expect(result).toEqual({ title: "Rename fixture files" });
-  });
-
-  it("does not publish completion for a message that lost its native append check", async () => {
-    let nativeFile = "";
-    const fixture = await driverFixture({ beforeModelReply: () => {
-      SessionManager.open(nativeFile).appendMessage({ role: "user", content: "saved by native Pi", timestamp: Date.now() });
-    } });
-    const catalog = new NativeSessionCatalog([fixture.request.sessionDir]);
-    nativeFile = await catalog.createFile(fixture.root, fixture.request.sessionDir, fixture.request.sessionId);
-    fixture.request.sessionFile = nativeFile;
-    const markReadOnly = vi.fn(async (_reason: string) => {});
-    fixture.request.onSessionReadOnly = markReadOnly;
-
-    await fixture.driver.start(fixture.request).wait();
-
-    expect(markReadOnly).toHaveBeenCalledWith("external_write_conflict");
-    expect(fixture.events.at(-1)).toMatchObject({ kind: "turn.failed" });
-    const completed = fixture.events.filter(event => event.kind === "item.completed");
-    expect(completed.map(event => (event.payload.item as { role: string }).role)).toEqual(["user"]);
-    expect((await catalog.history(nativeFile)).at(-1)).toMatchObject({ message: { content: "saved by native Pi" } });
-  });
+  }
 
   it("loads the indexed skill ahead of a same-name default and skips unreadable indexed skills", async () => {
     const fixture = await driverFixture();
@@ -176,7 +186,11 @@ describe("extensions driver", () => {
     expect(fixture.snapshots.at(-1)?.diagnostics).toContainEqual(expect.objectContaining({ code: "SKILL_SOURCE_UNAVAILABLE", severity: "warning" }));
   });
 
-  it.each([true, false])("executes a real SDK extension tool only when approval=%s and cleans two consecutive rounds", async allowed => {
+  it("gates SDK tools on successful approval and cleans consecutive rounds", async () => {
+    await checkScenarios(...variants([true, false], approvalDecision), approvalFailure);
+  });
+
+  async function approvalDecision(allowed: boolean) {
     const fixture = await driverFixture();
     const approve = vi.fn(async () => allowed); fixture.request.requestApproval = approve;
     for (let round = 0; round < 2; round += 1) {
@@ -191,62 +205,29 @@ describe("extensions driver", () => {
     expect(ready.entries[0]).toMatchObject({ loadState: "loaded", registeredTools: ["fixture_tool"], activeTools: ["fixture_tool"], registeredCommands: ["fixture_command"], mobileInvocable: false });
     expect(fixture.snapshots[0]).toMatchObject({ phase: "loading", revision: 1, completedAt: null });
     expect(fixture.calls()).toBe(4);
-  });
-  it("blocks tools if the approval service throws", async () => {
+  }
+
+  async function approvalFailure() {
     const fixture = await driverFixture(); fixture.request.requestApproval = async () => { throw new Error("api_key=secret"); };
     await fixture.driver.start(fixture.request).wait();
     expect(await readFile(fixture.marker, "utf8")).not.toContain("execute");
     expect(JSON.stringify(fixture.snapshots)).not.toContain("secret");
+  }
+
+  it("cancels before import or during execution without a second terminal event", async () => {
+    await checkScenarios(cancellationCleanup, cancellationBeforeImport);
   });
-  it("waits for shutdown on cancel and does not send a duplicate terminal", async () => {
+
+  async function cancellationCleanup() {
     const fixture = await driverFixture({ hang: true });
     const handle = fixture.driver.start(fixture.request);
     await vi.waitFor(() => expect(fixture.calls()).toBe(1));
     await handle.abort(); await handle.abort(); await handle.wait();
     expect(await readFile(fixture.marker, "utf8")).toBe("start:false\nshutdown\n");
     expect(fixture.events.filter(event => ["turn.completed", "turn.failed"].includes(event.kind))).toEqual([]);
-  });
-  it("fails closed before prompt if the internal approval extension is missing", async () => {
-    const fixture = await driverFixture();
-    const original = DefaultResourceLoader.prototype.getExtensions;
-    vi.spyOn(DefaultResourceLoader.prototype, "getExtensions").mockImplementation(function(this: DefaultResourceLoader) { const result = original.call(this); return { ...result, extensions: result.extensions.filter(extension => extension.path !== "<inline:host-approval>") }; });
-    await fixture.driver.start(fixture.request).wait();
-    expect(fixture.calls()).toBe(0);
-    expect(fixture.events.filter(event => event.kind === "turn.failed")).toHaveLength(1);
-    expect(fixture.snapshots.at(-1)?.phase).toBe("failed");
-  });
-  it("reports partial load/startup/cleanup failures without leaking extension errors", async () => {
-    const fixture = await driverFixture({ source: 'export default pi => { pi.on("session_start",()=>{throw new Error("token=supersecret\\n at stack")}); pi.on("session_shutdown",()=>{throw new Error("token=supersecret")}); }' });
-    const bad = join(fixture.root, "bad.ts"); await writeFile(bad, 'throw new Error("api_key=supersecret")');
-    fixture.request.extensions!.registry = new ExtensionRegistry(parseExtensionsConfig({ enabled: true, entries: [{ id: "good", entryPath: join(fixture.root, "entry.ts"), compatibility: "headless-reviewed" }, { id: "bad", entryPath: bad, compatibility: "headless-reviewed" }] }));
-    await fixture.driver.start(fixture.request).wait();
-    const snapshot = fixture.snapshots.at(-1)!;
-    expect(snapshot.phase).toBe("ready");
-    expect(snapshot.entries.map(entry => entry.loadState)).toEqual(["loaded", "failed"]);
-    expect(snapshot.entries[0]!.diagnostics.map(item => item.stage)).toEqual(["startup", "cleanup"]);
-    expect(JSON.stringify(fixture.snapshots)).not.toContain("supersecret");
-  });
-  it("cleans initialized instances if session creation fails before binding", async () => {
-    const fixture = await driverFixture();
-    fixture.request.sessionFile = join(fixture.root, "missing-session.jsonl");
-    await fixture.driver.start(fixture.request).wait();
-    expect(fixture.calls()).toBe(0);
-    expect(await readFile(fixture.marker, "utf8")).toBe("shutdown\n");
-    expect(fixture.events.filter(event => event.kind === "turn.failed")).toHaveLength(1);
-    expect(fixture.snapshots.at(-1)?.phase).toBe("failed");
-  });
-  it("attributes conflicting registration to its entry and active tools to the actual SDK owner", async () => {
-    const fixture = await driverFixture();
-    const duplicate = join(fixture.root, "duplicate.ts");
-    await writeFile(duplicate, 'export default pi => pi.registerTool({name:"fixture_tool",label:"Duplicate",description:"Duplicate",parameters:{type:"object"},execute:async()=>({content:[],details:{}})})');
-    fixture.request.extensions!.registry = new ExtensionRegistry(parseExtensionsConfig({ enabled: true, entries: [{ id: "first", entryPath: join(fixture.root, "entry.ts"), compatibility: "headless-reviewed" }, { id: "second", entryPath: duplicate, compatibility: "headless-reviewed" }] }));
-    await fixture.driver.start(fixture.request).wait();
-    const entries = fixture.snapshots.at(-1)!.entries;
-    expect(entries.map(entry => entry.loadState)).toEqual(["loaded", "loaded"]);
-    expect(entries.map(entry => entry.activeTools)).toEqual([["fixture_tool"], []]);
-    expect(entries[1]!.diagnostics.some(item => item.code === "REGISTRATION_CONFLICT")).toBe(true);
-  });
-  it("does not import entries when canceled while the initial loading snapshot is being persisted", async () => {
+  }
+
+  async function cancellationBeforeImport() {
     const fixture = await driverFixture();
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
@@ -257,8 +238,23 @@ describe("extensions driver", () => {
     expect(fixture.calls()).toBe(0);
     await expect(readFile(fixture.marker)).rejects.toMatchObject({ code: "ENOENT" });
     expect(fixture.snapshots.at(-1)).toMatchObject({ phase: "failed", diagnostics: [expect.objectContaining({ code: "TURN_CANCELED" })] });
+  }
+
+  it("fails closed before prompt when internal approval is missing or fails startup", async () => {
+    await checkScenarios(missingApproval, approvalStartupFailure);
   });
-  it("blocks prompt if internal approval startup reports an error", async () => {
+
+  async function missingApproval() {
+    const fixture = await driverFixture();
+    const original = DefaultResourceLoader.prototype.getExtensions;
+    vi.spyOn(DefaultResourceLoader.prototype, "getExtensions").mockImplementation(function(this: DefaultResourceLoader) { const result = original.call(this); return { ...result, extensions: result.extensions.filter(extension => extension.path !== "<inline:host-approval>") }; });
+    await fixture.driver.start(fixture.request).wait();
+    expect(fixture.calls()).toBe(0);
+    expect(fixture.events.filter(event => event.kind === "turn.failed")).toHaveLength(1);
+    expect(fixture.snapshots.at(-1)?.phase).toBe("failed");
+  }
+
+  async function approvalStartupFailure() {
     const fixture = await driverFixture();
     const bind = AgentSession.prototype.bindExtensions;
     vi.spyOn(AgentSession.prototype, "bindExtensions").mockImplementation(async function(this: AgentSession, bindings) {
@@ -270,8 +266,52 @@ describe("extensions driver", () => {
     expect(await readFile(fixture.marker, "utf8")).toBe("start:false\nshutdown\n");
     expect(fixture.snapshots.at(-1)?.phase).toBe("failed");
     expect(JSON.stringify(fixture.snapshots)).not.toContain("sensitive fixture detail");
+  }
+
+  it("attributes load and runtime errors to their owners and cleans initialized extensions", async () => {
+    await checkScenarios(
+      partialLoadFailures,
+      sessionCreationFailure,
+      conflictingRegistrations,
+      runtimeHookErrors
+    );
   });
-  it("records and aggregates optional runtime hook errors while preserving ready phase", async () => {
+
+  async function partialLoadFailures() {
+    const fixture = await driverFixture({ source: 'export default pi => { pi.on("session_start",()=>{throw new Error("token=supersecret\\n at stack")}); pi.on("session_shutdown",()=>{throw new Error("token=supersecret")}); }' });
+    const bad = join(fixture.root, "bad.ts"); await writeFile(bad, 'throw new Error("api_key=supersecret")');
+    fixture.request.extensions!.registry = new ExtensionRegistry(parseExtensionsConfig({ enabled: true, entries: [{ id: "good", entryPath: join(fixture.root, "entry.ts"), compatibility: "headless-reviewed" }, { id: "bad", entryPath: bad, compatibility: "headless-reviewed" }] }));
+    await fixture.driver.start(fixture.request).wait();
+    const snapshot = fixture.snapshots.at(-1)!;
+    expect(snapshot.phase).toBe("ready");
+    expect(snapshot.entries.map(entry => entry.loadState)).toEqual(["loaded", "failed"]);
+    expect(snapshot.entries[0]!.diagnostics.map(item => item.stage)).toEqual(["startup", "cleanup"]);
+    expect(JSON.stringify(fixture.snapshots)).not.toContain("supersecret");
+  }
+
+  async function sessionCreationFailure() {
+    const fixture = await driverFixture();
+    fixture.request.sessionFile = join(fixture.root, "missing-session.jsonl");
+    await fixture.driver.start(fixture.request).wait();
+    expect(fixture.calls()).toBe(0);
+    expect(await readFile(fixture.marker, "utf8")).toBe("shutdown\n");
+    expect(fixture.events.filter(event => event.kind === "turn.failed")).toHaveLength(1);
+    expect(fixture.snapshots.at(-1)?.phase).toBe("failed");
+  }
+
+  async function conflictingRegistrations() {
+    const fixture = await driverFixture();
+    const duplicate = join(fixture.root, "duplicate.ts");
+    await writeFile(duplicate, 'export default pi => pi.registerTool({name:"fixture_tool",label:"Duplicate",description:"Duplicate",parameters:{type:"object"},execute:async()=>({content:[],details:{}})})');
+    fixture.request.extensions!.registry = new ExtensionRegistry(parseExtensionsConfig({ enabled: true, entries: [{ id: "first", entryPath: join(fixture.root, "entry.ts"), compatibility: "headless-reviewed" }, { id: "second", entryPath: duplicate, compatibility: "headless-reviewed" }] }));
+    await fixture.driver.start(fixture.request).wait();
+    const entries = fixture.snapshots.at(-1)!.entries;
+    expect(entries.map(entry => entry.loadState)).toEqual(["loaded", "loaded"]);
+    expect(entries.map(entry => entry.activeTools)).toEqual([["fixture_tool"], []]);
+    expect(entries[1]!.diagnostics.some(item => item.code === "REGISTRATION_CONFLICT")).toBe(true);
+  }
+
+  async function runtimeHookErrors() {
     const fixture = await driverFixture({ source: 'export default pi => { pi.on("before_agent_start",()=>{throw new Error("token=hidden")}); pi.on("agent_start",()=>{throw new Error("token=hidden")}); }' });
     await fixture.driver.start(fixture.request).wait();
     const snapshot = fixture.snapshots.at(-1)!;
@@ -279,5 +319,5 @@ describe("extensions driver", () => {
     expect(snapshot.entries[0]!.diagnostics.filter(item => item.stage === "runtime")).toHaveLength(1);
     expect(fixture.snapshots.filter(item => item.revision > 2).length).toBeLessThanOrEqual(21);
     expect(JSON.stringify(fixture.snapshots)).not.toContain("hidden");
-  });
+  }
 });

@@ -74,10 +74,12 @@ export type AgentTurnHandle = {
   turnId: string;
   abort(): Promise<void>;
   wait(): Promise<void>;
+  steer?(text: string): Promise<boolean>;
 };
 
 export interface AgentDriver {
   readonly appendsPrompt: boolean;
+  readonly supportsSteering?: boolean;
   start(request: AgentTurnRequest): AgentTurnHandle;
 }
 
@@ -173,6 +175,7 @@ export class ToolOutputDeltaTracker {
 
 export class PiAgentDriver implements AgentDriver {
   readonly appendsPrompt = true;
+  readonly supportsSteering = true;
   constructor(private readonly agentDir: string) {}
 
   start(request: AgentTurnRequest): AgentTurnHandle {
@@ -505,7 +508,15 @@ export class PiAgentDriver implements AgentDriver {
         await session?.abort();
         await waitPromise;
       },
-      wait: () => waitPromise
+      wait: () => waitPromise,
+      async steer(text) {
+        if (aborted || extensionStage !== "runtime" || !session?.isStreaming) return false;
+        // Enqueue literal user text through Pi's public steering queue. The
+        // higher-level input handler can expand commands and await extensions;
+        // neither is needed for text on a specific, already running turn.
+        session.agent.steer({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
+        return true;
+      }
     };
   }
 }
