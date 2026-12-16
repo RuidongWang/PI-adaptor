@@ -17,6 +17,43 @@ async function configureModel(fixture: Awaited<ReturnType<typeof hostFixture>>, 
 }
 
 describe("session experience", () => {
+  it("pages one stable catalog without rescanning or mixing devices", async () => {
+    const { service, auth, root, sessionId } = await hostFixture();
+    try {
+      const original = (await service.meta.getSession(sessionId))!;
+      const rows = Array.from({ length: 2500 }, (_, index) => ({ ...original, id: String(index), title: "测试".repeat(500) }));
+      const scan = vi.spyOn(service.catalog, "scanWithCoverage");
+      vi.spyOn(service.meta, "listSessions").mockResolvedValue(rows);
+      const load = async (cursor?: string) => service.handle("session/list", { limit: 200, cursor }, auth) as Promise<{
+        sessions: { id: string }[]; total: number; nextCursor?: string;
+      }>;
+      let page = await load();
+      const cursor = page.nextCursor!;
+      expect(page.total).toBe(2500);
+      expect(page.sessions.length).toBeLessThan(200);
+      await expect(service.handle("session/list", { limit: 200, cursor }, { device: { ...auth.device, deviceId: "other" } }))
+        .rejects.toMatchObject({ code: "CURSOR_EXPIRED" });
+      await expect(service.handle("session/list", { limit: 200, includeArchived: false, cursor }, auth))
+        .rejects.toMatchObject({ code: "CURSOR_EXPIRED" });
+      await expect(service.handle("session/list", { limit: 1, cursor }, auth))
+        .rejects.toMatchObject({ code: "CURSOR_EXPIRED" });
+      const ids: string[] = [];
+      while (true) {
+        expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThan(1024 * 1024);
+        ids.push(...page.sessions.map(entry => entry.id));
+        if (!page.nextCursor) break;
+        page = await load(page.nextCursor);
+      }
+      expect(ids).toEqual(rows.map(row => row.id));
+      expect(scan).toHaveBeenCalledTimes(1);
+      await expect(load(cursor)).rejects.toMatchObject({ code: "CURSOR_EXPIRED" });
+      await expect(service.handle("session/list", {}, auth)).rejects.toMatchObject({ code: "PAYLOAD_TOO_LARGE" });
+    } finally {
+      await service.shutdown();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("delivers one steering message in the same Pi worker turn and publishes list activity without bypassing approval", async () => {
     const fixture = await hostFixture({ appendsPrompt: true, supportsSteering: true,
       start: request => new WorkerAgentDriver(join(request.cwd, "..", "agent")).start(request) });

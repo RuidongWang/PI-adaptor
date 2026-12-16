@@ -160,7 +160,7 @@ export class IdempotencyStore {
         const cutoff = now.getTime() - IDEMPOTENCY_TTL_MS;
         const existing = data.records.find(matches);
         if (existing) {
-          if (Date.parse(existing.createdAt) < cutoff) throw new HostError("CONFLICT", "idempotency key expired");
+          if (Date.parse(existing.createdAt) < cutoff) throw new HostError("CONFLICT", "idempotency key expired", { reason: "idempotency_key_expired" });
           if (existing.method !== method || existing.digest !== digest) {
             throw new HostError("IDEMPOTENCY_CONFLICT", "idempotency key reused with different request");
           }
@@ -169,7 +169,7 @@ export class IdempotencyStore {
         const index = await this.expiryIndex();
         const identity = (device: string | undefined, requestKey: string) => Buffer.from(sha256(JSON.stringify([device ?? "", requestKey])), "hex");
         if (index.prepare("SELECT 1 FROM expired WHERE identity = ?").get(identity(deviceId, key))) {
-          throw new HostError("CONFLICT", "idempotency key expired");
+          throw new HostError("CONFLICT", "idempotency key expired", { reason: "idempotency_key_expired" });
         }
         const expired = data.records.filter(record => Date.parse(record.createdAt) < cutoff &&
           !this.requests.has(JSON.stringify([record.deviceId ?? "", record.key])));
@@ -201,7 +201,7 @@ export class IdempotencyStore {
         if (existing) {
           const committed = await recoverPending?.();
           if (committed === undefined) {
-            throw new HostError("CONFLICT", "previous attempt outcome is unknown; reconcile before retrying");
+            throw new HostError("CONFLICT", "previous attempt outcome is unknown; reconcile before retrying", { reason: "idempotency_outcome_unknown" });
           }
           result = committed;
         } else {

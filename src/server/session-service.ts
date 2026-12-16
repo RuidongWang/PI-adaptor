@@ -75,6 +75,10 @@ const PROMPT_ENHANCEMENT_INSTRUCTION = [
 
 export class SessionService {
   private readonly graph = new KeyedMutex();
+  private readonly pages = new Map<string, {
+    deviceId: string; includeArchived: boolean; limit: number; expires: number; offset: number;
+    rows: ReturnType<SessionService["summarize"]>[];
+  }>();
   private readonly enhancingSessions = new Set<string>();
   constructor(private readonly deps: SessionServiceDeps) {}
 
@@ -171,6 +175,44 @@ export class SessionService {
     return this.graph.run("catalog", () => this.listSessionsLocked(includeArchived));
   }
 
+  async listPage(params: Record<string, unknown>, deviceId: string) {
+    const includeArchived = params.includeArchived !== false;
+    const { limit, cursor } = params;
+    if (limit === undefined && cursor === undefined) {
+      const result = await this.listSessions(includeArchived);
+      if (Buffer.byteLength(JSON.stringify(result)) > 1024 * 1024 - 1024) {
+        throw new HostError("PAYLOAD_TOO_LARGE", "use session pagination");
+      }
+      return result;
+    }
+    if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 200) {
+      throw new HostError("INVALID_ARGUMENT", "limit must be between 1 and 200");
+    }
+    for (const [token, page] of this.pages) if (page.expires <= Date.now()) this.pages.delete(token);
+    const page = cursor === undefined
+      ? { deviceId, includeArchived, limit, rows: (await this.listSessions(includeArchived)).sessions, expires: Date.now() + 60_000, offset: 0 }
+      : this.pages.get(str(cursor, "cursor"));
+    if (!page || page.deviceId !== deviceId || page.includeArchived !== includeArchived || page.limit !== limit) {
+      throw new HostError("CURSOR_EXPIRED", "refresh session catalog");
+    }
+    if (typeof cursor === "string") this.pages.delete(cursor);
+    const start = page.offset;
+    let bytes = 0;
+    while (page.offset < page.rows.length && page.offset - start < limit) {
+      const size = Buffer.byteLength(JSON.stringify(page.rows[page.offset])) + 1;
+      if (bytes + size > 512 * 1024) break;
+      bytes += size;
+      page.offset++;
+    }
+    if (start === page.offset && start < page.rows.length) throw new HostError("PAYLOAD_TOO_LARGE", "session summary exceeds page budget");
+    const result = { sessions: page.rows.slice(start, page.offset), revision: 1, total: page.rows.length };
+    if (page.offset === page.rows.length) return result;
+    if (this.pages.size >= 8) this.pages.delete(this.pages.keys().next().value!);
+    const nextCursor = uuid();
+    this.pages.set(nextCursor, page);
+    return { ...result, nextCursor };
+  }
+
   private async reconcilePath(session: SessionMeta, matches: NativeSession[]) {
     if (!matches.length) {
       if (session.nativePathConflict) throw new HostError("CONFLICT", "native session identity is unavailable");
@@ -215,11 +257,12 @@ export class SessionService {
       });
     }
     const projects = await this.deps.meta.listProjects(true);
+    const projectsByPath = new Map(projects.map(project => [project.path, project.id]));
     await this.deps.meta.importDiscoveredSessions(
       native.map((item): SessionMeta => ({
         id: item.id,
         title: item.title,
-        projectId: projects.find((project) => project.path === item.cwd)?.id ?? null,
+        projectId: projectsByPath.get(item.cwd) ?? null,
         projectPath: item.cwd,
         mode: "agent",
         permissionMode: "ask",

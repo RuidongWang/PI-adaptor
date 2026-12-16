@@ -3031,6 +3031,9 @@
             "sessionActivity": {
               "type": "boolean"
             },
+            "sessionPagination": {
+              "type": "boolean"
+            },
             "turnSteering": {
               "type": "boolean"
             },
@@ -3473,6 +3476,8 @@
     "params_sessionList": {
       "type": "object",
       "properties": {
+        "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+        "cursor": { "type": "string", "minLength": 1 },
         "includeArchived": {
           "type": "boolean"
         }
@@ -3483,6 +3488,8 @@
     "result_sessionList": {
       "type": "object",
       "properties": {
+        "total": { "type": "integer", "minimum": 0 },
+        "nextCursor": { "type": "string", "minLength": 1 },
         "sessions": {
           "type": "array",
           "items": {

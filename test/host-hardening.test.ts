@@ -1010,7 +1010,7 @@ describe("idempotency scoping and expiration", () => {
         { sessionId, title: "Past", context: { requestId: "r2", idempotencyKey: "expired-k1" } },
         auth
       )
-    ).rejects.toMatchObject({ code: "CONFLICT" });
+    ).rejects.toMatchObject({ code: "CONFLICT", data: { reason: "idempotency_key_expired" } });
   }
 
   async function deviceTokenRedaction() {

@@ -222,6 +222,8 @@ Host 只持久化令牌 SHA-256 哈希，不保存明文。设备记录至少包
 
 同一幂等键收到不同参数时返回 `IDEMPOTENCY_CONFLICT`；同参数重试必须返回第一次结果或明确的 `CONFLICT`。过期幂等键也必须返回明确错误，不得当作新请求。
 
+`CONFLICT` 的 `data.reason` 可为 `idempotency_key_expired` 或 `idempotency_outcome_unknown`。客户端应提示用户核对结果，不自动换键重发。
+
 回执窗口为 24 小时。回收过期回执前，Host 先在 `meta/expired-idempotency.sqlite` 持久保存设备与键的联合摘要；备份和恢复必须包含此文件以及 `meta/idempotency.json`。摘要不保存回执、请求正文或凭证。普通写入额度满时，新请求返回 `RATE_LIMITED`，设备撤销不占用这一额度，但仍执行相同的键冲突和重放检查。
 
 幂等矩阵：
@@ -476,6 +478,8 @@ Host 只持久化令牌 SHA-256 哈希，不保存明文。设备记录至少包
 ### 6.1 `session/list`
 
 请求：`{"includeArchived":true}`。结果：`{"sessions":[],"revision":1}`。
+
+声明 `sessionPagination` 的 Host 支持 `limit`（1–200）和可选 `cursor`。首请求不带游标，每次续页沿用相同的 `includeArchived` 和 `limit`。结果附带快照总数 `total`，还有后续页时返回一次性 `nextCursor`。游标绑定设备和查询范围，快照最多保留 60 秒，失效返回 `CURSOR_EXPIRED`。只有所有页完整无重复并与 `total` 相符后才能清理本机缓存。单页摘要预算 512 KiB。旧客户端未分页且响应超限时返回 `PAYLOAD_TOO_LARGE`，不截断结果。
 
 ### 6.2 Session writer actor
 

@@ -328,6 +328,7 @@ export class HostService {
         providerDiscovery: true,
         providerClientKeys: true,
         sessionActivity: true,
+        sessionPagination: true,
         turnSteering: this.driver.supportsSteering === true,
         promptEnhancement: true
       }
@@ -461,7 +462,7 @@ export class HostService {
       case "project/delete":
         return this.sessionService.deleteProject(params);
       case "session/list":
-        return this.sessionService.listSessions(typeof params.includeArchived === "boolean" ? params.includeArchived : true);
+        return this.sessionService.listPage(params, auth.device.deviceId);
       case "session/search":
         return this.sessionService.searchSessions(
           str(params.query, "query"),
