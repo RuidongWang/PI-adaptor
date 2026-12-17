@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import type { TurnBudget, TurnProgress } from "../agent/turn-progress.js";
 import { CachedJsonDocument } from "../util/cached-json-document.js";
 import { SerialQueue } from "../util/serial-queue.js";
 
@@ -10,6 +11,9 @@ export type TurnRecord = {
   createdAt: string;
   settledAt: string | null;
   settledReason?: string;
+  budget?: TurnBudget;
+  progress?: TurnProgress;
+  compact?: boolean;
   eventPending?: boolean;
 };
 

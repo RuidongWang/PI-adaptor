@@ -1,4 +1,5 @@
 import { AgentDriver, textFromToolResult, type AgentEvent, type AgentTurnHandle, type AgentTurnRequest } from "../agent/driver.js";
+import { parseTurnBudget, type TurnProgress } from "../agent/turn-progress.js";
 import type { HostConfig } from "../config.js";
 import { HostError } from "../errors.js";
 import type { HostEvent } from "../events/journal.js";
@@ -49,13 +50,7 @@ export type LiveItem = {
   status: string;
 };
 
-export type TurnState = {
-  id: string;
-  sessionId: string;
-  status: string;
-  createdAt: string;
-  settledAt: string | null;
-  settledReason?: string;
+export type TurnState = Omit<TurnRecord, "eventPending"> & {
   stopRequested?: boolean;
   handle?: AgentTurnHandle;
   steeringMessages?: number;
@@ -142,14 +137,7 @@ export class TurnCoordinator {
 
   seedRecoveredTurns(records: TurnRecord[]): void {
     for (const record of records) {
-      this.turns.set(record.id, {
-        id: record.id,
-        sessionId: record.sessionId,
-        status: record.status,
-        createdAt: record.createdAt,
-        settledAt: record.settledAt,
-        ...(record.settledReason ? { settledReason: record.settledReason } : {})
-      });
+      this.turns.set(record.id, this.toRecord(record));
     }
   }
 
@@ -207,14 +195,13 @@ export class TurnCoordinator {
   }
 
   publicTurn(turn: TurnState): Record<string, unknown> {
-    return {
-      id: turn.id,
-      sessionId: turn.sessionId,
-      status: turn.status,
-      createdAt: turn.createdAt,
-      settledAt: turn.settledAt,
-      ...(turn.settledReason ? { settledReason: turn.settledReason } : {})
-    };
+    return { ...this.toRecord(turn), settledReason: turn.settledReason ?? null };
+  }
+
+  lastTurn(sessionId: string) {
+    const turn = Array.from(this.turns.values()).findLast(candidate => candidate.sessionId === sessionId &&
+      candidate.settledAt && candidate.status !== "canceled" && (candidate.progress || candidate.compact || candidate.budget));
+    return turn ? this.publicTurn(turn) : undefined;
   }
 
   activeItemPreviews(turnId: string) {
@@ -287,15 +274,22 @@ export class TurnCoordinator {
     }
   }
 
-  async startTurn(params: Record<string, unknown>) {
+  async startTurn(params: Record<string, unknown>, compact = false) {
     if (this.deps.isShuttingDown()) throw new HostError("CAPABILITY_UNAVAILABLE", "host is shutting down");
     const sessionId = str(params.sessionId, "sessionId");
-    const input = obj(params.input);
+    const budget = parseTurnBudget(params.budget);
+    if ((compact || budget) && !this.deps.driver.supportsTurnControls) {
+      throw new HostError("CAPABILITY_UNAVAILABLE", "driver does not support turn controls");
+    }
+    if (compact && (params.input !== undefined || params.admission !== undefined)) {
+      throw new HostError("INVALID_ARGUMENT", "manual compaction is an idle session operation");
+    }
+    const input = compact ? {} : obj(params.input);
     const text = typeof input.text === "string" ? input.text : "";
     const attachments = Array.isArray(input.attachments)
       ? input.attachments.filter((value): value is string => typeof value === "string")
       : [];
-    if (!text && attachments.length === 0) throw new HostError("INVALID_ARGUMENT", "message is empty");
+    if (!compact && !text && attachments.length === 0) throw new HostError("INVALID_ARGUMENT", "message is empty");
     if (attachments.length > 10) throw new HostError("ATTACHMENT_INVALID", "too many images");
     const admission = params.admission === "queue" ? "queue" : "reject_if_busy";
     const apiKey = transientApiKey(params);
@@ -305,6 +299,16 @@ export class TurnCoordinator {
       if (session.mode === "plan") throw new HostError("CAPABILITY_UNAVAILABLE", "Select Agent mode before starting a turn");
       if (session.readOnlyReason) throw new HostError("SESSION_READ_ONLY", session.readOnlyReason);
       const provider = await this.sessionProvider(session);
+      if (compact) {
+        if (this.sessionBusy(sessionId)) throw new HostError("SESSION_BUSY", "compaction requires an idle session");
+        if (!session.nativePath) throw new HostError("INVALID_ARGUMENT", "no session history to compact");
+        if (!provider || !provider.models.some(model => model.id === session.modelId)) {
+          throw new HostError("PROVIDER_NOT_CONFIGURED", "configure a model before compacting");
+        }
+        if (params.providerId !== provider.id || params.modelId !== session.modelId) {
+          throw new HostError("CONFLICT", "session model changed");
+        }
+      }
       this.assertProviderKey(provider, apiKey, params.providerBinding);
       if (this.deps.isShuttingDown()) throw new HostError("CAPABILITY_UNAVAILABLE", "host is shutting down");
       const previousActivity = this.sessionActivity(sessionId);
@@ -327,6 +331,7 @@ export class TurnCoordinator {
         const queuedId = uuid();
         const queued: TurnState = {
           id: queuedId,
+          ...(budget ? { budget } : {}),
           sessionId,
           status: "queued",
           createdAt: new Date().toISOString(),
@@ -366,6 +371,8 @@ export class TurnCoordinator {
       const turnId = uuid();
       const placeholder: TurnState = {
         id: turnId,
+        ...(budget ? { budget } : {}),
+        ...(compact ? { compact } : {}),
         sessionId,
         status: "running",
         createdAt: new Date().toISOString(),
@@ -413,7 +420,7 @@ export class TurnCoordinator {
       const turn = this.getTurn(turnId);
       if (turn.sessionId !== sessionId) throw new HostError("NOT_FOUND", "turn not found in this session");
       if (session.readOnlyReason) throw new HostError("SESSION_READ_ONLY", session.readOnlyReason);
-      if (this.sessionActivity(sessionId).activeTurnId !== turnId || turn.stopRequested || this.settlements.has(turnId) || !turn.handle?.steer) {
+      if (turn.compact || this.sessionActivity(sessionId).activeTurnId !== turnId || turn.stopRequested || this.settlements.has(turnId) || !turn.handle?.steer) {
         throw new HostError("CONFLICT", "turn is no longer accepting steering");
       }
       if ((turn.steeringMessages ?? 0) >= MAX_STEERING_MESSAGES_PER_TURN) {
@@ -538,6 +545,9 @@ export class TurnCoordinator {
       status: turn.status,
       createdAt: turn.createdAt,
       settledAt: turn.settledAt,
+      ...(turn.budget ? { budget: turn.budget } : {}),
+      ...(turn.compact ? { compact: true } : {}),
+      ...(turn.progress ? { progress: turn.progress } : {}),
       ...(turn.settledReason ? { settledReason: turn.settledReason } : {})
     };
   }
@@ -587,6 +597,8 @@ export class TurnCoordinator {
       cwd: session.projectPath,
       sessionDir: this.deps.config.sessionRoots[0]!,
       sessionFile: nativePath,
+      ...(turn.budget ? { budget: turn.budget } : {}),
+      ...(turn.compact ? { compact: true } : {}),
       allowedHttpProviderOrigins: this.deps.config.allowedHttpProviderOrigins,
       ...(skills ? { skills } : {}),
       provider: provider
@@ -651,6 +663,11 @@ export class TurnCoordinator {
       throw error;
     }
     turn.handle = handle;
+    const deadline = turn.budget?.maxSeconds ? setTimeout(() => {
+      void this.deps.trackWork(this.turnStopLocks.run(turnId, () => this.stopTurnOnce(turnId, "failed")))
+        .catch(() => console.warn("Unable to settle expired turn"));
+    }, turn.budget.maxSeconds * 1000) : undefined;
+    deadline?.unref();
     const settled = this.deps.trackWork(
       handle
         .wait()
@@ -659,6 +676,7 @@ export class TurnCoordinator {
           () => true
         )
         .then(async (failed) => {
+          clearTimeout(deadline);
           exited = true;
           await (this.turnEventChains.get(turn.id) ?? Promise.resolve());
           this.turnEventChains.delete(turn.id);
@@ -915,6 +933,16 @@ export class TurnCoordinator {
 
   private async handleAgentEvent(sessionId: string, turnId: string, event: AgentEvent) {
     let payload = event.payload;
+    if (event.kind === "agent.progress" || event.kind === "turn.started") {
+      await this.deps.sessionLocks.run(sessionId, async () => {
+        const turn = this.getTurn(turnId);
+        if (!ACTIVE_TURN_STATUSES.has(turn.status)) return;
+        if (event.kind === "agent.progress") turn.progress = payload.progress as TurnProgress;
+        if (turn.stopRequested) return;
+        await this.deps.emit("session", event.kind, { turn: this.publicTurn(turn) }, { sessionId, turnId });
+      });
+      return;
+    }
     if (event.kind === "item.delta") {
       if (typeof payload.delta === "string") payload = { ...payload, delta: textPreview(payload.delta, 32 * 1024) };
       this.trackLiveItem(turnId, payload);
@@ -974,6 +1002,7 @@ export class TurnCoordinator {
             itemType: completed.itemType,
             kind: completed.kind,
             role: item?.role,
+            ...(completed.durationMs === undefined ? {} : { durationMs: completed.durationMs }),
             text: textPreview(text, HISTORY_TEXT_PREVIEW_BYTES),
             toolName: completed.toolName,
             status: completed.status,
@@ -993,6 +1022,7 @@ export class TurnCoordinator {
         payload = {
           itemId: payload.itemId,
           status: payload.status,
+          ...(payload.durationMs === undefined ? {} : { durationMs: payload.durationMs }),
           result: {
             text: text ? textPreview(text, HISTORY_TEXT_PREVIEW_BYTES) : "Tool result exceeds the live preview limit",
             ...(length > HISTORY_TEXT_PREVIEW_BYTES ? { historyItemId, textByteLength: length } : {})
@@ -1002,7 +1032,8 @@ export class TurnCoordinator {
     }
     if (event.kind === "turn.completed" || event.kind === "turn.failed") {
       const status = event.kind === "turn.completed" ? "completed" : "failed";
-      await this.settleTurn(turnId, status, undefined, true, payload.error);
+      const reason = typeof payload.settledReason === "string" ? payload.settledReason : undefined;
+      await this.settleTurn(turnId, status, reason, true, payload.error);
       return;
     }
     await this.deps.sessionLocks.run(sessionId, () =>
@@ -1010,7 +1041,7 @@ export class TurnCoordinator {
     );
   }
 
-  private async stopTurnOnce(turnId: string, status: "interrupted" | "canceled") {
+  private async stopTurnOnce(turnId: string, status: "interrupted" | "canceled" | "failed") {
     const turn = this.getTurn(turnId);
     if (!ACTIVE_TURN_STATUSES.has(turn.status) && turn.status !== "queued") {
       return { turn: this.publicTurn(turn) };
@@ -1019,14 +1050,18 @@ export class TurnCoordinator {
       await this.settleTurn(turnId, "canceled");
       return { turn: this.publicTurn(turn) };
     }
-    await this.deps.sessionLocks.run(turn.sessionId, async () => {
+    const stopping = await this.deps.sessionLocks.run(turn.sessionId, async () => {
+      if (!ACTIVE_TURN_STATUSES.has(turn.status)) return undefined;
       turn.stopRequested = true;
+      const handle = turn.handle;
+      const aborted = handle?.abort().catch(() => undefined);
       await this.settleApprovalsForTurn(turnId);
+      return { handle, aborted };
     });
-    const handle = turn.handle;
-    if (handle) {
-      await handle.abort();
-      await handle.wait().catch(() => undefined);
+    if (!stopping) return { turn: this.publicTurn(turn) };
+    if (stopping.handle) {
+      await stopping.aborted;
+      await stopping.handle.wait().catch(() => undefined);
       await (this.turnEventChains.get(turnId) ?? Promise.resolve());
     }
     const queued = this.queuedStarts.get(turn.sessionId);
@@ -1035,7 +1070,9 @@ export class TurnCoordinator {
         await this.settleTurn(entry.turnId, "canceled");
       }
     }
-    if (!(await this.settleTurn(turnId, status))) return { turn: this.publicTurn(turn) };
+    const expired = status === "failed";
+    if (!(await this.settleTurn(turnId, status, expired ? "budget_time" : undefined, false,
+      expired ? "Turn time budget exhausted" : undefined))) return { turn: this.publicTurn(turn) };
     void this.drainQueue(turn.sessionId);
     return { turn: this.publicTurn(turn) };
   }

@@ -19,6 +19,7 @@ import { KeyedMutex } from "../util/keyed-mutex.js";
 import { HISTORY_TEXT_CHUNK_BYTES } from "./history-projector.js";
 import { IdempotencyStore, requestDigest } from "./idempotency.js";
 import { obj, str } from "./request-params.js";
+import { previewProjectFile, searchProjectFiles } from "./project-files.js";
 import { fallbackSessionTitle, sanitizeSessionTitle, SessionService } from "./session-service.js";
 import { TurnCoordinator } from "./turn-coordinator.js";
 import { TurnStore } from "./turn-store.js";
@@ -36,6 +37,7 @@ const IDEMPOTENT_METHODS = new Set([
   "session/rename",
   "session/archive",
   "session/branch",
+  "session/compact",
   "session/delete",
   "turn/start",
   "turn/steer",
@@ -111,6 +113,7 @@ export class HostService {
   private shutdownPromise: Promise<void> | undefined;
   private readonly inFlight = new Set<Promise<unknown>>();
   private readonly subscriptions = new Map<string, Subscription>();
+  private fileRequests = 0;
   private readonly idempotency: IdempotencyStore;
   private readonly turnStore: TurnStore;
   private readonly sessionLocks = new KeyedMutex();
@@ -330,6 +333,10 @@ export class HostService {
         sessionActivity: true,
         sessionPagination: true,
         turnSteering: this.driver.supportsSteering === true,
+        turnProgress: this.driver.supportsTurnControls === true,
+        turnBudget: this.driver.supportsTurnControls === true,
+        manualCompaction: this.driver.supportsTurnControls === true,
+        projectFiles: true,
         promptEnhancement: true
       }
     };
@@ -376,12 +383,12 @@ export class HostService {
       return this.pair(params, pairingToken);
     }
     if (!auth) throw new HostError("UNAUTHORIZED", "device authentication is required");
-    if (method === "turn/steer" || method === "session/enhance-prompt") {
+    if (method === "turn/steer" || method === "session/enhance-prompt" || method === "session/compact" || method === "session/branch") {
       if (auth.device.role !== "owner") throw new HostError("FORBIDDEN", "operation requires owner");
-      if (method === "turn/steer") {
+      if (method === "turn/steer" || method === "session/compact") {
         const key = idempotencyKeyFrom(params);
         if (!key || key.length > 512) {
-          throw new HostError("INVALID_ARGUMENT", "steering requires a valid idempotency key", { field: "context.idempotencyKey" });
+          throw new HostError("INVALID_ARGUMENT", "operation requires a valid idempotency key", { field: "context.idempotencyKey" });
         }
       }
     }
@@ -448,6 +455,22 @@ export class HostService {
         return { projects: await this.meta.listProjects(true) };
       case "project/browse":
         return this.sessionService.browseProject(typeof params.path === "string" ? params.path : undefined);
+      case "project/files":
+      case "project/preview": {
+        if (auth.device.role !== "owner") throw new HostError("FORBIDDEN");
+        if (this.fileRequests >= 4) throw new HostError("RATE_LIMITED", "too many project file requests");
+        this.fileRequests++;
+        try {
+          const session = await this.sessionService.requireSession(str(params.sessionId, "sessionId"));
+          if (!session.projectId) throw new HostError("FORBIDDEN", "a registered project is required");
+          const project = await this.meta.getProject(session.projectId);
+          if (project.path !== session.projectPath) throw new HostError("CONFLICT", "project directory changed");
+          return method === "project/files" ? await searchProjectFiles(project.path, params.query)
+            : await previewProjectFile(project.path, str(params.path, "path"));
+        } finally {
+          this.fileRequests--;
+        }
+      }
       case "project/register": {
         const path = await this.sessionService.projectDirectory(str(params.path, "path"));
         const label = typeof params.label === "string" ? params.label : path.split("/").pop() ?? path;
@@ -500,6 +523,8 @@ export class HostService {
         return { acknowledged: true };
       case "turn/start":
         return this.turnCoordinator.startTurn(params);
+      case "session/compact":
+        return this.turnCoordinator.startTurn(params, true);
       case "turn/steer":
         return this.turnCoordinator.steerTurn(params);
       case "turn/get":

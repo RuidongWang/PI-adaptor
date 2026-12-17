@@ -430,6 +430,7 @@
       "id": 1,
       "method": "turn/start",
       "params": {
+        "budget": { "maxRequests": 20, "maxTokens": 100000, "maxSeconds": 600 },
         "sessionId": "x",
         "apiKey": "x",
         "input": {
@@ -735,6 +736,18 @@
         "modelId": "m",
         "draft": "Improve the test."
       }
+    },
+    {
+      "jsonrpc": "2.0", "id": 105, "method": "session/compact",
+      "params": { "sessionId": "s", "providerId": "p", "modelId": "m", "context": { "requestId": "compact", "idempotencyKey": "compact-1" } }
+    },
+    {
+      "jsonrpc": "2.0", "id": 106, "method": "project/files",
+      "params": { "sessionId": "s", "query": "main" }
+    },
+    {
+      "jsonrpc": "2.0", "id": 107, "method": "project/preview",
+      "params": { "sessionId": "s", "path": "src/main.ts" }
     }
   ],
   "responses": [
@@ -1702,6 +1715,16 @@
       "result": {
         "text": "Improve the existing test."
       }
+    },
+    {
+      "jsonrpc": "2.0", "id": 105,
+      "result": { "turn": { "id": "t", "sessionId": "s", "compact": true, "status": "running", "createdAt": "2026-12-17T09:15:00Z", "settledAt": null, "settledReason": null } }
+    },
+    {
+      "jsonrpc": "2.0", "id": 106, "result": { "paths": ["src/main.ts"], "truncated": false }
+    },
+    {
+      "jsonrpc": "2.0", "id": 107, "result": { "path": "src/main.ts", "text": "main();", "truncated": false }
     }
   ],
   "notifications": [
@@ -2063,6 +2086,20 @@
   ],
   "events": [
     {
+      "jsonrpc": "2.0", "method": "events/event",
+      "params": { "event": {
+        "scope": "session", "sessionId": "s", "turnId": "t", "kind": "agent.progress", "epoch": "ep", "sequence": 1,
+        "payload": { "turn": {
+          "id": "t", "sessionId": "s", "status": "running", "createdAt": "2026-12-17T09:15:00Z", "settledAt": null, "settledReason": null,
+          "progress": {
+            "phase": "retrying", "requests": 1, "retry": { "attempt": 1, "maxAttempts": 3, "delayMs": 2000 },
+            "tokens": { "input": 12, "output": 3, "cacheRead": 0, "cacheWrite": 0, "total": 15 },
+            "context": { "tokens": 25, "contextWindow": 32768 }, "sessionTokens": 15
+          }
+        } }
+      } }
+    },
+    {
       "jsonrpc": "2.0",
       "method": "events/event",
       "params": {
@@ -2208,6 +2245,7 @@
           "kind": "tool.completed",
           "payload": {
             "itemId": "x",
+            "durationMs": 27,
             "status": "x",
             "result": {}
           },

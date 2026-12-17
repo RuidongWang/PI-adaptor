@@ -97,6 +97,7 @@ export async function itemFromEntry(
     role?: string;
     content?: unknown;
     toolName?: string;
+    durationMs?: number;
     isError?: boolean;
     timestamp?: number;
   };
@@ -112,6 +113,7 @@ export async function itemFromEntry(
     status: tool && message.isError ? "failed" : "completed",
     turnId: null,
     toolName: tool ? (message.toolName ?? null) : null,
+    ...(tool && message.durationMs !== undefined ? { durationMs: message.durationMs } : {}),
     attachments: projected.attachments,
     content: { ...message, content: projected.content }
   };

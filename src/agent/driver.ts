@@ -17,6 +17,7 @@ import { createProviderRuntime, publicAssistantMessage } from "../providers/runt
 import { messageText, openNativeSessionForWrite } from "../pi/session-catalog.js";
 import { compactionItemFromEntry } from "../pi/session-item-projection.js";
 import { uuid } from "../util/id.js";
+import { TurnMonitor, type TurnBudget } from "./turn-progress.js";
 import type { ExtensionRegistry } from "../extensions/registry.js";
 import { HOST_APPROVAL_PATH, hostApprovalExtension } from "../extensions/approval.js";
 import { addDiagnostic, boundSnapshot, diagnostic, type ExtensionSnapshot, type ExtensionDiagnostic } from "../extensions/types.js";
@@ -24,6 +25,7 @@ import { addDiagnostic, boundSnapshot, diagnostic, type ExtensionSnapshot, type 
 export type AgentEvent = {
   kind:
     | "turn.started"
+    | "agent.progress"
     | "item.delta"
     | "item.completed"
     | "tool.started"
@@ -40,6 +42,8 @@ export type AgentTurnRequest = {
   cwd: string;
   sessionDir: string;
   sessionFile?: string | undefined;
+  compact?: boolean;
+  budget?: TurnBudget;
   allowedHttpProviderOrigins?: readonly string[];
   skills?: Array<{ name: string; filePath: string }>;
   provider?: {
@@ -80,6 +84,7 @@ export type AgentTurnHandle = {
 export interface AgentDriver {
   readonly appendsPrompt: boolean;
   readonly supportsSteering?: boolean;
+  readonly supportsTurnControls?: boolean;
   start(request: AgentTurnRequest): AgentTurnHandle;
 }
 
@@ -176,6 +181,7 @@ export class ToolOutputDeltaTracker {
 export class PiAgentDriver implements AgentDriver {
   readonly appendsPrompt = true;
   readonly supportsSteering = true;
+  readonly supportsTurnControls = true;
   constructor(private readonly agentDir: string) {}
 
   start(request: AgentTurnRequest): AgentTurnHandle {
@@ -191,6 +197,10 @@ export class PiAgentDriver implements AgentDriver {
     let approvalStarted = false;
     let unsubscribe: (() => void) | undefined;
     let terminalError = false;
+    let compactionFailure: string | undefined;
+    const monitor = new TurnMonitor(request.budget, progress => {
+      request.onEvent({ kind: "agent.progress", payload: { progress } });
+    });
     let failure: unknown;
     let publishChain = Promise.resolve();
     let publishFailure: unknown;
@@ -234,7 +244,9 @@ export class PiAgentDriver implements AgentDriver {
         }, request.provider.apiKey ?? "none", request.allowedHttpProviderOrigins);
         const model = runtime.getModel(request.provider.id, request.modelId);
         if (!model) throw new HostError("PROVIDER_NOT_CONFIGURED", "model is not configured");
+        monitor.observe(runtime);
         const settings = SettingsManager.inMemory({
+          cacheWarming: "off",
           defaultProvider: request.provider.id,
           defaultModel: request.modelId,
           defaultThinkingLevel: request.thinkingLevel as never
@@ -265,7 +277,10 @@ export class PiAgentDriver implements AgentDriver {
           }),
           noExtensions: true,
           additionalExtensionPaths: [...selectedPaths.values()],
-          extensionFactories: [hostApprovalExtension(request.requestApproval, () => { approvalStarted = true; })]
+          extensionFactories: [hostApprovalExtension(async (name, input) => {
+            if (aborted || monitor.stopped || request.compact) return false;
+            return await request.requestApproval?.(name, input) === true;
+          }, () => { approvalStarted = true; })]
         });
         cleanupUnbound = async () => {
           const result = loader.getExtensions();
@@ -363,6 +378,7 @@ export class PiAgentDriver implements AgentDriver {
           });
         };
         unsubscribe = session.subscribe((event: AgentSessionEvent) => {
+          monitor.event(event);
           const type = event.type;
           if (type === "message_start") {
             const { message } = event;
@@ -393,8 +409,8 @@ export class PiAgentDriver implements AgentDriver {
             const original = event.message;
             const message = original.role === "assistant" ? publicAssistantMessage(original) : original;
             const role = message.role;
-            if (message.role === "assistant" && (message.stopReason === "error" || message.errorMessage)) {
-              terminalError = true;
+            if (message.role === "assistant") {
+              terminalError = message.stopReason === "error" || message.stopReason === "aborted" || !!message.errorMessage;
             }
             if (role === "system") {
               streamItemId = null;
@@ -412,6 +428,7 @@ export class PiAgentDriver implements AgentDriver {
                   kind: message.role === "toolResult" ? "tool" : "message",
                   role,
                   ...(message.role === "toolResult" ? { toolName: message.toolName, status: message.isError ? "failed" : "completed" } : {}),
+                  ...(message.role === "toolResult" && message.durationMs !== undefined ? { durationMs: message.durationMs } : {}),
                   text: textFromMessage(message),
                   content: message,
                   attachments: []
@@ -447,6 +464,7 @@ export class PiAgentDriver implements AgentDriver {
               payload: {
                 itemId,
                 status: event.isError ? "failed" : "completed",
+                ...(event.durationMs === undefined ? {} : { durationMs: event.durationMs }),
                 result: event.result ?? {}
               }
             });
@@ -462,7 +480,17 @@ export class PiAgentDriver implements AgentDriver {
           }
         });
         request.onEvent({ kind: "turn.started", payload: { turnId } });
-        await session.prompt(request.text, { images: request.images, streamingBehavior: "followUp" });
+        monitor.start(session);
+        if (request.compact) {
+          try { await session.compact(); }
+          catch (error) {
+            compactionFailure = error instanceof Error && /^(Nothing to compact|Already compacted)/.test(error.message)
+              ? "nothing_to_compact" : "compaction_failed";
+            throw error;
+          }
+        } else {
+          await session.prompt(request.text, { images: request.images, streamingBehavior: "followUp" });
+        }
       } catch (error) {
         failure ??= error;
         if (snapshot?.phase === "loading") {
@@ -491,10 +519,10 @@ export class PiAgentDriver implements AgentDriver {
           await request.onSessionReadOnly?.(failure.message);
         }
         if (!aborted) {
-          if (failure || terminalError || publishFailure) {
+          if (failure || terminalError || publishFailure || monitor.stopped) {
             const reason = failure instanceof HostError && failure.code === "SESSION_READ_ONLY"
               ? failure.message : "Agent turn failed; sensitive error details withheld";
-            request.onEvent({ kind: "turn.failed", payload: { turnId, error: reason } });
+            request.onEvent({ kind: "turn.failed", payload: { turnId, error: reason, settledReason: monitor.stopped ?? compactionFailure } });
           } else {
             request.onEvent({ kind: "turn.completed", payload: { turnId } });
           }
@@ -510,7 +538,7 @@ export class PiAgentDriver implements AgentDriver {
       },
       wait: () => waitPromise,
       async steer(text) {
-        if (aborted || extensionStage !== "runtime" || !session?.isStreaming) return false;
+        if (request.compact || monitor.stopped || aborted || extensionStage !== "runtime" || !session?.isStreaming) return false;
         // Enqueue literal user text through Pi's public steering queue. The
         // higher-level input handler can expand commands and await extensions;
         // neither is needed for text on a specific, already running turn.

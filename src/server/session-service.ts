@@ -403,16 +403,8 @@ export class SessionService {
         cursor,
         items: [] as Record<string, unknown>[],
         activeItems,
-        activeTurn: activeTurn
-          ? {
-              id: activeTurn.id,
-              sessionId: activeTurn.sessionId,
-              status: activeTurn.status,
-              createdAt: activeTurn.createdAt,
-              settledAt: activeTurn.settledAt,
-              settledReason: activeTurn.settledReason ?? null
-            }
-          : null,
+        activeTurn: activeTurn ? this.deps.turns.publicTurn(activeTurn) : null,
+        lastTurn: this.deps.turns.lastTurn(sessionId),
         queuedTurns,
         pendingApprovals,
         hasMoreHistory: false,

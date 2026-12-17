@@ -236,6 +236,7 @@ Host 只持久化令牌 SHA-256 哈希，不保存明文。设备记录至少包
 | `device/pairing-token` | `writeContext` | 新令牌过期时间 |
 | project/register/update/delete | `writeContext` | project 版本/删除结果 |
 | session/create/configure/rename/archive/branch/delete | `writeContext` | session revision |
+| `session/compact` | `writeContext` | 独立 turn 的幂等回执 |
 | turn/start/interrupt/cancel | `writeContext` | turn 终态/幂等键 |
 | `approval/respond` | `revisionContext` | revision + alreadyResolved |
 | provider/create/update/delete | `writeContext` | provider revision/删除结果 |
@@ -334,6 +335,10 @@ Host 只持久化令牌 SHA-256 哈希，不保存明文。设备记录至少包
 
 `status`：`queued | running | waiting_approval | waiting_input | completed | interrupted | uncertain | failed | canceled`。
 
+`turnProgress` 开启时，`turn.progress` 为该轮的**替换快照**，不对事件重复累加。`phase` 为 `running`、`retrying` 或 `compacting`，只在任务活动时表示当前阶段。`retry` 仅包含 `attempt`、`maxAttempts`、`delayMs`，不传上游错误正文。`requests` 为该轮 Pi 模型流请求次数（含 Agent 重试和摘要），`tokens` 为该轮模型返回的 `input/output/cacheRead/cacheWrite/total`；未上报的用量不计入。`sessionTokens` 为 Pi 会话累计值，包含已经压缩的历史。`context` 包含估算的 `tokens` 和 `contextWindow`；压缩后尚无新回复时 `tokens:null`，不可解释为零。没有可靠历史统计时可省略对应字段。终态只在 Pi 重试、续推和清理结束后发布一次，曾经失败但最终成功的回复为 `completed`。
+
+`session/attach` 的 `snapshot.activeTurn` 携带当前阶段；可选 `snapshot.lastTurn` 提供最近已结算轮次的统计及停止原因，保留范围与 `turn/get` 相同。原生会话文件不写入 Host 阶段或审批信息。切换会话或重建快照时不合并其他轮次的进度。
+
 `uncertain` 表示 Host 无法证明旧执行已停止或结果未落地；客户端不得显示为“已中断”。turn 可带 `settledReason`：
 
 ```json
@@ -397,6 +402,8 @@ Host 只持久化令牌 SHA-256 哈希，不保存明文。设备记录至少包
 | `device/pairing-token` | owner | 是 | 为新增设备签发一次性配对令牌 |
 | `project/list` | owner | 否 | 项目列表 |
 | `project/browse` | owner | 否 | 浏览服务器目录 |
+| `project/files` | owner | 否 | 按相对路径搜索当前会话的项目文件 |
+| `project/preview` | owner | 否 | 只读 UTF-8 文本预览 |
 | `project/register` | owner | 是 | 注册目录 |
 | `project/update` | owner | 是 | 改名/归档 |
 | `project/delete` | owner | 是 | 删除 Host 元数据 |
@@ -411,6 +418,7 @@ Host 只持久化令牌 SHA-256 哈希，不保存明文。设备记录至少包
 | `session/enhance-prompt` | owner | 否 | 用会话模型改写草稿，不发送 |
 | `session/archive` | owner | 是 | Host 元数据归档 |
 | `session/branch` | owner | 是 | 从指定 item 创建新 JSONL |
+| `session/compact` | owner | 是 | 空闲会话的手动上下文压缩 |
 | `session/delete` | owner | 是 | 删除 JSONL 与独占媒体 |
 | `events/subscribe` | owner | 否 | 订阅 Host 或会话事件 |
 | `events/unsubscribe` | owner | 否 | 取消订阅 |
@@ -472,6 +480,13 @@ Host 只持久化令牌 SHA-256 哈希，不保存明文。设备记录至少包
 ### 5.5 `project/delete`
 
 请求：`{"projectId":"proj_uuid","confirmProjectId":"proj_uuid","context":{"requestId":"req","idempotencyKey":"key"}}`。只删 Host 元数据；有活跃会话时返回 `SESSION_BUSY`，不得删除目录。
+
+### 5.6 项目文件引用与预览
+
+仅在 `capabilities.projectFiles` 为真时开放。两个方法都要求当前设备为 owner，会话必须关联仍存在的注册项目，项目路径必须与会话一致。客户端不得指定根目录。搜索和预览不进入事件日志或提交回执；它们本身不启动工具、不发送消息。用户确认引用时，客户端将相对路径放入草稿，模型后续读取仍走正常工具权限策略。
+
+- `project/files` 请求 `{sessionId,query}`，匹配相对路径，不区分大小写。查询最多 256 UTF-8 字节，空串可用。返回 `{paths:string[],truncated:boolean}`，最多 40 条；扫描最多 10,000 个目录项、16 级子目录，排除符号链接、隐藏文件、常见密钥名和大型依赖/构建目录。`truncated` 表示结果或遍历有界，不保证列出全部文件。
+- `project/preview` 请求 `{sessionId,path}`，仅接受项目内普通文件的相对路径（最多 1024 UTF-8 字节），拒绝绝对路径、`.`、`..`、软链接、多硬链接及非文本输入。返回 `{path,text,truncated}`，只读取最多 64 KiB 正文和一个探测字节，截断不切开 UTF-8 字符。文件名过滤不保证普通源码不含机密，配对设备必须可信。
 
 ## 6. 会话操作
 
@@ -571,6 +586,8 @@ Host 对每个会话只允许一个 in-process writer actor。actor 写入顺序
 
 普通会话和分支都在元数据提交后发布 `session.created`。同设备同键重试复用原会话；已提交但未确认的通知在 Host 启动时继续处理。
 
+分支包含所选消息。实时消息必须使用已验证落盘的 `historyItemId`，历史消息使用原始 `id`。本机临时回显和流式占位项不能作为分支起点。
+
 ### 6.10 `session/delete`
 
 请求：`{"sessionId":"session-id","confirmSessionId":"session-id","context":{"requestId":"req","idempotencyKey":"key"}}`。结果：`{"deleted":true,"sessionId":"session-id"}`。
@@ -594,6 +611,10 @@ Host 持久化 project tombstone 与 session archive tombstone。目录扫描只
 ### 6.12 `session/enhance-prompt`
 
 仅在 `capabilities.promptEnhancement` 为 `true` 时提供。请求 `{sessionId,providerId,modelId,draft,apiKey?,providerBinding?}`。绑定必须与当前会话配置一致，变化时返回 `CONFLICT`；密钥沿用 `turn/start` 的绑定规则。草稿限非空 16 KiB UTF-8，响应 `{text}`。Host 用内置改写指令请求当前模型，只提供草稿，不附带历史、附件和工具，不写会话或幂等库。每会话只允许一个在途增强请求。返回文字是建议，客户端不自动发送。
+
+### 6.13 `session/compact`
+
+`manualCompaction:true` 时，提交 `{sessionId,providerId,modelId,context,apiKey?,providerBinding?,budget?}`。`context` 必须含幂等键，模型和临时凭据与当前绑定一致。只允许空闲、可写且已有历史的会话；繁忙时返回 `SESSION_BUSY`，不打断或排队。返回 `{turn}`，`turn.compact:true`。运行阶段、Token 用量、终态、`turn/get` 与中断复用任务协议，不接收引导或草稿。调用 Pi `session.compact()`，成功追加一条原生 `compaction` 并发布对应 `item.completed`；历史不足或已压缩时 `settledReason:nothing_to_compact`，其他摘要错误为 `compaction_failed`。不得伪造用户指令或修改已有历史。
 
 ## 7. 事件
 
@@ -636,11 +657,12 @@ ACK 仅推进本连接对应订阅的已投递游标。回放和实时事件共�
 | kind | scope | payload 必填 |
 | --- | --- | --- |
 | `turn.started` | session | `{turn}` |
+| `agent.progress` | session | `{turn}`，阶段或用量发生变化时替换当前轮次进度 |
 | `item.delta` | session | `{itemId,itemType,delta}` |
 | `item.completed` | session | `{item}` |
 | `tool.started` | session | `{itemId,toolName,input}` |
 | `tool.updated` | session | `{itemId,delta}` |
-| `tool.completed` | session | `{itemId,status,result}` |
+| `tool.completed` | session | `{itemId,status,result,durationMs?}`，仅实际执行的工具带毫秒耗时，不含审批等待，历史工具项同样适用 |
 | `approval.requested` | session | `{approval}` |
 | `approval.resolved` | session | `{approvalId,status}` |
 | `turn.completed` | session | `{turn}` |
@@ -697,6 +719,8 @@ ACK 仅推进本连接对应订阅的已投递游标。回放和实时事件共�
 ```
 
 `admission`：`reject_if_busy`（默认）或 `queue`。结果：`{"turn":{}}`。
+
+`turnBudget:true` 时可加顶层 `budget`，至少指定一项正整数：`maxRequests`（1–1000）、`maxTokens`（1–100000000）、`maxSeconds`（1–86400）。未指定项不限制。预算绑定该轮及幂等键；排队不消耗时间，启动执行后计时包括审批和重试。请求限制在 Pi 发起下一次模型流之前检查，包含重试和摘要；设置请求预算时关闭模型 SDK 隐式重试。Token 预算限制模型输出上限，并在响应后核算包含输入和缓存的总量；已发请求可超额，不是费用硬上限。成功响应缺失用量时停止后续执行。时间超限先通知 Worker 中止并释放待批操作，再等待执行清理，不能把不合作扩展视为已停止。预算触发时当前轮次为 `failed`，`settledReason` 为 `budget_requests`、`budget_tokens`、`budget_usage_unavailable` 或 `budget_time`；不撤销已执行操作，不取消其他排队任务。
 
 可选顶层 `apiKey`（字符串，1..16384 字符，不得含 CR/LF）：会话绑定 provider 的 `authKind==="api_key"` 时**必须**提供，否则返回 `PROVIDER_SECRET_MISSING`（`data.field:"apiKey"`），且不会创建 turn；`authKind==="none"` 时该字段被忽略。密钥只用于本次执行（排队时留在 Host 进程内存的队列条目里），不落盘、不进响应/事件/`turn/get`/幂等结果。
 

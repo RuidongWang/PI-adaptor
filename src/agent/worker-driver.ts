@@ -15,6 +15,7 @@ type Input = { agentDir: string; request: Omit<AgentTurnRequest, "onEvent" | "on
 export class WorkerAgentDriver implements AgentDriver {
   readonly appendsPrompt = true;
   readonly supportsSteering = true;
+  readonly supportsTurnControls = true;
   constructor(private readonly agentDir: string) {}
 
   start(request: AgentTurnRequest) {
