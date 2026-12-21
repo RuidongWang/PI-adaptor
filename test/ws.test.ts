@@ -46,6 +46,68 @@ function connect(url: string, token: string): Promise<WebSocket> {
 }
 
 describe("RACP v2 websocket", () => {
+  it("resumes one disconnected approval and retrieves the original result after a second disconnect", async () => {
+    let executions = 0;
+    let starts = 0;
+    function barrier() {
+      let resolve!: () => void;
+      const promise = new Promise<void>(complete => { resolve = complete; });
+      return { promise, resolve };
+    }
+    const offline = barrier();
+    const finish = barrier();
+    const driver: AgentDriver = {
+      appendsPrompt: false,
+      start(request) {
+        starts++;
+        const wait = (async () => {
+          request.onEvent({ kind: "turn.started", payload: { turnId: request.turnId } });
+          await offline.promise;
+          const allowed = await request.requestApproval?.("bash", { command: "echo fixture" });
+          if (allowed) executions++;
+          await finish.promise;
+          request.onEvent({ kind: allowed ? "turn.completed" : "turn.failed", payload: { turnId: request.turnId } });
+        })();
+        return { turnId: request.turnId, abort: async () => { offline.resolve(); finish.resolve(); }, wait: () => wait };
+      }
+    };
+    const fixture = await hostFixture(driver);
+    const { service, token, sessionId } = fixture;
+    const server = await startWebSocketServer(service, 0);
+    const url = `ws://127.0.0.1:${server.port}/v1/racp/ws`;
+    let socket = await connect(url, token);
+    const disconnect = () => new Promise<void>(resolve => { socket.once("close", () => resolve()); socket.close(); });
+    try {
+      const context = { requestId: "delegation", idempotencyKey: "delegation" };
+      const receipt = await rpc(socket, 1, "turn/start", { sessionId, input: { text: "run fixture" }, context });
+      const turnId = receipt.result.turn.id;
+      await disconnect();
+      offline.resolve();
+      await vi.waitFor(async () => expect(await service.handle("turn/get", { turnId }, fixture.auth))
+        .toMatchObject({ turn: { status: "waiting_approval", id: turnId } }));
+      expect(executions).toBe(0);
+      socket = await connect(url, token);
+      const attached = await rpc(socket, 2, "session/attach", { sessionId });
+      expect(attached.result.snapshot.activeTurn.id).toBe(turnId);
+      const approval = attached.result.snapshot.pendingApprovals[0];
+      const decision = { approvalId: approval.id, decision: "allow-once",
+        context: { requestId: "respond", idempotencyKey: "respond", expectedRevision: approval.revision } };
+      expect((await rpc(socket, 3, "approval/respond", decision)).result.resolved).toBe(true);
+      expect((await rpc(socket, 4, "approval/respond", decision)).result.resolved).toBe(true);
+      await disconnect();
+      finish.resolve();
+      await vi.waitFor(async () => expect(await service.handle("turn/get", { turnId }, fixture.auth))
+        .toMatchObject({ turn: { status: "completed" } }));
+      socket = await connect(url, token);
+      expect((await rpc(socket, 5, "turn/get", { turnId })).result.turn).toMatchObject({ id: turnId, sessionId, status: "completed" });
+      expect((await rpc(socket, 6, "turn/lookup", { sessionId, idempotencyKey: context.idempotencyKey })).result.turn.id).toBe(turnId);
+      expect([starts, executions]).toEqual([1, 1]);
+    } finally {
+      offline.resolve(); finish.resolve(); socket.terminate();
+      await server.close(); await service.shutdown(); await rm(fixture.root, { recursive: true, force: true });
+    }
+  });
+
   it("bounds replay and live delivery and isolates a non-acking subscriber", async () => {
     const fixture = await hostFixture();
     const { service, sessionId } = fixture;

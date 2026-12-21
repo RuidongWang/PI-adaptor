@@ -748,7 +748,12 @@
     {
       "jsonrpc": "2.0", "id": 107, "method": "project/preview",
       "params": { "sessionId": "s", "path": "src/main.ts" }
-    }
+    },
+    { "jsonrpc": "2.0", "id": 108, "method": "turn/list", "params": { "limit": 50 } },
+    { "jsonrpc": "2.0", "id": 109, "method": "turn/lookup", "params": { "sessionId": "s", "idempotencyKey": "example" } },
+    { "jsonrpc": "2.0", "id": 110, "method": "turn/report", "params": { "sessionId": "s", "turnId": "t" } },
+    { "jsonrpc": "2.0", "id": 111, "method": "task/notifications", "params": { "enabled": false } },
+    { "jsonrpc": "2.0", "id": 112, "method": "task/resolve", "params": { "locator": "21cc5866-868a-4b4b-88a5-1e1fd1142de7" } }
   ],
   "responses": [
     {
@@ -1725,6 +1730,19 @@
     },
     {
       "jsonrpc": "2.0", "id": 107, "result": { "path": "src/main.ts", "text": "main();", "truncated": false }
+    },
+    { "jsonrpc": "2.0", "id": 108, "result": { "turns": [], "total": 0, "retention": 1000 } },
+    { "jsonrpc": "2.0", "id": 109, "result": { "turn": null } },
+    { "jsonrpc": "2.0", "id": 110, "result": {
+      "turn": { "id": "t", "sessionId": "s", "status": "completed", "createdAt": "2026-12-17T09:15:00Z", "settledAt": "2026-12-17T09:15:10Z", "settledReason": null },
+      "state": "ready", "evidence": { "coverage": "workspace", "files": [{ "kind": "added", "path": "example.ts" }],
+        "verification": { "status": "passed", "suites": 1, "passed": 1, "failed": 0, "skipped": 0 } }
+    } },
+    { "jsonrpc": "2.0", "id": 111, "result": { "available": true, "enabled": false } },
+    { "jsonrpc": "2.0", "id": 112, "result": {
+      "turn": { "id": "t", "sessionId": "s", "status": "waiting_approval", "createdAt": "2026-12-17T09:15:00Z", "settledAt": null, "settledReason": null },
+      "notice": { "kind": "approval", "turnId": "t", "sessionId": "s", "approvalId": "approval", "revision": 1 }, "actionable": true
+    }
     }
   ],
   "notifications": [

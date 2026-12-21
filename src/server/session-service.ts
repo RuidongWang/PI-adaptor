@@ -148,6 +148,7 @@ export class SessionService {
         if (version !== null) cleanup.push({ sessionId, version });
       }
       await this.deps.meta.deleteProject(projectId, new Date(), cleanup);
+      for (const sessionId of sessionIds) this.deps.turns.forgetSession(sessionId);
       await this.cleanProjectDeletion(projectId, cleanup);
       return result;
     });
@@ -741,6 +742,7 @@ export class SessionService {
     if (!session.deletion) return;
     if (session.nativePath && session.deletion.version) await this.deps.catalog.deleteFile(session.nativePath, session.id, session.deletion.version);
     this.deps.turns.clearSessionQueue(session.id);
+    this.deps.turns.forgetSession(session.id);
     this.deps.catalog.forgetHistory(session.id);
     await this.deps.extensionSnapshots.delete(session.id);
     await this.deps.blobs.deleteSession(session.id);

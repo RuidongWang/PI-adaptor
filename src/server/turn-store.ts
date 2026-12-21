@@ -9,6 +9,8 @@ export type TurnRecord = {
   sessionId: string;
   status: string;
   createdAt: string;
+  startedAt?: string;
+  submittingDevice?: string;
   settledAt: string | null;
   settledReason?: string;
   budget?: TurnBudget;
@@ -20,7 +22,7 @@ export type TurnRecord = {
 type TurnFile = { version: 1; turns: TurnRecord[] };
 
 const EMPTY: TurnFile = { version: 1, turns: [] };
-const MAX_TERMINAL_TURNS = 1000;
+export const MAX_TERMINAL_TURNS = 1000;
 
 /** Statuses that mean "the host still owns a running execution". */
 export const ACTIVE_TURN_STATUSES = new Set([

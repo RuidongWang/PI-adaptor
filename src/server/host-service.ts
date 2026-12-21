@@ -23,6 +23,7 @@ import { previewProjectFile, searchProjectFiles } from "./project-files.js";
 import { fallbackSessionTitle, sanitizeSessionTitle, SessionService } from "./session-service.js";
 import { TurnCoordinator } from "./turn-coordinator.js";
 import { TurnStore } from "./turn-store.js";
+import { TaskDelivery } from "./task-delivery.js";
 
 export { HISTORY_TEXT_CHUNK_BYTES, fallbackSessionTitle, sanitizeSessionTitle };
 
@@ -116,6 +117,7 @@ export class HostService {
   private fileRequests = 0;
   private readonly idempotency: IdempotencyStore;
   private readonly turnStore: TurnStore;
+  private readonly delivery: TaskDelivery;
   private readonly sessionLocks = new KeyedMutex();
   private readonly turnCoordinator: TurnCoordinator;
   private readonly sessionService: SessionService;
@@ -148,11 +150,13 @@ export class HostService {
     this.skills = new SkillRegistry(config.dataDir, join(config.agentDir, ".."));
     this.idempotency = new IdempotencyStore(config.dataDir);
     this.turnStore = new TurnStore(config.dataDir);
+    this.delivery = new TaskDelivery(config, this.meta, this.tokens, () => this.turnCoordinator);
     this.extensions = new ExtensionRegistry(config.extensions);
     this.extensionSnapshots = new ExtensionSnapshotStore(config.dataDir, (sessionId, version) => this.meta.isExtensionDeletionPending(sessionId, version));
     this.hostId = config.hostId || uuid();
 
     this.turnCoordinator = new TurnCoordinator({
+      delivery: this.delivery,
       config: this.config,
       meta: this.meta,
       catalog: this.catalog,
@@ -203,7 +207,9 @@ export class HostService {
     else await writeJsonFileAtomic(hostPath, { version: 1, hostId: this.hostId }, 0o600);
     await this.tokens.recoverUnconfirmedRotations();
     this.turnCoordinator.seedRecoveredTurns(recovered);
+    for (const session of deletions) this.turnCoordinator.forgetSession(session.id);
     for (const record of recovered) if (record.eventPending) await this.turnCoordinator.publishPendingTerminal(record);
+    await this.delivery.start();
     for (const session of creations) await this.sessionService.notifyCreation(session);
     await this.sessionService.recoverDeletions();
     await this.extensionSnapshots.recover(new Set((await this.meta.listSessions(true)).map((session) => session.id)));
@@ -226,6 +232,7 @@ export class HostService {
     this.shutdownPromise ??= (async () => {
       await this.turnCoordinator.shutdown();
       while (this.inFlight.size) await Promise.allSettled([...this.inFlight]);
+      await this.delivery.close();
       await this.tokens.waitForWrites();
       this.idempotency.close();
     })();
@@ -332,6 +339,9 @@ export class HostService {
         providerClientKeys: true,
         sessionActivity: true,
         sessionPagination: true,
+        taskHistory: true,
+        taskReports: true,
+        taskNotifications: !!this.config.taskNotifications,
         turnSteering: this.driver.supportsSteering === true,
         turnProgress: this.driver.supportsTurnControls === true,
         turnBudget: this.driver.supportsTurnControls === true,
@@ -383,6 +393,8 @@ export class HostService {
       return this.pair(params, pairingToken);
     }
     if (!auth) throw new HostError("UNAUTHORIZED", "device authentication is required");
+    if (["turn/list", "turn/report", "turn/lookup", "turn/get", "task/notifications", "task/resolve"].includes(method) &&
+        auth.device.role !== "owner") throw new HostError("FORBIDDEN");
     if (method === "turn/steer" || method === "session/enhance-prompt" || method === "session/compact" || method === "session/branch") {
       if (auth.device.role !== "owner") throw new HostError("FORBIDDEN", "operation requires owner");
       if (method === "turn/steer" || method === "session/compact") {
@@ -449,8 +461,12 @@ export class HostService {
         }
         return { confirmed };
       }
-      case "connection/revoke":
-        return { revoked: await this.tokens.revoke(str(params.deviceId, "deviceId")) };
+      case "connection/revoke": {
+        const deviceId = str(params.deviceId, "deviceId");
+        const revoked = await this.tokens.revoke(deviceId);
+        if (revoked) await this.delivery.revoke(deviceId);
+        return { revoked };
+      }
       case "project/list":
         return { projects: await this.meta.listProjects(true) };
       case "project/browse":
@@ -522,13 +538,29 @@ export class HostService {
         effects?.acknowledge?.(str(params.subscriptionId, "subscriptionId"), params.sequence);
         return { acknowledged: true };
       case "turn/start":
-        return this.turnCoordinator.startTurn(params);
+        return this.turnCoordinator.startTurn(params, false, auth.device.deviceId);
       case "session/compact":
-        return this.turnCoordinator.startTurn(params, true);
+        return this.turnCoordinator.startTurn(params, true, auth.device.deviceId);
       case "turn/steer":
         return this.turnCoordinator.steerTurn(params);
       case "turn/get":
-        return { turn: this.turnCoordinator.publicTurn(this.turnCoordinator.getTurn(str(params.turnId, "turnId"))) };
+        return { turn: await this.delivery.detail(str(params.turnId, "turnId")) };
+      case "turn/list":
+        return this.delivery.page(params, auth.device.deviceId);
+      case "turn/lookup": {
+        const sessionId = str(params.sessionId, "sessionId"), key = str(params.idempotencyKey, "idempotencyKey");
+        if (key.length > 512) throw new HostError("INVALID_ARGUMENT");
+        const id = await this.idempotency.lookupTurn(auth.device.deviceId, sessionId, key);
+        return { turn: id ? await this.delivery.detail(id, sessionId) : null };
+      }
+      case "turn/report":
+        return this.delivery.report(params);
+      case "task/notifications":
+        if (Object.keys(params).some(key => key !== "enabled")) throw new HostError("INVALID_ARGUMENT");
+        return this.delivery.preference(auth.device.deviceId, params.enabled);
+      case "task/resolve":
+        if (Object.keys(params).some(key => key !== "locator")) throw new HostError("INVALID_ARGUMENT");
+        return this.delivery.resolve(auth.device.deviceId, str(params.locator, "locator"));
       case "turn/interrupt":
         return this.turnCoordinator.stopTurn(str(params.turnId, "turnId"), "interrupted");
       case "turn/cancel":

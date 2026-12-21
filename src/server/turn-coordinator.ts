@@ -24,6 +24,7 @@ import {
 } from "./history-projector.js";
 import { obj, str } from "./request-params.js";
 import { ACTIVE_TURN_STATUSES, TurnStore, type TurnRecord } from "./turn-store.js";
+import type { TaskDelivery } from "./task-delivery.js";
 
 const APPROVAL_INLINE_BYTES = 4 * 1024;
 const MAX_APPROVAL_INPUT_BYTES = 16 * 1024 * 1024;
@@ -107,6 +108,7 @@ export type TurnCoordinatorDeps = {
   extensions: ExtensionRegistry;
   extensionSnapshots: ExtensionSnapshotStore;
   turnStore: TurnStore;
+  delivery: TaskDelivery;
   driver: AgentDriver;
   sessionLocks: KeyedMutex;
   hasTransition: (kind: string, sessionId: string, turnId: string) => boolean;
@@ -146,7 +148,7 @@ export class TurnCoordinator {
     if (!this.deps.hasTransition(kind, turn.sessionId, turn.id)) {
       await this.deps.emit("session", kind, { turn: this.publicTurn(turn), ...(error ? { error } : {}) }, { sessionId: turn.sessionId, turnId: turn.id });
     }
-    for (const id of await this.deps.turnStore.upsert({ ...this.toRecord(turn), eventPending: false })) this.turns.delete(id);
+    for (const id of await this.deps.turnStore.upsert({ ...this.toRecord(turn), eventPending: false })) this.forgetTurn(id);
     this.deps.confirmTerminal(turn.id);
   }
 
@@ -195,7 +197,17 @@ export class TurnCoordinator {
   }
 
   publicTurn(turn: TurnState): Record<string, unknown> {
-    return { ...this.toRecord(turn), settledReason: turn.settledReason ?? null };
+    const { submittingDevice, ...record } = this.toRecord(turn);
+    return { ...record, settledReason: turn.settledReason ?? null };
+  }
+
+  private forgetTurn(id: string) {
+    this.turns.delete(id);
+    this.deps.delivery.remove(id);
+  }
+
+  forgetSession(sessionId: string) {
+    for (const turn of this.turns.values()) if (turn.sessionId === sessionId) this.forgetTurn(turn.id);
   }
 
   lastTurn(sessionId: string) {
@@ -274,7 +286,7 @@ export class TurnCoordinator {
     }
   }
 
-  async startTurn(params: Record<string, unknown>, compact = false) {
+  async startTurn(params: Record<string, unknown>, compact = false, submittingDevice?: string) {
     if (this.deps.isShuttingDown()) throw new HostError("CAPABILITY_UNAVAILABLE", "host is shutting down");
     const sessionId = str(params.sessionId, "sessionId");
     const budget = parseTurnBudget(params.budget);
@@ -331,6 +343,7 @@ export class TurnCoordinator {
         const queuedId = uuid();
         const queued: TurnState = {
           id: queuedId,
+          ...(submittingDevice ? { submittingDevice } : {}),
           ...(budget ? { budget } : {}),
           sessionId,
           status: "queued",
@@ -371,6 +384,7 @@ export class TurnCoordinator {
       const turnId = uuid();
       const placeholder: TurnState = {
         id: turnId,
+        ...(submittingDevice ? { submittingDevice } : {}),
         ...(budget ? { budget } : {}),
         ...(compact ? { compact } : {}),
         sessionId,
@@ -545,6 +559,8 @@ export class TurnCoordinator {
       status: turn.status,
       createdAt: turn.createdAt,
       settledAt: turn.settledAt,
+      ...(turn.startedAt ? { startedAt: turn.startedAt } : {}),
+      ...(turn.submittingDevice ? { submittingDevice: turn.submittingDevice } : {}),
       ...(turn.budget ? { budget: turn.budget } : {}),
       ...(turn.compact ? { compact: true } : {}),
       ...(turn.progress ? { progress: turn.progress } : {}),
@@ -553,7 +569,7 @@ export class TurnCoordinator {
   }
 
   private async saveTurn(turn: TurnState): Promise<void> {
-    for (const id of await this.deps.turnStore.upsert(this.toRecord(turn))) this.turns.delete(id);
+    for (const id of await this.deps.turnStore.upsert(this.toRecord(turn))) this.forgetTurn(id);
   }
 
   private async launchTurn(
@@ -653,6 +669,9 @@ export class TurnCoordinator {
       };
     }
     // A driver can publish its initial extension snapshot from inside start().
+    await this.deps.delivery.begin(turn, session);
+    if (turn.stopRequested || !ACTIVE_TURN_STATUSES.has(turn.status)) return turn;
+    turn.startedAt = new Date().toISOString();
     this.executingDrivers.set(session.id, turnId);
     let handle: AgentTurnHandle;
     try {
@@ -714,7 +733,7 @@ export class TurnCoordinator {
       this.settlements.set(turnId, pending);
       const candidate = { ...turn, status: pending.status, settledAt: pending.settledAt, ...(pending.reason ? { settledReason: pending.reason } : {}) };
       try {
-        for (const id of await this.deps.turnStore.upsert({ ...this.toRecord(candidate), eventPending: true })) this.turns.delete(id);
+        for (const id of await this.deps.turnStore.upsert({ ...this.toRecord(candidate), eventPending: true })) this.forgetTurn(id);
         await this.publishPendingTerminal(candidate, pending.error);
       } catch (failure) {
         if (!pending.timer && !this.deps.isShuttingDown()) {
@@ -730,6 +749,7 @@ export class TurnCoordinator {
       this.settlements.delete(turnId);
       const before = this.sessionActivity(turn.sessionId);
       Object.assign(turn, this.toRecord(candidate));
+      this.deps.delivery.settled(turn);
       this.removeQueuedStart(turn.sessionId, turnId);
       this.liveItems.delete(turnId);
       await this.settleApprovalsForTurn(turnId);
@@ -878,6 +898,7 @@ export class TurnCoordinator {
           pending.resolve(false);
           return;
         }
+        this.deps.delivery.approval(turn, approvalId, revision);
         await this.publishActivity(session.id, before);
       })).catch(() => pending.resolve(false));
     });
@@ -933,6 +954,7 @@ export class TurnCoordinator {
 
   private async handleAgentEvent(sessionId: string, turnId: string, event: AgentEvent) {
     let payload = event.payload;
+    this.deps.delivery.observe(turnId, event.kind, payload);
     if (event.kind === "agent.progress" || event.kind === "turn.started") {
       await this.deps.sessionLocks.run(sessionId, async () => {
         const turn = this.getTurn(turnId);

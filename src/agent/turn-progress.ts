@@ -24,6 +24,7 @@ export type TurnProgress = {
   phase: "running" | "compacting" | "retrying";
   retry?: { attempt: number; maxAttempts: number; delayMs: number };
   requests: number;
+  missingUsage?: boolean;
   tokens: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
   sessionTokens?: number;
   context?: { tokens: number | null; contextWindow: number };
@@ -77,6 +78,7 @@ export class TurnMonitor {
         }
         used = Math.max(used, Number.isSafeInteger(usage?.totalTokens) ? usage.totalTokens : 0);
         totals.total += used;
+        if (used === 0) this.progress.missingUsage = true;
         if (this.progress.sessionTokens !== undefined) this.progress.sessionTokens += used;
         if (!maxTokens || message.stopReason === "aborted") return;
         if (!used && message.stopReason !== "error") this.stop("budget_usage_unavailable");

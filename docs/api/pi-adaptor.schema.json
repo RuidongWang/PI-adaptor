@@ -1040,6 +1040,7 @@
       "type": "object",
       "properties": {
         "phase": { "enum": ["running", "retrying", "compacting"] },
+        "missingUsage": { "type": "boolean" },
         "requests": { "type": "integer", "minimum": 0 },
         "sessionTokens": { "type": "integer", "minimum": 0 },
         "retry": {
@@ -1080,6 +1081,7 @@
     "turn": {
       "type": "object",
       "properties": {
+        "startedAt": { "$ref": "#/$defs/timestamp" },
         "budget": { "$ref": "#/$defs/turnBudget" },
         "progress": { "$ref": "#/$defs/turnProgress" },
         "compact": { "type": "boolean" },
@@ -3098,6 +3100,9 @@
               "type": "boolean"
             },
             "turnProgress": { "type": "boolean" },
+            "taskHistory": { "type": "boolean" },
+            "taskReports": { "type": "boolean" },
+            "taskNotifications": { "type": "boolean" },
             "turnBudget": { "type": "boolean" },
             "manualCompaction": { "type": "boolean" },
             "projectFiles": { "type": "boolean" },
@@ -4298,6 +4303,77 @@
         "text"
       ],
       "additionalProperties": false
+    },
+    "params_turnList": {
+      "type": "object", "additionalProperties": false,
+      "properties": { "limit": { "type": "integer", "minimum": 1, "maximum": 100 }, "cursor": { "$ref": "#/$defs/id" } }
+    },
+    "result_turnList": {
+      "type": "object", "additionalProperties": false, "required": ["turns", "total", "retention"],
+      "properties": {
+        "turns": { "type": "array", "maxItems": 100, "items": { "$ref": "#/$defs/turn" } },
+        "total": { "type": "integer", "minimum": 0 }, "retention": { "type": "integer", "minimum": 1 },
+        "nextCursor": { "$ref": "#/$defs/id" }
+      }
+    },
+    "params_turnLookup": {
+      "type": "object", "additionalProperties": false, "required": ["sessionId", "idempotencyKey"],
+      "properties": { "sessionId": { "$ref": "#/$defs/id" }, "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 512 } }
+    },
+    "result_turnLookup": {
+      "type": "object", "additionalProperties": false, "required": ["turn"],
+      "properties": { "turn": { "anyOf": [{ "$ref": "#/$defs/turn" }, { "type": "null" }] } }
+    },
+    "params_turnReport": {
+      "type": "object", "additionalProperties": false, "required": ["turnId", "sessionId"],
+      "properties": { "sessionId": { "$ref": "#/$defs/id" }, "turnId": { "$ref": "#/$defs/id" } }
+    },
+    "result_turnReport": {
+      "type": "object", "additionalProperties": false, "required": ["turn", "state"],
+      "properties": {
+        "turn": { "$ref": "#/$defs/turn" }, "state": { "enum": ["ready", "pending", "unavailable"] },
+        "evidence": {
+          "type": "object", "additionalProperties": false, "required": ["files", "coverage", "verification"],
+          "properties": {
+            "coverage": { "enum": ["workspace", "partial", "unavailable"] },
+            "files": { "type": "array", "maxItems": 100, "items": {
+              "type": "object", "additionalProperties": false, "required": ["path", "kind"],
+              "properties": { "path": { "type": "string", "minLength": 1, "maxLength": 1024 }, "kind": { "enum": ["added", "modified", "deleted"] } }
+            } },
+            "verification": {
+              "type": "object", "additionalProperties": false, "required": ["status", "suites", "passed", "failed", "skipped"],
+              "properties": {
+                "status": { "enum": ["passed", "failed", "partial", "unconfirmed"] },
+                "suites": { "type": "integer", "minimum": 0 }, "passed": { "type": "integer", "minimum": 0 },
+                "failed": { "type": "integer", "minimum": 0 }, "skipped": { "type": "integer", "minimum": 0 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "params_taskNotifications": {
+      "type": "object", "additionalProperties": false, "properties": { "enabled": { "type": "boolean" } }
+    },
+    "result_taskNotifications": {
+      "type": "object", "additionalProperties": false, "required": ["available", "enabled"],
+      "properties": { "available": { "type": "boolean" }, "enabled": { "type": "boolean" } }
+    },
+    "params_taskResolve": {
+      "type": "object", "additionalProperties": false, "required": ["locator"], "properties": { "locator": { "type": "string", "format": "uuid" } }
+    },
+    "result_taskResolve": {
+      "type": "object", "additionalProperties": false, "required": ["turn", "notice", "actionable"],
+      "properties": {
+        "turn": { "$ref": "#/$defs/turn" }, "actionable": { "type": "boolean" },
+        "notice": {
+          "type": "object", "additionalProperties": false, "required": ["kind", "sessionId", "turnId"],
+          "properties": {
+            "kind": { "enum": ["approval", "completed", "failed"] }, "sessionId": { "$ref": "#/$defs/id" },
+            "turnId": { "$ref": "#/$defs/id" }, "approvalId": { "$ref": "#/$defs/id" }, "revision": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
     },
     "params_turnGet": {
       "type": "object",
@@ -6237,6 +6313,31 @@
             "jsonrpc": { "$ref": "#/$defs/jsonRpc" }, "id": { "$ref": "#/$defs/requestId" },
             "method": { "const": "project/preview" }, "params": { "$ref": "#/$defs/params_projectPreview" }
           }
+        },
+        {
+          "type": "object", "required": ["jsonrpc", "id", "method", "params"], "additionalProperties": false,
+          "properties": { "jsonrpc": { "$ref": "#/$defs/jsonRpc" }, "id": { "$ref": "#/$defs/requestId" },
+            "method": { "const": "turn/list" }, "params": { "$ref": "#/$defs/params_turnList" } }
+        },
+        {
+          "type": "object", "required": ["jsonrpc", "id", "method", "params"], "additionalProperties": false,
+          "properties": { "jsonrpc": { "$ref": "#/$defs/jsonRpc" }, "id": { "$ref": "#/$defs/requestId" },
+            "method": { "const": "turn/lookup" }, "params": { "$ref": "#/$defs/params_turnLookup" } }
+        },
+        {
+          "type": "object", "required": ["jsonrpc", "id", "method", "params"], "additionalProperties": false,
+          "properties": { "jsonrpc": { "$ref": "#/$defs/jsonRpc" }, "id": { "$ref": "#/$defs/requestId" },
+            "method": { "const": "turn/report" }, "params": { "$ref": "#/$defs/params_turnReport" } }
+        },
+        {
+          "type": "object", "required": ["jsonrpc", "id", "method", "params"], "additionalProperties": false,
+          "properties": { "jsonrpc": { "$ref": "#/$defs/jsonRpc" }, "id": { "$ref": "#/$defs/requestId" },
+            "method": { "const": "task/notifications" }, "params": { "$ref": "#/$defs/params_taskNotifications" } }
+        },
+        {
+          "type": "object", "required": ["jsonrpc", "id", "method", "params"], "additionalProperties": false,
+          "properties": { "jsonrpc": { "$ref": "#/$defs/jsonRpc" }, "id": { "$ref": "#/$defs/requestId" },
+            "method": { "const": "task/resolve" }, "params": { "$ref": "#/$defs/params_taskResolve" } }
         }
       ]
     },
@@ -6415,7 +6516,12 @@
             },
             { "$ref": "#/$defs/result_sessionCompact" },
             { "$ref": "#/$defs/result_projectFiles" },
-            { "$ref": "#/$defs/result_projectPreview" }
+            { "$ref": "#/$defs/result_projectPreview" },
+            { "$ref": "#/$defs/result_turnList" },
+            { "$ref": "#/$defs/result_turnLookup" },
+            { "$ref": "#/$defs/result_turnReport" },
+            { "$ref": "#/$defs/result_taskNotifications" },
+            { "$ref": "#/$defs/result_taskResolve" }
           ]
         }
       }

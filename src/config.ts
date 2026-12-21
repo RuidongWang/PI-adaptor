@@ -51,6 +51,7 @@ export type HostConfig = {
   hostVersion: string;
   piVersion: string;
   direct: DirectConfig;
+  taskNotifications?: { deviceId: string; keyFile: string };
   extensions: ExtensionsConfig;
 };
 
@@ -68,6 +69,7 @@ export type HostConfigFile = {
   providerSeedFile?: string;
   allowedHttpProviderOrigins?: string[];
   direct?: DirectConfigFile;
+  taskNotifications?: { deviceId: string; keyFile: string };
   extensions?: unknown;
 };
 
@@ -269,6 +271,13 @@ export function parseHostConfig(
 ): HostConfig {
   const homeDir = resolve(valueAfter(args, "--home") ?? env.PI_ADAPTOR_HOME ?? join(home, DEFAULT_HOME_DIR_NAME));
 
+  const notification = fileConfig.taskNotifications;
+  if (notification !== undefined && (!notification || Object.keys(notification).some(key => key !== "keyFile" && key !== "deviceId") ||
+      typeof notification.deviceId !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(notification.deviceId) ||
+      typeof notification.keyFile !== "string" || !isAbsolute(notification.keyFile))) {
+    throw new Error("taskNotifications requires a paired deviceId and absolute keyFile path");
+  }
+
   const fileDataDir = typeof fileConfig.dataDir === "string" ? fileConfig.dataDir : undefined;
   const rawDataDir =
     valueAfter(args, "--data-dir") ?? env.PI_ADAPTOR_DATA_DIR ?? fileDataDir ?? join(homeDir, "data");
@@ -313,6 +322,7 @@ export function parseHostConfig(
     hostVersion: HOST_VERSION,
     piVersion: PI_VERSION,
     direct: parseDirectConfig(args, env, fileConfig),
+    ...(notification ? { taskNotifications: { deviceId: notification.deviceId, keyFile: notification.keyFile } } : {}),
     extensions: parseExtensionsConfig(fileConfig.extensions)
   };
 }

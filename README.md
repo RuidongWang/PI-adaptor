@@ -135,6 +135,25 @@ This Host is designed to run alongside the legacy PI-Desktop `pi-host` with
 pnpm start -- --home "$HOME/.pi-adaptor" --port 19445 --pair
 ```
 
+### Optional task reminders
+
+The development Host offers `turn/list`, read-only `turn/lookup`, and `turn/report` without a push provider. A phone disconnect does not stop a turn. This is not crash recovery: active turns at a Host restart are marked `uncertain`.
+
+Reminders are **off by default** and require both an administrator configuration and an authenticated opt-in from one paired owner device. Use an isolated test device first. Install Bark, allow notifications and obtain its device key. In PI-IOS, Settings → Preferences → Update reminders shows the paired device ID on a connected Host. Store **only** the Bark device key (not the full URL) in a regular, owner-only file outside the workspace, owned by the Host user, mode `0600`. Do not put the key in this repository, logs, command-line arguments or the JSON file. Merge this section into `<home>/config.json`, replacing both placeholders:
+
+```json
+{
+  "taskNotifications": {
+    "deviceId": "00000000-0000-4000-8000-000000000000",
+    "keyFile": "/home/deploy/.pi-adaptor/bark-device-key"
+  }
+}
+```
+
+Restart the test Host, reconnect PI-IOS and enable the separate Bark toggle. Only turns submitted by this device are eligible. HTTPS POSTs go to `https://api.day.app/push` without redirects. Bark receives its device key, generic status text and a link with a pseudonymous binding tag and a random locator. No project path, command, source, model key or PI-adaptor credential is sent. The link cannot approve a tool. Server-side retries are bounded; HTTP acceptance is not proof of delivery. Disable the toggle to clear pending deliveries and invalidate links. Remove the configuration and restart to disable the transport. Re-pairing requires updating the device ID and opting in again.
+
+Reports compare eligible Git file metadata, not file contents. Changes during concurrent work are not attributable to a particular agent. Vitest verification requires a direct `vitest run … --reporter=json` invocation, e.g. `pnpm exec vitest run test/example.test.ts --reporter=json`, with complete structured tool output. The Host never runs additional tests to generate reports. See `docs/api/pi-adaptor.md` §8.1.2 for limits.
+
 ### Remote HTTP model providers
 
 For a model provider on a trusted network that serves only HTTP, add its HTTP

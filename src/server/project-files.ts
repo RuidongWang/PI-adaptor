@@ -7,11 +7,11 @@ const maxPreviewBytes = 64 * 1024;
 const excluded = new Set(["node_modules", "DerivedData", "vendor", "dist", "build", "target", "__pycache__"]);
 const unsafeName = /^(?:\.|id_(?:rsa|ed25519|ecdsa|dsa)(?:\.|$)|credentials(?:\.|$)|secrets?(?:\.|$))|[\\\x00-\x1f\x7f]|\.(?:pem|key|p12|pfx|keystore|env)$/i;
 
-function permitted(part: string): boolean {
+export function permitted(part: string): boolean {
   return !!part && !excluded.has(part) && !unsafeName.test(part);
 }
 
-async function openEntry(path: string, directory: boolean) {
+export async function openEntry(path: string, directory: boolean) {
   if (!directory && !(await lstat(path)).isFile()) throw new HostError("FORBIDDEN");
   const flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
   const handle = await open(path, directory ? flags | constants.O_DIRECTORY : flags);
@@ -25,7 +25,7 @@ async function openEntry(path: string, directory: boolean) {
   }
 }
 
-async function directoryPath(handle: FileHandle, path: string) {
+export async function directoryPath(handle: FileHandle, path: string) {
   if (process.platform === "linux") return `/proc/self/fd/${handle.fd}`;
   const stat = await handle.stat();
   const current = await lstat(path);
@@ -35,7 +35,7 @@ async function directoryPath(handle: FileHandle, path: string) {
   return path;
 }
 
-async function inProject<Result>(root: string, operation: (directory: string) => Promise<Result>) {
+export async function inProject<Result>(root: string, operation: (directory: string) => Promise<Result>) {
   try {
     const path = await realpath(root);
     if (path === sep || /^\/(?:dev|sys|proc)(?:\/|$)/.test(path) || (await lstat(root)).isSymbolicLink()) {

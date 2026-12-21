@@ -426,6 +426,11 @@ Host 只持久化令牌 SHA-256 哈希，不保存明文。设备记录至少包
 | `turn/start` | owner | 是 | 开始或排队 turn |
 | `turn/steer` | owner | 是 | 给正在运行的指定 turn 追加引导文字 |
 | `turn/get` | owner | 否 | 查询 turn |
+| `turn/list` | owner | 否 | `taskHistory`：按快照分页的轮次摘要 |
+| `turn/lookup` | owner | 否 | `taskHistory`：只读查询本设备提交回执 |
+| `turn/report` | owner | 否 | `taskReports`：按会话及轮次读取证据 |
+| `task/notifications` | owner | 否 | `taskNotifications`：查询或设置已绑定设备的提醒开关 |
+| `task/resolve` | owner | 否 | `taskNotifications`：核对无授权能力的定位符 |
 | `turn/interrupt` | owner | 是 | 中断运行中 turn |
 | `turn/cancel` | owner | 是 | 取消排队 turn |
 | `approval/respond` | owner | 是 | 审批 |
@@ -729,6 +734,18 @@ ACK 仅推进本连接对应订阅的已投递游标。回放和实时事件共�
 ### 8.1.1 `turn/steer`
 
 仅在 `capabilities.turnSteering` 为 `true` 时提供。请求 `{sessionId,turnId,text,context}`，要求当前运行的准确轮次、非空纯文本（最多 16 KiB UTF-8）及 `context.idempotencyKey`。接受时返回 `{turnId,accepted:true}`，同设备同键重试不重复投递。一轮最多接收 16 条引导。收到的文字由 Pi 注入同轮上下文，在下次模型推理前处理；不会启动另一轮、修改权限或撤销已执行的工具。轮次未开始、已结束或正在停止时返回 `CONFLICT`；不属于所给会话返回 `NOT_FOUND`。若未收到确定回执，应先核对该轮，不得自动按新消息发送。
+
+### 8.1.2 任务历史、报告与提醒
+
+只有 `connection/initialize` 宣告相应能力时才使用。客户端还须核对认证 `connection/ping` 的 `hostId`、配对和本次连接。任务由 Host、会话与轮次共同定位，不用会话标题、文本、目录空闲状态推断。终态不被较早的活动事件覆盖。以下方法均需已认证 owner；任务历史是该 owner 可读的 Host 目录，回执和通知另按设备隔离。
+
+- `turn/list {limit?:1..100,cursor?:string}` → `{turns,total,retention,nextCursor?}`。默认 50，活动轮次优先，随后按结算时间倒序，保留最近 1000 项普通终态。`waiting_approval` 取当前审批状态。游标绑定请求设备、页大小与快照，单次使用、60 秒失效，最多 8 份快照。`CURSOR_EXPIRED` 需从头读，不能用未收齐或有重复轮次的分页覆盖缓存。已删除项目、会话和路径冲突的会话不可读。
+- `turn/lookup {sessionId,idempotencyKey}` → `{turn:Turn|null}`。只查询该设备同一会话最近 24 小时内写入完成的 `turn/start` 回执，不触发提交。无可靠回执返回 `null`；过期或被删除的轮次也可能返回 `NOT_FOUND`。二者均不代表没有执行。原提交是否可重试仍受 §3.1 约束。
+- `turn/report {sessionId,turnId}` → `{turn,state,evidence?}`。活动中或采集未完成为 `pending`，没有可信报告为 `unavailable`；`ready` 含 `{coverage,files,verification}`。报告不改变终态。`startedAt` 是可选执行起点，排队不计时。`progress.missingUsage:true` 表示至少一条模型响应没有有效用量；无有效用量显示未上报，有缺项显示部分统计，不能用 `sessionTokens` 替代。
+- `coverage` 为 `workspace`、`partial` 或 `unavailable`。只读比较已注册工作区根（`.git` 目录）执行前后 Git 列出的常规文件标识、大小、修改时间和模式，含未被忽略的未跟踪文件；跳过敏感、隐藏、符号链接和硬链接等路径。最多扫描 5000 个文件、返回 100 项 `{path,kind:added|modified|deleted}`。超限或受限时清单可能不完整。不扫描文件内容；原有脏文件未再变化时不计入，重新写入相同内容也可能列出。并发变动归属未确认，不是 Agent 的提交差异。
+- `verification` 含 `status`、`suites`、`passed`、`failed`、`skipped`。只识别本轮 bash 工具同一 `itemId` 的直接 Vitest JSON 调用和未截断的结构化输出，逐条核对断言、汇总、工具状态和退出码。计数按运行累计。`passed` 只代表已验证调用通过，不保证覆盖整个项目；`failed` 为有明确失败，`partial` 为跳过或只有部分证据，其他情况为 `unconfirmed`。不采信模型回复、普通命令成功或已有报告文件。
+- `task/notifications {enabled?:boolean}` → `{available,enabled}`。省略参数只读，显式布尔值修改开关，设置相同值幂等。默认关闭；管理员只能配置一台设备及受保护的 Bark 密钥文件。限该设备提交的待审批、最终成功和失败，按轮次、事件及审批 ID/版本去重；队列最多 1000 项，24 小时过期，最多尝试 5 次。每次投递前核对撤销、任务和审批有效性。外部接收与手机送达不是同一承诺。
+- `task/resolve {locator:uuid}` → `{turn,notice:{kind,sessionId,turnId,approvalId?,revision?},actionable}`。`kind` 为 `approval|completed|failed`。链接 `pi-ios://task/<设备 ID 的 SHA-256 前 24 个小写十六进制字符>/<随机 UUID>` 没有操作权限。只有未过期、仍匹配该设备的定位符才可解析；旧审批返回 `actionable:false`。进入审批需重新获取会话快照及当前版本，用户明确决定后单独调用 `approval/respond`，大参数仍需校验完整输入摘要。
 
 ### 8.2 中断与取消
 

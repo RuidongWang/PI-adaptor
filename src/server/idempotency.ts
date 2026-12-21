@@ -99,6 +99,16 @@ export class IdempotencyStore {
 
   close(): void { this.expiredKeys?.close(); this.expiredKeys = undefined; }
 
+  async lookupTurn(deviceId: string, sessionId: string, key: string): Promise<string | null> {
+    return this.writes.run(async () => {
+      const record = (await this.load()).records.find(item => item.deviceId === deviceId && item.key === key);
+      if (!record || record.method !== "turn/start" || record.state !== "done" ||
+          !(Date.parse(record.createdAt) >= Date.now() - IDEMPOTENCY_TTL_MS)) return null;
+      const turn = (record.result as { turn?: { id?: string; sessionId?: string } } | null)?.turn;
+      return turn?.sessionId === sessionId && typeof turn.id === "string" ? turn.id : null;
+    });
+  }
+
   private async fileStamp(): Promise<{ mtimeMs: number | null; size: number | null }> {
     try {
       const info = await stat(this.path);
