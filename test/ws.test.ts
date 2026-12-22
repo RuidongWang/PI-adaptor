@@ -597,7 +597,9 @@ describe("extension integration", () => {
       expect((await rpc(reconnected, 9, "connection/ping")).result.ok).toBe(true);
     } finally {
       for (const socket of sockets) socket.terminate();
-      await server.close(); await rm(fixture.root, { recursive: true, force: true });
+      await server.close();
+      await fixture.service.shutdown();
+      await rm(fixture.root, { recursive: true, force: true });
     }
   });
 });

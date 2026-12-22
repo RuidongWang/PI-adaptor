@@ -12,6 +12,7 @@ import { hostFixture, SnapshotDriver, snapshotFor } from "./fixtures/extensions/
 async function setup(driver?: SnapshotDriver) {
   const fixture = await hostFixture(driver, driver ? { enabled: true } : undefined);
   onScenarioFinished(() => rm(fixture.root, { recursive: true, force: true }));
+  onScenarioFinished(() => fixture.service.shutdown());
   return fixture;
 }
 describe("extensions API", () => {
@@ -93,6 +94,7 @@ describe("extensions API", () => {
     const now = new Date().toISOString();
     await service.extensionSnapshots.put({ id: "incomplete", hostId: service.hostId, sessionId, turnId: "old", configRevision: "old-config", revision: 1, startedAt: now, completedAt: null, phase: "loading", entries: [], diagnostics: [] });
     const restarted = new HostService(config, new DeterministicAgentDriver()); await restarted.init();
+    onScenarioFinished(() => restarted.shutdown());
     expect((await restarted.extensionSnapshots.get(sessionId)).latestAttempt).toMatchObject({ phase: "failed", configRevision: "old-config" });
     await restarted.handle("session/delete", { sessionId, confirmSessionId: sessionId }, auth);
     expect((await restarted.extensionSnapshots.get(sessionId)).latestAttempt).toBeNull();

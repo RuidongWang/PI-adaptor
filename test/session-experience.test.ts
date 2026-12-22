@@ -32,6 +32,8 @@ async function executionFixture(transport: Awaited<ReturnType<typeof scriptedPro
   const settled = async (turnId: string) => vi.waitFor(async () => {
     const { turn } = await call("turn/get", { turnId }) as { turn: TurnRecord };
     expect(turn.settledAt, `${turn.status} ${JSON.stringify(turn.budget)}: ${transport.requests()} requests`).toBeTruthy();
+    // A terminal record can be visible while the driver still holds the session.
+    expect(service["executingDrivers"].get(sessionId)).not.toBe(turnId);
     return turn;
   }, { timeout: 9000 });
   return { ...fixture, binding, call, turn, settled,
