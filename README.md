@@ -1,6 +1,6 @@
 # PI-adaptor
 
-Node 22 + TypeScript Host built on `@earendil-works/pi-coding-agent@1.10.0`.
+Node 22 + TypeScript Host built on `@earendil-works/pi-coding-agent@1.11.0`.
 PI-IOS drives this host over RACP v2 (protocol `2.0.0`). The name
 **PI-adaptor** applies everywhere: package, environment namespace, systemd unit
 and release artifacts.

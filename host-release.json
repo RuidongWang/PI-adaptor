@@ -21,12 +21,12 @@
     "linux-x64": {
       "bundleDirectory": "pi-adaptor-0.1.7-linux-x64",
       "file": "pi-adaptor-0.1.7-linux-x64.tar.gz",
-      "sha256": "0eab73b3f72ce733b133f8f95d1774217a8062441db4a8a4388bca0d86d7dd79"
+      "sha256": "aafc408fe57d699e671a85b9c89175f7ecc325ee92633683befe5dbbb1c465be"
     },
     "linux-arm64": {
       "bundleDirectory": "pi-adaptor-0.1.7-linux-arm64",
       "file": "pi-adaptor-0.1.7-linux-arm64.tar.gz",
-      "sha256": "2f09f260340093644764f121ec1fde24f579fc066206a0e263e36e2deeae285e"
+      "sha256": "2a0e8ec57e326c340bbe1dce296413323fe590d3037d4c2eaff82b40c9f98274"
     }
   }
 }
