@@ -753,7 +753,8 @@
     { "jsonrpc": "2.0", "id": 109, "method": "turn/lookup", "params": { "sessionId": "s", "idempotencyKey": "example" } },
     { "jsonrpc": "2.0", "id": 110, "method": "turn/report", "params": { "sessionId": "s", "turnId": "t" } },
     { "jsonrpc": "2.0", "id": 111, "method": "task/notifications", "params": { "enabled": false } },
-    { "jsonrpc": "2.0", "id": 112, "method": "task/resolve", "params": { "locator": "21cc5866-868a-4b4b-88a5-1e1fd1142de7" } }
+    { "jsonrpc": "2.0", "id": 112, "method": "task/resolve", "params": { "locator": "21cc5866-868a-4b4b-88a5-1e1fd1142de7" } },
+    { "jsonrpc": "2.0", "id": 113, "method": "usage/tokens", "params": {} }
   ],
   "responses": [
     {
@@ -1743,7 +1744,12 @@
       "turn": { "id": "t", "sessionId": "s", "status": "waiting_approval", "createdAt": "2026-12-17T09:15:00Z", "settledAt": null, "settledReason": null },
       "notice": { "kind": "approval", "turnId": "t", "sessionId": "s", "approvalId": "approval", "revision": 1 }, "actionable": true
     }
-    }
+    },
+    { "jsonrpc": "2.0", "id": 113, "result": {
+      "epoch": "3a5f7c71-b92a-496b-8562-49bd03fd3516", "after": 0, "hasMore": false,
+      "entries": [{ "digest": "cba06b5736faf67e54b07b561eae94395e774c517a7d910a54369e1263ccfbd4", "settledAt": "2026-12-17T09:15:10Z",
+        "partial": false, "tokens": { "input": 17, "output": 5, "cacheRead": 3, "cacheWrite": 0, "total": 25 } }]
+    } }
   ],
   "notifications": [
     {

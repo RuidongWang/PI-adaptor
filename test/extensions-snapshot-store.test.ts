@@ -1,15 +1,17 @@
-import { mkdtemp, readFile, writeFile, stat, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { readFile, writeFile, stat } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
-import { checkScenarios, onScenarioFinished } from "./fixtures/scenarios.js";
+import { checkScenarios, makeTempDirectory } from "./fixtures/scenarios.js";
 import { ExtensionSnapshotStore } from "../src/extensions/snapshot-store.js";
 import { diagnostic, type ExtensionSnapshot } from "../src/extensions/types.js";
 function snapshot(id = "a", revision = 1, phase: ExtensionSnapshot["phase"] = "loading"): ExtensionSnapshot { return { id, hostId: "host", sessionId: "session", turnId: id, configRevision: "config", revision, startedAt: new Date().toISOString(), completedAt: phase === "loading" ? null : new Date().toISOString(), phase, entries: [], diagnostics: [] }; }
-async function setup() { const root = await mkdtemp(join(tmpdir(), "pi-extension-snapshots-")); onScenarioFinished(() => rm(root, { recursive: true, force: true })); return new ExtensionSnapshotStore(root); }
+
+async function setup() {
+  return new ExtensionSnapshotStore(await makeTempDirectory("pi-extension-snapshots-"));
+}
+
 describe("extensions snapshot store", () => {
-  it("persists the latest two attempts and recovers interrupted or orphaned snapshots", async () => {
-    await checkScenarios(revisionAndRetention, restartAndOrphans);
+  it("retains the latest two attempts and isolates orphaned, interrupted and corrupt snapshots", async () => {
+    await checkScenarios(revisionAndRetention, restartAndOrphans, corruptSidecars, partialRecovery);
   });
 
   async function revisionAndRetention() {
@@ -30,10 +32,6 @@ describe("extensions snapshot store", () => {
     expect(latest.completedAt).not.toBeNull(); expect((await store.get("deleted")).latestAttempt).toBeNull();
     await store.delete("session"); expect((await store.get("session")).latestAttempt).toBeNull();
   }
-
-  it("rejects corrupt sidecars without losing healthy sessions", async () => {
-    await checkScenarios(corruptSidecars, partialRecovery);
-  });
 
   async function corruptSidecars() {
     const store = await setup(); await store.put(snapshot());

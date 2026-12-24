@@ -8,7 +8,8 @@ type FixtureGroups = {
   responses: unknown[];
   notifications: unknown[];
   errors: unknown[];
-  events: unknown[];
+  extensionScenarios: unknown[];
+  events: Array<{ params: { event: { kind: string; payload: Record<string, unknown> } } }>;
   invalid: unknown[];
 };
 
@@ -107,41 +108,36 @@ describe("pi-adaptor contract", () => {
 
     // Pair each request with the response in the same slot, then require the result to be
     // the one defined for that method (the generic successResponse accepts any result type).
+    const validators = new Map<string, ReturnType<typeof compileResponseForMethod>>();
     for (const [index, entry] of entries.entries()) {
       const method = entry.properties.method.const;
       const resultDefinition = resultDefinitionFor(entry);
       expect.soft(schema.$defs[resultDefinition], `${method} 缺少 ${resultDefinition}`).toBeDefined();
       const validateResponse = compileResponseForMethod(schema, resultDefinition);
+      validators.set(resultDefinition, validateResponse);
       const response = golden.responses[index];
       expect.soft(
         validateResponse(response),
         `${method} 的 response[${index}] 不是该方法的 result：${JSON.stringify(validateResponse.errors)}`
       ).toBe(true);
     }
-  });
-});
 
-describe("extensions frozen contract", () => {
-  it("validates extensions results and requires the exact snapshot envelope", async () => {
-    const schema = JSON.parse(await readFile(fileURLToPath(schemaURL), "utf8")) as Schema;
-    const golden = JSON.parse(await readFile(fileURLToPath(goldenURL), "utf8")) as {
-      extensionScenarios: unknown[];
-      events: Array<{ params: { event: { kind: string; payload: Record<string, unknown> } } }>;
-    };
     expect.soft(golden.extensionScenarios).toHaveLength(3);
     for (const [index, fixture] of golden.extensionScenarios.entries()) {
-      const validate = compileResponseForMethod(schema, index === 0 ? "result_extensionList" : "result_sessionExtensions");
-      expect.soft(validate(fixture), JSON.stringify(validate.errors)).toBe(true);
+      const definition = index === 0 ? "result_extensionList" : "result_sessionExtensions";
+      const check = validators.get(definition);
+      if (!check) throw new Error("Missing validator for " + definition);
+      expect.soft(check(fixture), JSON.stringify(check.errors)).toBe(true);
     }
 
     const fixture = golden.events.find(value => value.params.event.kind === "session.extensions.updated")!.params.event;
-    const ajv = new Ajv2020({ strict: true, allErrors: true }); addFormats(ajv);
-    const validate = ajv.compile({ $schema: schema.$schema, $defs: schema.$defs, $ref: "#/$defs/extensionEvent" });
-    expect.soft(validate(fixture)).toBe(true);
-    expect.soft(validate({ ...fixture, payload: { snapshot: fixture.payload } })).toBe(false);
+    const validateEvent = ajv.compile({ $schema: schema.$schema, $defs: schema.$defs, $ref: "#/$defs/extensionEvent" });
+    expect.soft(validateEvent(fixture)).toBe(true);
+    expect.soft(validateEvent({ ...fixture, payload: { snapshot: fixture.payload } })).toBe(false);
     for (const field of Object.keys(fixture.payload)) {
-      const payload = { ...fixture.payload }; delete payload[field];
-      expect.soft(validate({ ...fixture, payload }), `missing ${field}`).toBe(false);
+      const payload = { ...fixture.payload };
+      delete payload[field];
+      expect.soft(validateEvent({ ...fixture, payload }), `missing ${field}`).toBe(false);
     }
   });
 });

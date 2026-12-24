@@ -17,22 +17,16 @@ async function setup(driver?: SnapshotDriver) {
 }
 describe("extensions API", () => {
   it("enforces authenticated read-only extension queries and sanitized errors", async () => {
-    await checkScenarios(authenticatedReads, malformedQueries, missingAndCorruptHistory);
-  });
-
-  async function authenticatedReads() {
     const { service, auth, sessionId } = await setup();
-    expect((await service.initialize({ protocolVersion: "2.0.0" })).capabilities).toMatchObject({ extensionInventory: true, sessionExtensions: true, extensionManagement: false, extensionUI: false });
-    await expect(service.initialize({ protocolVersion: "1.0" })).rejects.toMatchObject({ code: "PROTOCOL_MISMATCH" });
-    await expect(service.handle("extension/list", {}, null)).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    expect.soft((await service.initialize({ protocolVersion: "2.0.0" })).capabilities).toMatchObject({ extensionInventory: true, sessionExtensions: true, extensionManagement: false, extensionUI: false });
+    await expect.soft(service.initialize({ protocolVersion: "1.0" })).rejects.toMatchObject({ code: "PROTOCOL_MISMATCH" });
+    await expect.soft(service.handle("extension/list", {}, null)).rejects.toMatchObject({ code: "UNAUTHORIZED" });
     const before = await service.meta.getSession(sessionId), cursor = service.journal.currentCursor();
-    expect(await service.handle("extension/list", {}, auth)).toMatchObject({ userLoadingEnabled: false, entries: [] });
-    expect(await service.handle("session/extensions", { sessionId }, auth)).toMatchObject({ runningTurnId: null, latestAttempt: null, previousCompleted: null });
-    expect(await service.meta.getSession(sessionId)).toEqual(before); expect(service.journal.currentCursor()).toEqual(cursor);
-  }
+    expect.soft(await service.handle("extension/list", {}, auth)).toMatchObject({ userLoadingEnabled: false, entries: [] });
+    expect.soft(await service.handle("session/extensions", { sessionId }, auth)).toMatchObject({ runningTurnId: null, latestAttempt: null, previousCompleted: null });
+    expect.soft(await service.meta.getSession(sessionId)).toEqual(before);
+    expect.soft(service.journal.currentCursor()).toEqual(cursor);
 
-  async function malformedQueries() {
-    const { service, auth } = await setup();
     for (const [method, params] of [
       ["extension/list", { cwd: "/tmp" }],
       ["session/extensions", {}],
@@ -42,14 +36,13 @@ describe("extensions API", () => {
       await expect.soft(service.handle(method, params, auth), `${method} ${JSON.stringify(params)}`)
         .rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
     }
-  }
 
-  async function missingAndCorruptHistory() {
-    const { service, auth, sessionId } = await setup();
-    await expect(service.handle("session/extensions", { sessionId: "absent" }, auth)).rejects.toMatchObject({ code: "NOT_FOUND" });
+    await expect.soft(service.handle("session/extensions", { sessionId: "absent" }, auth)).rejects.toMatchObject({ code: "NOT_FOUND" });
     await writeFile(service.extensionSnapshots.path(sessionId), "{apiKey=supersecret");
-    await expect(service.handle("session/extensions", { sessionId }, auth)).rejects.toMatchObject({ code: "INTERNAL", message: "Extension snapshot is unreadable or corrupt." });
-  }
+    await expect.soft(service.handle("session/extensions", { sessionId }, auth)).rejects.toMatchObject({ code: "INTERNAL", message: "Extension snapshot is unreadable or corrupt." });
+    expect.soft(await service.meta.getSession(sessionId)).toEqual(before);
+    expect.soft(service.journal.currentCursor()).toEqual(cursor);
+  });
 
   it("serializes round snapshots and ignores callbacks after cleanup", async () => {
     await checkScenarios(snapshotOrdering, queuedRoundCleanup);
@@ -257,7 +250,7 @@ describe("extensions API", () => {
 });
 
 describe("host committed results", () => {
-  it("returns snapshots for project edits and replays each session rename with its original revision", async () => {
+  it("preserves project and session revisions in replay and accepts only valid journal cursors", async () => {
     const { service, auth, config, sessionId, projectId } = await setup();
     const firstParams = { projectId, label: "Alpha", context: { requestId: "first", idempotencyKey: "first" } };
     const firstProject = await service.handle("project/update", firstParams, auth) as { project: { label: string } };
@@ -281,13 +274,10 @@ describe("host committed results", () => {
     const reopened = new EventJournal(config.dataDir);
     await reopened.load();
     expect(reopened.replay("host", undefined, { ...after, epoch: reopened.epoch })).toEqual(replay);
-  });
 
-  it("rejects a future subscription cursor and accepts the current journal head", async () => {
-    const { service, auth } = await setup();
     const current = service.journal.currentCursor();
     for (const sequence of [current.sequence + 1, -1, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
-      await expect(service.handle("events/subscribe", { scope: "host", after: { ...current, sequence } }, auth))
+      await expect.soft(service.handle("events/subscribe", { scope: "host", after: { ...current, sequence } }, auth), String(sequence))
         .rejects.toMatchObject({ code: "CURSOR_EXPIRED" });
     }
     await expect(service.handle("events/subscribe", { scope: "host", after: current }, auth))

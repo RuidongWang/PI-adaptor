@@ -1,8 +1,8 @@
-import { mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
+import { readFile, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { checkScenarios } from "./fixtures/scenarios.js";
+import { checkScenarios, makeTempDirectory } from "./fixtures/scenarios.js";
 import { ProviderStore } from "../src/providers/store.js";
 import { applyProviderSeed, loadProviderSeed, parseProviderSeed } from "../src/providers/seed.js";
 
@@ -49,7 +49,7 @@ describe("provider seed", () => {
   }
 
   async function idempotentSeed() {
-    const root = await mkdtemp(join(tmpdir(), "pi-adaptor-seed-"));
+    const root = await makeTempDirectory("pi-adaptor-seed-");
     const store = new ProviderStore(root, { allowPrivateHosts: true });
 
     const first = await applyProviderSeed(store, parseProviderSeed({ providers: [ENTRY] }));
@@ -79,7 +79,7 @@ describe("provider seed", () => {
     await expect(loadProviderSeed(join(tmpdir(), "pi-adaptor-seed-does-not-exist.json"))).rejects.toThrow(
       /not readable/
     );
-    const root = await mkdtemp(join(tmpdir(), "pi-adaptor-seed-bad-"));
+    const root = await makeTempDirectory("pi-adaptor-seed-bad-");
     const path = join(root, "bad.json");
     await writeFile(path, "{ not json", "utf8");
     await expect(loadProviderSeed(path)).rejects.toThrow(/not valid JSON/);

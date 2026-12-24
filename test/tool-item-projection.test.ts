@@ -1,6 +1,4 @@
-import { mkdir, mkdtemp } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { onScenarioFinished } from "./fixtures/scenarios.js";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
 import {
@@ -8,7 +6,7 @@ import {
   ToolOutputDeltaTracker,
   textFromToolResult
 } from "../src/agent/driver.js";
-import { ensureHostDirectories, parseHostConfig } from "../src/config.js";
+import { pairOwner, projectFixture } from "./fixtures/host.js";
 import { HostService } from "../src/server/host-service.js";
 
 /// 契约 §7.2：`tool.updated` 的 `delta` 必须是**文本**。Pi 的
@@ -48,20 +46,8 @@ describe("tool output delta synthesis", () => {
   });
 });
 
-async function setupWithHistory(): Promise<{
-  service: HostService;
-  auth: { device: { deviceId: string; label: string; role: "owner"; tokenHash: string; createdAt: string; lastUsedAt: string; revokedAt: null } };
-  sessionId: string;
-}> {
-  const root = await mkdtemp(join(tmpdir(), "pi-adaptor-tool-item-"));
-  const project = join(root, "project");
-  await mkdir(project, { recursive: true });
-  const config = parseHostConfig(
-    ["--data-dir", join(root, "data"), "--agent-dir", join(root, "agent"), "--port", "0"],
-    {},
-    root
-  );
-  await ensureHostDirectories(config);
+async function setupWithHistory() {
+  const { project, config } = await projectFixture("pi-adaptor-tool-item-");
   // 真实 pi 历史：工具结果是 `role: "toolResult"` 的消息条目，带 `toolName` / `isError`。
   const sessionId = "sess_tool_fixture";
   const manager = SessionManager.create(project, config.sessionRoots[0]!, { id: sessionId });
@@ -76,20 +62,9 @@ async function setupWithHistory(): Promise<{
   } as never);
 
   const service = new HostService(config, new DeterministicAgentDriver());
+  onScenarioFinished(() => service.shutdown());
   await service.init();
-  const pairing = await service.createPairingToken();
-  const paired = await service.pair({ deviceLabel: "test" }, pairing.token);
-  const auth = {
-    device: {
-      deviceId: paired.deviceId,
-      label: "test",
-      role: "owner" as const,
-      tokenHash: "test-hash",
-      createdAt: new Date().toISOString(),
-      lastUsedAt: new Date().toISOString(),
-      revokedAt: null
-    }
-  };
+  const auth = await pairOwner(service);
   // 扫描原生会话目录，让该会话进入 meta（attach 前必须先被发现）。
   await service.handle("session/list", {}, auth);
   return { service, auth, sessionId };

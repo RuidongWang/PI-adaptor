@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
-import { appendFile, chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, utimes, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { appendFile, chmod, mkdir, readFile, readdir, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { checkScenarios, onScenarioFinished, variants } from "./fixtures/scenarios.js";
+import { checkScenarios, makeTempDirectory, onScenarioFinished, persistedText, variants } from "./fixtures/scenarios.js";
 import type { AgentDriver, AgentTurnHandle, AgentTurnRequest } from "../src/agent/driver.js";
 import { DeterministicAgentDriver } from "../src/agent/driver.js";
-import { ensureHostDirectories, parseHostConfig } from "../src/config.js";
+import { parseHostConfig } from "../src/config.js";
+import { pairOwner, projectFixture } from "./fixtures/host.js";
 import { HostService } from "../src/server/host-service.js";
 import type { TurnStore } from "../src/server/turn-store.js";
 import { EventJournal, type HostEvent } from "../src/events/journal.js";
@@ -107,22 +107,6 @@ async function uploadPng(service: HostService, auth: AuthContext, sessionId: str
 }
 
 /** Concatenate every regular file under `dir` so a test can prove a value never landed. */
-async function persistedText(dir: string): Promise<string> {
-  let output = "";
-  for (const entry of await readdir(dir, { withFileTypes: true })) {
-    const child = join(dir, entry.name);
-    if (entry.isDirectory()) output += await persistedText(child);
-    else if (entry.isFile()) output += await readFile(child, "utf8");
-  }
-  return output;
-}
-
-async function makeTempDirectory(prefix: string): Promise<string> {
-  const root = await mkdtemp(join(tmpdir(), prefix));
-  onScenarioFinished(() => rm(root, { recursive: true, force: true }));
-  return root;
-}
-
 it("applies the endpoint policy in test-named data directories and to resolved connection addresses", async () => {
   const root = await makeTempDirectory("pi-adaptor-test-policy-");
   const config = parseHostConfig(["--home", root], {}, root);
@@ -150,30 +134,10 @@ async function setup(
   driver: AgentDriver,
   options: { provider?: "api_key" | "none" } = {}
 ) {
-  const root = await makeTempDirectory("pi-adaptor-hardening-");
-  const project = join(root, "project");
-  await mkdir(project, { recursive: true });
-  const config = parseHostConfig(
-    ["--data-dir", join(root, "data"), "--agent-dir", join(root, "agent"), "--port", "0"],
-    {},
-    root
-  );
-  await ensureHostDirectories(config);
+  const { root, project, config } = await projectFixture("pi-adaptor-hardening-");
   const service = makeService(config, driver);
   await service.init();
-  const pairing = await service.createPairingToken();
-  const paired = await service.pair({ deviceLabel: "test" }, pairing.token);
-  const auth: AuthContext = {
-    device: {
-      deviceId: paired.deviceId,
-      label: "test",
-      role: "owner",
-      tokenHash: "test-hash",
-      createdAt: new Date().toISOString(),
-      lastUsedAt: new Date().toISOString(),
-      revokedAt: null
-    }
-  };
+  const auth = await pairOwner(service);
   const projectRecord = await service.meta.registerProject(project, "project");
   const providerId = options.provider
     ? await createTestProvider(service, auth, options.provider, `mock-${options.provider}`)
@@ -1763,8 +1727,9 @@ describe("queued turn snapshot", () => {
       attachmentCount: 1
     });
     // The transient key lives in memory only.
-    expect(await persistedText(config.dataDir)).not.toContain(TEST_TRANSIENT_KEY);
-    expect(await persistedText(config.dataDir)).not.toContain("queue-one");
+    const persisted = await persistedText(config.dataDir);
+    expect(persisted).not.toContain(TEST_TRANSIENT_KEY);
+    expect(persisted).not.toContain("queue-one");
 
     await service.handle("turn/cancel", { turnId: queued.turn.id }, auth);
     const after = (await service.handle("session/attach", { sessionId }, auth)) as {

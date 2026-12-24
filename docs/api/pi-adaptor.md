@@ -431,6 +431,7 @@ Host 只持久化令牌 SHA-256 哈希，不保存明文。设备记录至少包
 | `turn/report` | owner | 否 | `taskReports`：按会话及轮次读取证据 |
 | `task/notifications` | owner | 否 | `taskNotifications`：查询或设置已绑定设备的提醒开关 |
 | `task/resolve` | owner | 否 | `taskNotifications`：核对无授权能力的定位符 |
+| `usage/tokens` | owner | 否 | `tokenUsage`：按结算顺序增量同步本机模型用量 |
 | `turn/interrupt` | owner | 是 | 中断运行中 turn |
 | `turn/cancel` | owner | 是 | 取消排队 turn |
 | `approval/respond` | owner | 是 | 审批 |
@@ -739,6 +740,7 @@ ACK 仅推进本连接对应订阅的已投递游标。回放和实时事件共�
 
 只有 `connection/initialize` 宣告相应能力时才使用。客户端还须核对认证 `connection/ping` 的 `hostId`、配对和本次连接。任务由 Host、会话与轮次共同定位，不用会话标题、文本、目录空闲状态推断。终态不被较早的活动事件覆盖。以下方法均需已认证 owner；任务历史是该 owner 可读的 Host 目录，回执和通知另按设备隔离。
 
+- `usage/tokens {epoch?,after?}` → `{epoch,after,entries,hasMore}`。首次传空对象。每页至多 250 条，保存后以响应的 epoch 和 after 加条数继续。账本变更或游标超出范围时从 0 重放。每条仅含轮次 ID 原始 UTF-8 的 SHA-256 小写十六进制摘要、结算时间、部分上报标记和可选的本轮 Token 数。按服务器和摘要去重，缺少 tokens 代表未上报。独立保存，删除会话、项目或清理任务历史后仍保留用量。
 - `turn/list {limit?:1..100,cursor?:string}` → `{turns,total,retention,nextCursor?}`。默认 50，活动轮次优先，随后按结算时间倒序，保留最近 1000 项普通终态。`waiting_approval` 取当前审批状态。游标绑定请求设备、页大小与快照，单次使用、60 秒失效，最多 8 份快照。`CURSOR_EXPIRED` 需从头读，不能用未收齐或有重复轮次的分页覆盖缓存。已删除项目、会话和路径冲突的会话不可读。
 - `turn/lookup {sessionId,idempotencyKey}` → `{turn:Turn|null}`。只查询该设备同一会话最近 24 小时内写入完成的 `turn/start` 回执，不触发提交。无可靠回执返回 `null`；过期或被删除的轮次也可能返回 `NOT_FOUND`。二者均不代表没有执行。原提交是否可重试仍受 §3.1 约束。
 - `turn/report {sessionId,turnId}` → `{turn,state,evidence?}`。活动中或采集未完成为 `pending`，没有可信报告为 `unavailable`；`ready` 含 `{coverage,files,verification}`。报告不改变终态。`startedAt` 是可选执行起点，排队不计时。`progress.missingUsage:true` 表示至少一条模型响应没有有效用量；无有效用量显示未上报，有缺项显示部分统计，不能用 `sessionTokens` 替代。

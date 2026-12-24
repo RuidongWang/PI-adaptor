@@ -1,16 +1,16 @@
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { appendFile, chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer as createTcpServer } from "node:net";
 import { connect as tlsConnect } from "node:tls";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { request as httpsRequest } from "node:https";
 import { promisify } from "node:util";
 import WebSocket from "ws";
 import { describe, expect, it, vi } from "vitest";
-import { checkScenarios, onScenarioFinished } from "./fixtures/scenarios.js";
+import { closeSocket, connect, rpc, type Frame } from "./fixtures/websocket.js";
+import { checkScenarios, makeTempDirectory, onScenarioFinished } from "./fixtures/scenarios.js";
 import { DeterministicAgentDriver } from "../src/agent/driver.js";
 import { ensureHostDirectories, parseHostConfig, type HostConfig } from "../src/config.js";
 import { loadDirectTlsIdentity } from "../src/security/direct-tls.js";
@@ -23,7 +23,6 @@ const DIRECT_PATH = "/v1/racp/ws";
 const V1 = "pi-racp.v1.jsonrpc";
 const V2 = "pi-racp.v2.jsonrpc";
 
-type Frame = { id?: number; result?: any; error?: any; method?: string; params?: any };
 type TlsFixture = { root: string; certificateFile: string; privateKeyFile: string; certificatePem: string };
 type DirectFixture = TlsFixture & {
   config: HostConfig;
@@ -34,12 +33,6 @@ type DirectFixture = TlsFixture & {
   server: RunningDirectServer;
   url: string;
 };
-
-async function makeTempDirectory(prefix: string): Promise<string> {
-  const root = await mkdtemp(join(tmpdir(), prefix));
-  onScenarioFinished(() => rm(root, { recursive: true, force: true }));
-  return root;
-}
 
 async function freePort(): Promise<number> {
   const server = createTcpServer();
@@ -139,42 +132,6 @@ function connectDirect(
     });
     socket.once("open", () => resolve(socket));
     socket.once("error", reject);
-  });
-}
-
-function closeSocket(socket: WebSocket): Promise<void> {
-  if (socket.readyState === WebSocket.CLOSED) return Promise.resolve();
-  return new Promise((resolve) => {
-    socket.once("close", () => resolve());
-    socket.close();
-  });
-}
-
-function rpc(socket: WebSocket, id: number, method: string, params: unknown = {}): Promise<Frame> {
-  return new Promise((resolve, reject) => {
-    const onMessage = (raw: WebSocket.RawData) => {
-      const frame = JSON.parse(raw.toString()) as Frame;
-      if (frame.id !== id) return;
-      cleanup();
-      resolve(frame);
-    };
-    const onError = (error: Error) => {
-      cleanup();
-      reject(error);
-    };
-    const onClose = () => {
-      cleanup();
-      reject(new Error(`socket closed before response ${id}`));
-    };
-    const cleanup = () => {
-      socket.off("message", onMessage);
-      socket.off("error", onError);
-      socket.off("close", onClose);
-    };
-    socket.on("message", onMessage);
-    socket.once("error", onError);
-    socket.once("close", onClose);
-    socket.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
   });
 }
 
@@ -645,11 +602,7 @@ describe("direct admission, frames, and shared revocation", () => {
     const loopback = await startWebSocketServer(fixture.service, 0, fixture.registry);
     onScenarioFinished(() => loopback.close());
     const loopUrl = `ws://127.0.0.1:${loopback.port}${DIRECT_PATH}`;
-    const loop = await new Promise<WebSocket>((resolve, reject) => {
-      const socket = new WebSocket(loopUrl, { headers: { Authorization: `Bearer ${fixture.device.deviceToken}` } });
-      socket.once("open", () => resolve(socket));
-      socket.once("error", reject);
-    });
+    const loop = await connect(loopUrl, fixture.device.deviceToken);
     const direct = await connectDirect(fixture);
     await initializeDirect(direct, 20);
     await rpc(loop, 1, "events/subscribe", { scope: "host" });
@@ -670,11 +623,7 @@ describe("direct admission, frames, and shared revocation", () => {
     expect((fixture.service as any).subscriptions.size).toBe(0);
     expect((await upgradeError(fixture)).status).toBe(401);
 
-    const rejected = await new Promise<WebSocket>((resolve, reject) => {
-      const socket = new WebSocket(loopUrl, { headers: { Authorization: `Bearer ${fixture.device.deviceToken}` } });
-      socket.once("open", () => resolve(socket));
-      socket.once("error", reject);
-    });
+    const rejected = await connect(loopUrl, fixture.device.deviceToken);
     expect((await rpc(rejected, 4, "project/list")).error.data.code).toBe("UNAUTHORIZED");
     await closeSocket(rejected);
   });
@@ -781,13 +730,7 @@ describe("direct handshake and credential lifecycle", () => {
     await rpc(oldDirect, 2, "events/subscribe", { scope: "host" });
     const loopback = await startWebSocketServer(fixture.service, 0, fixture.registry);
     onScenarioFinished(() => loopback.close());
-    const oldLoop = await new Promise<WebSocket>((resolve, reject) => {
-      const socket = new WebSocket(`ws://127.0.0.1:${loopback.port}${DIRECT_PATH}`, {
-        headers: { Authorization: `Bearer ${fixture.device.deviceToken}` }
-      });
-      socket.once("open", () => resolve(socket));
-      socket.once("error", reject);
-    });
+    const oldLoop = await connect(`ws://127.0.0.1:${loopback.port}${DIRECT_PATH}`, fixture.device.deviceToken);
     await rpc(oldLoop, 3, "events/subscribe", { scope: "host" });
     const rotated = await fixture.service.tokens.rotate(fixture.device.deviceId);
     const newDirect = await connectDirect(fixture, V2, rotated.deviceToken);
@@ -852,19 +795,11 @@ describe("main direct lifecycle and bootstrap trust", () => {
     const ready = payload(host.lines, "PI_HOST_READY ");
     const pairing = payload(host.lines, "PI_HOST_PAIRING_TOKEN ");
     const url = `ws://127.0.0.1:${ready.port}${DIRECT_PATH}`;
-    const pairingSocket = await new Promise<WebSocket>((resolve, reject) => {
-      const socket = new WebSocket(url, { headers: { Authorization: `Bearer ${pairing.token}` } });
-      socket.once("open", () => resolve(socket));
-      socket.once("error", reject);
-    });
+    const pairingSocket = await connect(url, pairing.token);
     const paired = await rpc(pairingSocket, 1, "connection/pair", { deviceLabel: "loopback-rescue" });
     expect(paired.result.deviceToken).toMatch(/^pdt2\./);
     await closeSocket(pairingSocket);
-    const socket = await new Promise<WebSocket>((resolve, reject) => {
-      const candidate = new WebSocket(url, { headers: { Authorization: `Bearer ${paired.result.deviceToken}` } });
-      candidate.once("open", () => resolve(candidate));
-      candidate.once("error", reject);
-    });
+    const socket = await connect(url, paired.result.deviceToken);
     const ping = await rpc(socket, 2, "connection/ping");
     expect(ping.result).toMatchObject({ ok: true, pong: true, hostId: ready.hostId });
     await closeSocket(socket);

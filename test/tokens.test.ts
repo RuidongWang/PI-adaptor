@@ -1,21 +1,19 @@
 import { createHash } from "node:crypto";
-import { chmod, mkdtemp, readFile, rm, stat } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { chmod, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { checkScenarios, onScenarioFinished } from "./fixtures/scenarios.js";
+import { checkScenarios, makeTempDirectory } from "./fixtures/scenarios.js";
 import { HostError } from "../src/errors.js";
 import { TokenStore } from "../src/security/tokens.js";
 
 async function makeStore() {
-  const root = await mkdtemp(join(tmpdir(), "pi-adaptor-tokens-"));
-  onScenarioFinished(() => rm(root, { recursive: true, force: true }));
+  const root = await makeTempDirectory("pi-adaptor-tokens-");
   return { root, store: new TokenStore(root) };
 }
 
 describe("token store", () => {
-  it("isolates device authentication and serializes pairing and revocation without read-side writes", async () => {
-    await checkScenarios(readOnlyAuthentication, concurrentPairAndRevoke, independentStores);
+  it("scopes device authentication and enforces single-use pairing, expiry, storage and revocation", async () => {
+    await checkScenarios(pairOnce, expiryAndRevocation, readOnlyAuthentication, concurrentPairAndRevoke, independentStores);
   });
 
   async function readOnlyAuthentication() {
@@ -59,10 +57,6 @@ describe("token store", () => {
     await expect(second.authenticate(firstDevice.deviceToken)).rejects.toMatchObject({ code: "UNAUTHORIZED" });
   }
 
-  it("accepts only live single-use pairing tokens and stores token hashes", async () => {
-    await checkScenarios(pairOnce, expiryAndRevocation);
-  });
-
   async function pairOnce() {
     const { root, store } = await makeStore();
     const pairing = await store.createPairingToken(600, new Date("2026-01-01T00:00:00Z"));
@@ -105,11 +99,16 @@ describe("token store", () => {
     await checkScenarios(rotationOverlap, unconfirmedRotation);
   });
 
-  async function rotationOverlap() {
-    const { store } = await makeStore();
+  async function pendingRotation() {
+    const { root, store } = await makeStore();
     const pairing = await store.createPairingToken(60, new Date("2026-01-01T00:00:00Z"));
     const paired = await store.pair(pairing.token, "iPhone", new Date("2026-01-01T00:00:10Z"));
     const rotated = await store.rotate(paired.deviceId, new Date("2026-01-01T00:01:00Z"));
+    return { root, store, paired, rotated };
+  }
+
+  async function rotationOverlap() {
+    const { store, paired, rotated } = await pendingRotation();
     await expect(
       store.confirmRotation(paired.deviceId, "not-the-rotation-id")
     ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
@@ -126,10 +125,7 @@ describe("token store", () => {
   }
 
   async function unconfirmedRotation() {
-    const { root, store } = await makeStore();
-    const pairing = await store.createPairingToken(60, new Date("2026-01-01T00:00:00Z"));
-    const paired = await store.pair(pairing.token, "iPhone", new Date("2026-01-01T00:00:10Z"));
-    const rotated = await store.rotate(paired.deviceId, new Date("2026-01-01T00:01:00Z"));
+    const { root, paired, rotated } = await pendingRotation();
 
     // Simulate a restart: a fresh store over the same data recovers the pending
     // rotation and restores the pre-rotation token as the active one.

@@ -1,11 +1,17 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { checkScenarios, onScenarioFinished } from "./fixtures/scenarios.js";
+import { checkScenarios, makeTempDirectory } from "./fixtures/scenarios.js";
 import { BlobStore, MAX_IMAGE_BYTES } from "../src/media/blob-store.js";
 import { JsonCommitUncertainError } from "../src/util/json-file.js";
+
+async function blobFixture(prefix = "pi-adaptor-media-") {
+  const root = await makeTempDirectory(prefix);
+  const store = new BlobStore(root);
+  await store.init();
+  return { root, store };
+}
 
 describe("blob store", () => {
   it("repairs imported bytes and retries completion without losing staged or committed data", async () => {
@@ -13,10 +19,7 @@ describe("blob store", () => {
   });
 
   async function reimportCorruptBlob() {
-    const root = await mkdtemp(join(tmpdir(), "pi-media-repair-"));
-    onScenarioFinished(() => rm(root, { recursive: true, force: true }));
-    const store = new BlobStore(root);
-    await store.init();
+    const { root, store } = await blobFixture("pi-media-repair-");
     const bytes = Buffer.from("original");
     const input = { sessionId: "s", dataBase64: bytes.toString("base64"), mimeType: "image/png", fileName: "x.png", kind: "output" as const };
     const first = await store.importImageBase64(input);
@@ -29,10 +32,7 @@ describe("blob store", () => {
   }
 
   async function retryCompletion() {
-    const root = await mkdtemp(join(tmpdir(), "pi-adaptor-media-commit-"));
-    onScenarioFinished(() => rm(root, { recursive: true, force: true }));
-    const store = new BlobStore(root);
-    await store.init();
+    const { root, store } = await blobFixture("pi-adaptor-media-commit-");
     const bytes = Buffer.from("fixture image");
     const hash = createHash("sha256").update(bytes).digest("hex");
     const created = await store.create({ sessionId: "s1", fileName: "a.png", mimeType: "image/png", byteLength: bytes.length, sha256: hash });
@@ -60,17 +60,14 @@ describe("blob store", () => {
   });
 
   async function concurrentRegistrations() {
-    const store = new BlobStore(await mkdtemp(join(tmpdir(), "pi-adaptor-media-race-")));
-    await store.init();
+    const { store } = await blobFixture("pi-adaptor-media-race-");
     const inputs = Array.from({ length: 4 }, (_, i) => store.create({ sessionId: "s", fileName: `${i}.png`, mimeType: "image/png", byteLength: 1, sha256: "0".repeat(64) }));
     const records = await Promise.all(inputs);
     await Promise.all(records.map((record) => store.appendChunk(record.id, 0, "YQ==")));
   }
 
   async function imageLifecycle() {
-    const root = await mkdtemp(join(tmpdir(), "pi-adaptor-media-"));
-    const store = new BlobStore(root);
-    await store.init();
+    const { store } = await blobFixture();
     const bytes = Buffer.from([0xff, 0xd8, 0xff, 0x01, 0x02, 0x03]);
     const hash = createHash("sha256").update(bytes).digest("hex");
     const created = await store.create({
@@ -93,33 +90,14 @@ describe("blob store", () => {
   }
 
   async function sharedImages() {
-    const root = await mkdtemp(join(tmpdir(), "pi-adaptor-media-"));
-    const store = new BlobStore(root);
-    await store.init();
+    const { store } = await blobFixture();
     const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x01, 0x02]);
     const encoded = bytes.toString("base64");
-    const first = await store.importImageBase64({
-      sessionId: "session-a",
-      dataBase64: encoded,
-      mimeType: "image/png",
-      fileName: "output.png",
-      kind: "output"
-    });
-    const duplicate = await store.importImageBase64({
-      sessionId: "session-a",
-      dataBase64: encoded,
-      mimeType: "image/png",
-      fileName: "duplicate.png",
-      kind: "output"
-    });
+    const image = { sessionId: "session-a", dataBase64: encoded, mimeType: "image/png", kind: "output" as const };
+    const first = await store.importImageBase64({ ...image, fileName: "output.png" });
+    const duplicate = await store.importImageBase64({ ...image, fileName: "duplicate.png" });
     expect(duplicate.id).toBe(first.id);
-    const branch = await store.importImageBase64({
-      sessionId: "session-b",
-      dataBase64: encoded,
-      mimeType: "image/png",
-      fileName: "branch.png",
-      kind: "output"
-    });
+    const branch = await store.importImageBase64({ ...image, sessionId: "session-b", fileName: "branch.png" });
 
     expect(await store.deleteSession("session-a")).toBe(1);
     const read = await store.read(branch.id, 0, bytes.length);
@@ -135,9 +113,7 @@ describe("blob store", () => {
   });
 
   async function invalidUpload() {
-    const root = await mkdtemp(join(tmpdir(), "pi-adaptor-media-"));
-    const store = new BlobStore(root);
-    await store.init();
+    const { store } = await blobFixture();
     await expect(
       store.create({
         sessionId: "s1",
@@ -163,9 +139,7 @@ describe("blob store", () => {
   }
 
   async function malformedDigest() {
-    const root = await mkdtemp(join(tmpdir(), "pi-adaptor-media-"));
-    const store = new BlobStore(root);
-    await store.init();
+    const { store } = await blobFixture();
     for (const sha256 of ["../escape", "/etc/passwd", "A".repeat(64), "0".repeat(63), ""]) {
       await expect(
         store.create({ sessionId: "s1", fileName: "a.png", mimeType: "image/png", byteLength: 1, sha256 })
@@ -187,56 +161,20 @@ describe("blob store", () => {
   }
 
   async function poisonedIndex() {
-    const root = await mkdtemp(join(tmpdir(), "pi-adaptor-media-"));
-    const store = new BlobStore(root);
-    await store.init();
-    const sentinel = join(root, "media", "sentinel.txt");
-    await writeFile(sentinel, "keep me");
-    await writeFile(
-      join(root, "media", "index.json"),
-      JSON.stringify({
-        version: 1,
-        attachments: [
-          {
-            id: "legacy",
-            sessionId: "s1",
-            kind: "input",
-            fileName: "a.png",
-            mimeType: "image/png",
-            byteLength: 1,
-            sha256: "../sentinel.txt",
-            state: "uploading",
-            createdAt: new Date().toISOString()
-          }
-        ]
-      })
-    );
-
-    expect(await store.deleteSession("s1")).toBe(1);
-    expect(await readFile(sentinel, "utf8")).toBe("keep me");
-
-    const other = join(root, "media", "other.txt");
-    await writeFile(other, "keep me too");
-    await writeFile(
-      join(root, "media", "index.json"),
-      JSON.stringify({
-        version: 1,
-        attachments: [
-          {
-            id: "legacy-deleted",
-            sessionId: "s1",
-            kind: "input",
-            fileName: "a.png",
-            mimeType: "image/png",
-            byteLength: 1,
-            sha256: "other.txt",
-            state: "deleted",
-            createdAt: new Date().toISOString()
-          }
-        ]
-      })
-    );
-    await store.gc(new Set(), new Date(Date.now() + 25 * 60 * 60 * 1000));
-    expect(await readFile(other, "utf8")).toBe("keep me too");
+    const { root, store } = await blobFixture();
+    const index = join(root, "media", "index.json");
+    const legacy = { sessionId: "s1", kind: "input", fileName: "a.png", mimeType: "image/png", byteLength: 1 };
+    for (const [state, id, file, sha256, content] of [
+      ["uploading", "legacy", "sentinel.txt", "../sentinel.txt", "keep me"],
+      ["deleted", "legacy-deleted", "other.txt", "other.txt", "keep me too"]
+    ] as const) {
+      const sentinel = join(root, "media", file);
+      await writeFile(sentinel, content);
+      const entry = { ...legacy, id, state, sha256, createdAt: new Date().toISOString() };
+      await writeFile(index, JSON.stringify({ version: 1, attachments: [entry] }));
+      if (state === "uploading") expect(await store.deleteSession("s1")).toBe(1);
+      else await store.gc(new Set(), new Date(Date.now() + 25 * 60 * 60 * 1000));
+      expect(await readFile(sentinel, "utf8"), state).toBe(content);
+    }
   }
 });

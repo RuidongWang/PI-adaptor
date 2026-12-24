@@ -129,7 +129,19 @@ describe("provider model discovery URL policy", () => {
     }
   });
 
-  it("rejects malformed URLs and unsafe hostnames before connecting", async () => {
+  it("rejects malformed URLs, unsafe hostnames and invalid temporary keys before connecting", async () => {
+    async function rejectInput(baseUrl: string, reason: string, apiKey?: string, label = JSON.stringify(baseUrl)) {
+      const harness = makeHarness();
+      const endpointRejected = reason === "private_address";
+      await expect.soft(discover(harness, baseUrl, apiKey), label).rejects.toMatchObject({
+        code: endpointRejected ? "ENDPOINT_REJECTED" : "INVALID_ARGUMENT",
+        numericCode: endpointRejected ? -32027 : -32004,
+        data: expect.objectContaining({ reason })
+      });
+      expect.soft(harness.lookup, label).not.toHaveBeenCalled();
+      expect.soft(harness.connect, label).not.toHaveBeenCalled();
+    }
+
     for (const [baseUrl, reason] of [
       ["http://provider.unit/v1", "scheme"],
       ["https://user:pass@provider.unit/v1", "userinfo"],
@@ -143,47 +155,19 @@ describe("provider model discovery URL policy", () => {
       ["https://provider.unit:0/v1", "port"],
       ["https://provider.unit:65536/v1", "invalid_url"]
     ] as const) {
-      const label = JSON.stringify(baseUrl);
-      const harness = makeHarness();
-      await expect.soft(discover(harness, baseUrl), label).rejects.toMatchObject({
-        code: "INVALID_ARGUMENT",
-        numericCode: -32004,
-        data: expect.objectContaining({ reason })
-      });
-      expect.soft(harness.lookup, label).not.toHaveBeenCalled();
-      expect.soft(harness.connect, label).not.toHaveBeenCalled();
+      await rejectInput(baseUrl, reason);
     }
 
     for (const host of ["2130706433", "0177.0.0.1", "0x7f000001", "0x7f.0.0.1", "127.1", "0x08080808", "134744072"]) {
-      const harness = makeHarness();
-      await expect.soft(discover(harness, `https://${host}/v1`), host).rejects.toMatchObject({
-        code: "INVALID_ARGUMENT",
-        data: expect.objectContaining({ reason: "hostname" })
-      });
-      expect.soft(harness.connect, host).not.toHaveBeenCalled();
+      await rejectInput("https://" + host + "/v1", "hostname");
     }
-
     for (const host of ["printer.local", "metadata.google.internal", "metadata.azure.internal"]) {
-      const harness = makeHarness();
-      await expect.soft(discover(harness, `https://${host}/v1`), host).rejects.toMatchObject({
-        code: "ENDPOINT_REJECTED",
-        numericCode: -32027,
-        data: expect.objectContaining({ reason: "private_address" })
-      });
-      expect.soft(harness.lookup, host).not.toHaveBeenCalled();
+      await rejectInput("https://" + host + "/v1", "private_address");
     }
-  });
-
-  it("rejects oversized and multiline temporary keys before connecting", async () => {
-    const harness = makeHarness();
     const invalidKeys = { oversized: `sk-not-for-logs-${"x".repeat(16_400)}`, multiline: "bad\r\nInjected: yes" };
     for (const [label, key] of Object.entries(invalidKeys)) {
-      await expect.soft(discover(harness, undefined, key), label).rejects.toMatchObject({
-        code: "INVALID_ARGUMENT",
-        data: expect.objectContaining({ reason: "api_key" })
-      });
+      await rejectInput("https://provider.unit/v1", "api_key", key, label);
     }
-    expect(harness.connect).not.toHaveBeenCalled();
   });
 });
 
@@ -201,7 +185,7 @@ describe("provider model discovery address policy and DNS pinning", () => {
       "fe80::1", "febf::1", "fec0::1", "ff02::1", "3fff::1", "5f00::1"
     ]
   };
-  it("classifies IPv4 and IPv6 ranges and rejects any private candidate in a mixed answer", async () => {
+  it("validates public, private, mixed and malformed DNS answers before connecting", async () => {
     for (const addresses of Object.values(blockedAddresses)) {
       for (const address of addresses) {
         const harness = makeHarness({ addresses: [address] });
@@ -226,6 +210,25 @@ describe("provider model discovery address policy and DNS pinning", () => {
     const harness = makeHarness({ addresses: ["8.8.8.8", "10.0.0.1"] });
     await expect.soft(discover(harness)).rejects.toMatchObject({ code: "ENDPOINT_REJECTED" });
     expect.soft(harness.connect).not.toHaveBeenCalled();
+
+    for (const address of ["not-an-ip", "fe80::1%eth0", "127.1", "0x7f000001"]) {
+      const harness = makeHarness({ addresses: [address] });
+      await expect.soft(discover(harness), address).rejects.toMatchObject({ code: "ENDPOINT_REJECTED" });
+      expect.soft(harness.connect, address).not.toHaveBeenCalled();
+    }
+
+    const failure = makeHarness({ lookupError: new Error("resolver secret detail") });
+    await expect.soft(discover(failure)).rejects.toMatchObject({
+      code: "UPSTREAM_UNAVAILABLE",
+      numericCode: -32029,
+      message: "upstream DNS resolution failed",
+      data: expect.objectContaining({ reason: "dns" })
+    });
+    const empty = makeHarness({ addresses: [] });
+    await expect.soft(discover(empty)).rejects.toMatchObject({
+      code: "ENDPOINT_REJECTED",
+      data: expect.objectContaining({ reason: "dns" })
+    });
   });
 
   it("applies private test and provider allowances only to explicitly eligible addresses", async () => {
@@ -351,32 +354,11 @@ describe("provider model discovery address policy and DNS pinning", () => {
     });
     expect(harness.requests[0]?.headers.Host).toBe("8.8.8.8:8443");
   }
-
-  it("rejects malformed or empty answers and sanitizes lookup failures", async () => {
-    for (const address of ["not-an-ip", "fe80::1%eth0", "127.1", "0x7f000001"]) {
-      const harness = makeHarness({ addresses: [address] });
-      await expect.soft(discover(harness)).rejects.toMatchObject({ code: "ENDPOINT_REJECTED" });
-      expect.soft(harness.connect).not.toHaveBeenCalled();
-    }
-
-    const failure = makeHarness({ lookupError: new Error("resolver secret detail") });
-    await expect.soft(discover(failure)).rejects.toMatchObject({
-      code: "UPSTREAM_UNAVAILABLE",
-      numericCode: -32029,
-      message: "upstream DNS resolution failed",
-      data: expect.objectContaining({ reason: "dns" })
-    });
-    const empty = makeHarness({ addresses: [] });
-    await expect.soft(discover(empty)).rejects.toMatchObject({
-      code: "ENDPOINT_REJECTED",
-      data: expect.objectContaining({ reason: "dns" })
-    });
-  });
 });
 
 describe("provider model discovery HTTPS request", () => {
   it("selects fixed authentication headers by protocol while preserving SNI and Host", async () => {
-    await checkScenarios(requestIdentity, anthropicHeaders, googleHeaders, bearerFallback);
+    await checkScenarios(requestIdentity, protocolHeaders, bearerFallback);
   });
 
   async function requestIdentity() {
@@ -398,34 +380,27 @@ describe("provider model discovery HTTPS request", () => {
     });
   }
 
-  async function anthropicHeaders() {
-    const harness = makeHarness();
-    await discover(harness, "https://api.anthropic.com/v1", "sk-ant-only", "anthropic-messages");
-    expect(harness.requests[0]?.headers).toEqual({
-      Accept: "application/json",
-      Host: "api.anthropic.com",
-      "User-Agent": "pi-adaptor-provider-discovery/1.0",
-      "anthropic-version": "2023-06-01",
-      "x-api-key": "sk-ant-only"
-    });
-  }
-
-  async function googleHeaders() {
-    const harness = makeHarness();
-    await discover(
-      harness,
-      "https://generativelanguage.googleapis.com/v1beta",
-      "google-only",
-      "google-generative-ai"
-    );
-    expect(harness.requests[0]?.headers).toEqual({
-      Accept: "application/json",
-      Host: "generativelanguage.googleapis.com",
-      "User-Agent": "pi-adaptor-provider-discovery/1.0",
-      "x-goog-api-key": "google-only"
-    });
-    expect(harness.requests[0]?.path).toBe("/v1beta/models");
-    expect(harness.requests[0]?.path).not.toContain("google-only");
+  async function protocolHeaders() {
+    const cases = [
+      {
+        protocol: "anthropic-messages", host: "api.anthropic.com", version: "v1", key: "sk-ant-only",
+        headers: { "anthropic-version": "2023-06-01", "x-api-key": "sk-ant-only" }
+      },
+      {
+        protocol: "google-generative-ai", host: "generativelanguage.googleapis.com", version: "v1beta", key: "google-only",
+        headers: { "x-goog-api-key": "google-only" }
+      }
+    ];
+    for (const { protocol, host, version, key, headers } of cases) {
+      const harness = makeHarness();
+      await expect.soft(discover(harness, "https://" + host + "/" + version, key, protocol), protocol).resolves.toBeDefined();
+      const request = harness.requests[0];
+      expect.soft(request?.headers, protocol).toEqual({
+        Accept: "application/json", Host: host, "User-Agent": "pi-adaptor-provider-discovery/1.0", ...headers
+      });
+      expect.soft(request?.path, protocol).toBe("/" + version + "/models");
+      expect.soft(request?.path, protocol).not.toContain(key);
+    }
   }
 
   async function bearerFallback() {
@@ -503,8 +478,8 @@ describe("provider model discovery HTTPS request", () => {
 });
 
 describe("provider model discovery response limits and errors", () => {
-  it("enforces response limits on declared length and decoded bytes", async () => {
-    await checkScenarios(decodedLimit, declaredLimit, decompressedLimit);
+  it("enforces declared and decoded size limits and rejects invalid or empty responses", async () => {
+    await checkScenarios(decodedLimit, declaredLimit, decompressedLimit, invalidResponses);
   });
 
   async function decodedLimit() {
@@ -552,45 +527,28 @@ describe("provider model discovery response limits and errors", () => {
     await expect(discover(harness)).rejects.toMatchObject({ code: "PAYLOAD_TOO_LARGE" });
   }
 
-  it("rejects invalid encoding, JSON, schema and empty model lists", async () => {
-    for (const body of ["not json", "{\"", "{} trailing"]) {
+  async function invalidResponses() {
+    async function rejectBody(body: string | Buffer, reason: string) {
       const harness = makeHarness({ body });
       await expect.soft(discover(harness), JSON.stringify(body)).rejects.toMatchObject({
         code: "UPSTREAM_RESPONSE_INVALID",
         numericCode: -32030,
-        data: expect.objectContaining({ reason: "invalid_json" })
+        data: expect.objectContaining({ reason })
       });
     }
-
-    const harness = makeHarness({ body: Buffer.from([0x7b, 0x22, 0x78, 0x22, 0x3a, 0xff, 0x7d]) });
-    await expect.soft(discover(harness)).rejects.toMatchObject({
-      code: "UPSTREAM_RESPONSE_INVALID",
-      data: expect.objectContaining({ reason: "invalid_json" })
-    });
-
+    for (const body of ["not json", "{\"", "{} trailing", Buffer.from([0x7b, 0x22, 0x78, 0x22, 0x3a, 0xff, 0x7d])]) {
+      await rejectBody(body, "invalid_json");
+    }
     for (const value of [null, {}, { data: {} }, { models: "no" }, "text", 42]) {
-      const body = JSON.stringify(value);
-      const harness = makeHarness({ body });
-      await expect.soft(discover(harness), body).rejects.toMatchObject({
-        code: "UPSTREAM_RESPONSE_INVALID",
-        data: expect.objectContaining({ reason: "schema" })
-      });
+      await rejectBody(JSON.stringify(value), "schema");
     }
-
     for (const value of [
-      { data: [] },
-      { models: [] },
-      [],
+      { data: [] }, { models: [] }, [],
       { data: [null, 1, {}, { id: "" }, { id: "models/" }, { id: 42 }] }
     ]) {
-      const body = JSON.stringify(value);
-      const harness = makeHarness({ body });
-      await expect.soft(discover(harness), body).rejects.toMatchObject({
-        code: "UPSTREAM_RESPONSE_INVALID",
-        data: expect.objectContaining({ reason: "empty_list" })
-      });
+      await rejectBody(JSON.stringify(value), "empty_list");
     }
-  });
+  }
 
   it("never includes an API key, upstream body, endpoint, or remoteIP in results/errors/logs", async () => {
     const apiKey = "sk-super-secret-temporary";

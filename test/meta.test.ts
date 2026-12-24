@@ -1,8 +1,5 @@
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { checkScenarios, onScenarioFinished } from "./fixtures/scenarios.js";
+import { checkScenarios, makeTempDirectory } from "./fixtures/scenarios.js";
 import { MetaStore } from "../src/meta/store.js";
 import * as storage from "../src/util/json-file.js";
 import { signal } from "./fixtures/history-stress.js";
@@ -13,7 +10,7 @@ describe("metadata store", () => {
   });
 
   async function failedStagedUpdate() {
-    const root = await mkdtemp(join(tmpdir(), "pi-meta-commit-"));
+    const root = await makeTempDirectory("pi-meta-commit-");
     const store = new MetaStore(root);
     const first = await store.registerProject("/tmp/project", "Alpha");
     const writing = signal();
@@ -23,7 +20,6 @@ describe("metadata store", () => {
       await failWrite.promise;
       throw new Error("fixture catalog write failed before rename");
     });
-    onScenarioFinished(() => rm(root, { recursive: true, force: true }));
     const failure = expect(store.updateProject(first.id, { label: "Beta" })).rejects.toThrow("fixture catalog write failed");
     try {
       await writing.promise;
@@ -41,15 +37,15 @@ describe("metadata store", () => {
   }
 
   async function concurrentRegistrations() {
-    const store = new MetaStore(await mkdtemp(join(tmpdir(), "pi-adaptor-meta-race-")));
+    const store = new MetaStore(await makeTempDirectory("pi-adaptor-meta-race-"));
     await Promise.all(Array.from({ length: 10 }, (_, i) => store.registerProject(`/tmp/p${i}`, `p${i}`)));
     expect(await store.listProjects()).toHaveLength(10);
-    const other = new MetaStore(await mkdtemp(join(tmpdir(), "pi-adaptor-meta-empty-")));
+    const other = new MetaStore(await makeTempDirectory("pi-adaptor-meta-empty-"));
     expect(await other.listProjects()).toEqual([]);
   }
 
   async function projectTombstones() {
-    const root = await mkdtemp(join(tmpdir(), "pi-adaptor-meta-"));
+    const root = await makeTempDirectory("pi-adaptor-meta-");
     const store = new MetaStore(root);
     const first = await store.registerProject("/tmp/project", "One");
     const second = await store.registerProject("/tmp/project", "Renamed");
@@ -62,7 +58,7 @@ describe("metadata store", () => {
   }
 
   async function archivedSessions() {
-    const root = await mkdtemp(join(tmpdir(), "pi-adaptor-meta-"));
+    const root = await makeTempDirectory("pi-adaptor-meta-");
     const store = new MetaStore(root);
     const now = "2026-01-01T00:00:00.000Z";
     await store.upsertSession({

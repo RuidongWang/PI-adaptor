@@ -3101,6 +3101,7 @@
             },
             "turnProgress": { "type": "boolean" },
             "taskHistory": { "type": "boolean" },
+            "tokenUsage": { "type": "boolean" },
             "taskReports": { "type": "boolean" },
             "taskNotifications": { "type": "boolean" },
             "turnBudget": { "type": "boolean" },
@@ -4303,6 +4304,25 @@
         "text"
       ],
       "additionalProperties": false
+    },
+    "params_usageTokens": {
+      "type": "object", "additionalProperties": false,
+      "properties": { "epoch": { "type": "string", "format": "uuid" }, "after": { "type": "integer", "minimum": 0 } }
+    },
+    "result_usageTokens": {
+      "type": "object", "additionalProperties": false, "required": ["epoch", "after", "entries", "hasMore"],
+      "properties": {
+        "epoch": { "type": "string", "format": "uuid" }, "after": { "type": "integer", "minimum": 0 },
+        "hasMore": { "type": "boolean" },
+        "entries": { "type": "array", "maxItems": 250, "items": {
+          "type": "object", "additionalProperties": false, "required": ["digest", "settledAt", "partial"],
+          "properties": {
+            "digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+            "settledAt": { "type": "string", "format": "date-time" }, "partial": { "type": "boolean" },
+            "tokens": { "$ref": "#/$defs/turnProgress/properties/tokens" }
+          }
+        } }
+      }
     },
     "params_turnList": {
       "type": "object", "additionalProperties": false,
@@ -6338,6 +6358,11 @@
           "type": "object", "required": ["jsonrpc", "id", "method", "params"], "additionalProperties": false,
           "properties": { "jsonrpc": { "$ref": "#/$defs/jsonRpc" }, "id": { "$ref": "#/$defs/requestId" },
             "method": { "const": "task/resolve" }, "params": { "$ref": "#/$defs/params_taskResolve" } }
+        },
+        {
+          "type": "object", "required": ["jsonrpc", "id", "method", "params"], "additionalProperties": false,
+          "properties": { "jsonrpc": { "$ref": "#/$defs/jsonRpc" }, "id": { "$ref": "#/$defs/requestId" },
+            "method": { "const": "usage/tokens" }, "params": { "$ref": "#/$defs/params_usageTokens" } }
         }
       ]
     },
@@ -6521,7 +6546,8 @@
             { "$ref": "#/$defs/result_turnLookup" },
             { "$ref": "#/$defs/result_turnReport" },
             { "$ref": "#/$defs/result_taskNotifications" },
-            { "$ref": "#/$defs/result_taskResolve" }
+            { "$ref": "#/$defs/result_taskResolve" },
+            { "$ref": "#/$defs/result_usageTokens" }
           ]
         }
       }

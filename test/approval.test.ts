@@ -1,10 +1,8 @@
-import { mkdtemp, mkdir } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { checkScenarios, onScenarioFinished, variants } from "./fixtures/scenarios.js";
 import type { AgentDriver, AgentTurnHandle, AgentTurnRequest } from "../src/agent/driver.js";
-import { ensureHostDirectories, parseHostConfig } from "../src/config.js";
+import { pairOwner, projectFixture } from "./fixtures/host.js";
 import { HostService } from "../src/server/host-service.js";
 import { PiAgentDriver } from "../src/agent/driver.js";
 import { WorkerAgentDriver } from "../src/agent/worker-driver.js";
@@ -42,32 +40,11 @@ class ApprovalToolDriver implements AgentDriver {
 }
 
 async function setup(driver: AgentDriver = new ApprovalToolDriver()) {
-  const root = await mkdtemp(join(tmpdir(), "pi-adaptor-approval-test-"));
-  onScenarioFinished(() => rm(root, { recursive: true, force: true }));
-  const project = join(root, "project");
-  await mkdir(project, { recursive: true });
-  const config = parseHostConfig(
-    ["--data-dir", join(root, "data"), "--agent-dir", join(root, "agent"), "--port", "0"],
-    {},
-    root
-  );
-  await ensureHostDirectories(config);
+  const { project, config } = await projectFixture("pi-adaptor-approval-test-");
   const service = new HostService(config, driver);
   onScenarioFinished(() => service.shutdown());
   await service.init();
-  const pairing = await service.createPairingToken();
-  const paired = await service.pair({ deviceLabel: "test" }, pairing.token);
-  const auth = {
-    device: {
-      deviceId: paired.deviceId,
-      label: "test",
-      role: "owner" as const,
-      tokenHash: "test-hash",
-      createdAt: new Date().toISOString(),
-      lastUsedAt: new Date().toISOString(),
-      revokedAt: null
-    }
-  };
+  const auth = await pairOwner(service);
   const projectRecord = await service.meta.registerProject(project, "project");
   const session = (await service.handle(
     "session/create",

@@ -108,6 +108,7 @@ export type TurnCoordinatorDeps = {
   extensions: ExtensionRegistry;
   extensionSnapshots: ExtensionSnapshotStore;
   turnStore: TurnStore;
+  recordUsage: (turn: TurnRecord) => void;
   delivery: TaskDelivery;
   driver: AgentDriver;
   sessionLocks: KeyedMutex;
@@ -144,6 +145,8 @@ export class TurnCoordinator {
   }
 
   async publishPendingTerminal(turn: TurnState, error?: unknown): Promise<void> {
+    // The durable pending record is retried after a failed write or a restart.
+    this.deps.recordUsage(turn);
     const kind = turn.status === "failed" ? "turn.failed" : turn.status === "interrupted" ? "turn.interrupted" : "turn.completed";
     if (!this.deps.hasTransition(kind, turn.sessionId, turn.id)) {
       await this.deps.emit("session", kind, { turn: this.publicTurn(turn), ...(error ? { error } : {}) }, { sessionId: turn.sessionId, turnId: turn.id });

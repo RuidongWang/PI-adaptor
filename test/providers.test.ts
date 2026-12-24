@@ -1,11 +1,11 @@
 import { once } from "node:events";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { readFile, readdir, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { networkInterfaces, tmpdir } from "node:os";
+import { networkInterfaces } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { checkScenarios } from "./fixtures/scenarios.js";
+import { checkScenarios, makeTempDirectory, onScenarioFinished, persistedText } from "./fixtures/scenarios.js";
 import { DeterministicAgentDriver } from "../src/agent/driver.js";
 import { WorkerAgentDriver } from "../src/agent/worker-driver.js";
 import { ensureHostDirectories, loadHostConfig, parseHostConfig } from "../src/config.js";
@@ -51,8 +51,7 @@ it.skipIf(gatewayAddress === undefined)("uses a configured remote HTTP origin fo
   }));
   const origin = `http://${gatewayAddress}:${(gateway.address() as { port: number }).port}`;
   const baseUrl = `${origin}/v1`;
-  const root = await mkdtemp(join(tmpdir(), "pi-adaptor-http-provider-"));
-  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const root = await makeTempDirectory("pi-adaptor-http-provider-");
   await writeFile(join(root, "config.json"), JSON.stringify({ allowedHttpProviderOrigins: [origin] }));
   const config = loadHostConfig(["--home", root], {}, root);
   await ensureHostDirectories(config);
@@ -92,7 +91,7 @@ describe("provider store", () => {
   });
 
   async function deletionAndCreation() {
-    const store = new ProviderStore(await mkdtemp(join(tmpdir(), "pi-adaptor-provider-race-")), { allowPrivateHosts: true });
+    const store = new ProviderStore(await makeTempDirectory("pi-adaptor-provider-race-"), { allowPrivateHosts: true });
     const input = { name: "mock", type: "openai_compatible", protocol: "openai_compatible", baseUrl: "https://example.com", authKind: "none" as const, models: [] };
     const [first, second] = await Promise.all([store.create({ ...input, vendorKey: "one" }), store.create({ ...input, vendorKey: "two" })]);
     await expect(store.update(second.id, { ...input, vendorKey: "one" })).rejects.toMatchObject({ code: "CONFLICT" });
@@ -102,7 +101,7 @@ describe("provider store", () => {
   }
 
   async function apiKeyRedaction() {
-    const root = await mkdtemp(join(tmpdir(), "pi-adaptor-provider-"));
+    const root = await makeTempDirectory("pi-adaptor-provider-");
     const store = new ProviderStore(root, { allowPrivateHosts: true });
     const created = await store.create({
       name: "Mock",
@@ -127,7 +126,7 @@ describe("provider store", () => {
   }
 
   async function modelUpdates() {
-    const root = await mkdtemp(join(tmpdir(), "pi-adaptor-provider-update-"));
+    const root = await makeTempDirectory("pi-adaptor-provider-update-");
     const store = new ProviderStore(root, { allowPrivateHosts: true });
     const created = await store.create({
       name: "Original", vendorKey: "original", type: "openai_compatible",
@@ -168,7 +167,7 @@ describe("provider store", () => {
   }
 
   async function invalidAuth() {
-    const root = await mkdtemp(join(tmpdir(), "pi-adaptor-provider-"));
+    const root = await makeTempDirectory("pi-adaptor-provider-");
     const store = new ProviderStore(root, { allowPrivateHosts: true });
     await expect(
       store.create({
@@ -216,7 +215,7 @@ function makeDiscoveryHarness() {
 }
 
 async function makeDiscoveryService() {
-  const root = await mkdtemp(join(tmpdir(), "pi-adaptor-test-discovery-service-"));
+  const root = await makeTempDirectory("pi-adaptor-test-discovery-service-");
   const harness = makeDiscoveryHarness();
   const config = parseHostConfig([
     "--data-dir", join(root, "data"),
@@ -224,21 +223,12 @@ async function makeDiscoveryService() {
   ], {}, root);
   await ensureHostDirectories(config);
   const service = new HostService(config, new DeterministicAgentDriver(), { testOnly: harness.testOnly });
+  onScenarioFinished(() => service.shutdown());
   await service.init();
   const pairing = await service.createPairingToken();
   const paired = await service.tokens.pair(pairing.token, "discovery-owner");
   const auth = { device: await service.tokens.authenticate(paired.deviceToken) } satisfies AuthContext;
   return { service, harness, auth };
-}
-
-async function persistedText(path: string): Promise<string> {
-  let output = "";
-  for (const entry of await readdir(path, { withFileTypes: true })) {
-    const child = join(path, entry.name);
-    if (entry.isDirectory()) output += await persistedText(child);
-    else if (entry.isFile()) output += await readFile(child, "utf8");
-  }
-  return output;
 }
 
 describe("HostService provider/discover", () => {
@@ -398,7 +388,7 @@ describe("HostService provider/discover", () => {
   });
 
   async function serializedSnapshot() {
-    const root = await mkdtemp(join(tmpdir(), "pi-adaptor-provider-snapshot-"));
+    const root = await makeTempDirectory("pi-adaptor-provider-snapshot-");
     const store = new ProviderStore(root, { allowPrivateHosts: true });
     const created = await store.create({
       name: "Original", vendorKey: "snapshot", type: "openai_compatible", protocol: "openai_compatible",

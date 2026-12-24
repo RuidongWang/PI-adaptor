@@ -1,10 +1,10 @@
-import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import WebSocket from "ws";
 import { describe, expect, it, vi } from "vitest";
-import { checkScenarios } from "./fixtures/scenarios.js";
+import { closeSocket, connect, rpc, type Frame } from "./fixtures/websocket.js";
+import { checkScenarios, makeTempDirectory, onScenarioFinished } from "./fixtures/scenarios.js";
 import { DeterministicAgentDriver } from "../src/agent/driver.js";
 import type { AgentDriver, AgentTurnHandle, AgentTurnRequest } from "../src/agent/driver.js";
 import { ensureHostDirectories, parseHostConfig } from "../src/config.js";
@@ -12,37 +12,19 @@ import type { ProviderDiscoveryRequest, ProviderDiscoveryTestOnly } from "../src
 import { HostService } from "../src/server/host-service.js";
 import { startWebSocketServer } from "../src/server/ws.js";
 import { hostFixture, SnapshotDriver } from "./fixtures/extensions/host-fixture.js";
-import { rm } from "node:fs/promises";
 
-type Frame = { id?: number; result?: any; error?: any; method?: string; params?: any };
-
-function rpc(socket: WebSocket, id: number, method: string, params: unknown = {}): Promise<Frame> {
-  return new Promise((resolve, reject) => {
-    const onError = (error: Error) => {
-      socket.off("message", onMessage);
-      reject(error);
-    };
-    const onMessage = (raw: WebSocket.RawData) => {
-      const frame = JSON.parse(raw.toString()) as Frame;
-      if (frame.id !== id) return;
-      socket.off("message", onMessage);
-      socket.off("error", onError);
-      resolve(frame);
-    };
-    socket.on("message", onMessage);
-    socket.once("error", onError);
-    socket.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
-  });
-}
-
-function connect(url: string, token: string): Promise<WebSocket> {
-  return new Promise((resolve, reject) => {
-    const socket = new WebSocket(url, {
-      headers: { Authorization: `Bearer ${token}` }
-    });
-    socket.once("open", () => resolve(socket));
-    socket.once("error", reject);
-  });
+async function loopbackHost(driver: AgentDriver = new DeterministicAgentDriver(), testOnly?: ProviderDiscoveryTestOnly) {
+  const root = await makeTempDirectory("pi-adaptor-ws-");
+  const config = parseHostConfig(
+    ["--data-dir", join(root, "data"), "--agent-dir", join(root, "agent"), "--port", "0"], {}, root
+  );
+  await ensureHostDirectories(config);
+  const service = new HostService(config, driver, testOnly ? { testOnly } : {});
+  onScenarioFinished(() => service.shutdown());
+  await service.init();
+  const server = await startWebSocketServer(service, 0);
+  onScenarioFinished(() => server.close());
+  return { root, config, service, url: `ws://127.0.0.1:${server.port}/v1/racp/ws` };
 }
 
 describe("RACP v2 websocket", () => {
@@ -76,12 +58,11 @@ describe("RACP v2 websocket", () => {
     const server = await startWebSocketServer(service, 0);
     const url = `ws://127.0.0.1:${server.port}/v1/racp/ws`;
     let socket = await connect(url, token);
-    const disconnect = () => new Promise<void>(resolve => { socket.once("close", () => resolve()); socket.close(); });
     try {
       const context = { requestId: "delegation", idempotencyKey: "delegation" };
       const receipt = await rpc(socket, 1, "turn/start", { sessionId, input: { text: "run fixture" }, context });
       const turnId = receipt.result.turn.id;
-      await disconnect();
+      await closeSocket(socket);
       offline.resolve();
       await vi.waitFor(async () => expect(await service.handle("turn/get", { turnId }, fixture.auth))
         .toMatchObject({ turn: { status: "waiting_approval", id: turnId } }));
@@ -94,7 +75,7 @@ describe("RACP v2 websocket", () => {
         context: { requestId: "respond", idempotencyKey: "respond", expectedRevision: approval.revision } };
       expect((await rpc(socket, 3, "approval/respond", decision)).result.resolved).toBe(true);
       expect((await rpc(socket, 4, "approval/respond", decision)).result.resolved).toBe(true);
-      await disconnect();
+      await closeSocket(socket);
       finish.resolve();
       await vi.waitFor(async () => expect(await service.handle("turn/get", { turnId }, fixture.auth))
         .toMatchObject({ turn: { status: "completed" } }));
@@ -139,20 +120,20 @@ describe("RACP v2 websocket", () => {
   });
 
   it("pairs, authenticates, registers a project, and streams a turn", async () => {
-    const root = await mkdtemp(join(tmpdir(), "pi-adaptor-ws-"));
+    const { root, service, url } = await loopbackHost();
     const project = join(root, "project");
     await mkdir(project, { recursive: true });
-    const config = parseHostConfig(
-      ["--data-dir", join(root, "data"), "--agent-dir", join(root, "agent"), "--port", "0"],
-      {},
-      root
-    );
-    await ensureHostDirectories(config);
-    const service = new HostService(config, new DeterministicAgentDriver());
-    await service.init();
     const pairing = await service.createPairingToken();
-    const server = await startWebSocketServer(service, 0);
-    const url = `ws://127.0.0.1:${server.port}/v1/racp/ws`;
+
+    const wrongPath = new Promise<WebSocket>((resolve, reject) => {
+      const socket = new WebSocket(url + "/");
+      socket.once("open", () => {
+        socket.close();
+        resolve(socket);
+      });
+      socket.once("error", reject);
+    });
+    await expect.soft(wrongPath).rejects.toThrow(/404/);
 
     const anonymous = await connect(url, "ppt2.invalid");
     const initialized = await rpc(anonymous, 1, "connection/initialize", {
@@ -295,16 +276,13 @@ describe("RACP v2 websocket", () => {
     const history = await rpc(socket, 6, "session/attach", { sessionId });
     expect(history.result.snapshot.items.some((item: any) => item.text === "hello")).toBe(true);
 
-    const closed = new Promise<void>((resolve) => socket.once("close", () => resolve()));
-    socket.close();
-    await closed;
+    await closeSocket(socket);
     await vi.waitFor(
       () => {
         expect((service as any).subscriptions.size).toBe(0);
       },
       { timeout: 2_000 }
     );
-    await server.close();
   });
 
   it("blocks an ask-mode tool call until approval/respond", async () => {
@@ -324,18 +302,8 @@ describe("RACP v2 websocket", () => {
         return { turnId: request.turnId, abort: async () => resolveWait(), wait: () => wait };
       }
     }
-    const root = await mkdtemp(join(tmpdir(), "pi-adaptor-approval-"));
-    const config = parseHostConfig(
-      ["--data-dir", join(root, "data"), "--agent-dir", join(root, "agent"), "--port", "0"],
-      {},
-      root
-    );
-    await ensureHostDirectories(config);
-    const service = new HostService(config, new ApprovalDriver());
-    await service.init();
+    const { service, url } = await loopbackHost(new ApprovalDriver());
     const pairing = await service.createPairingToken();
-    const server = await startWebSocketServer(service, 0);
-    const url = `ws://127.0.0.1:${server.port}/v1/racp/ws`;
     const pairingSocket = await connect(url, pairing.token);
     const paired = await rpc(pairingSocket, 1, "connection/pair", { deviceLabel: "approval" });
     pairingSocket.close();
@@ -375,7 +343,6 @@ describe("RACP v2 websocket", () => {
     expect(events.some((frame) => frame.params.event.kind === "turn.completed")).toBe(true);
     expect(turn.result.turn.id).toBeTruthy();
     socket.close();
-    await server.close();
   });
 
   it("closes only a newly self-revoked socket and leaves repeated revocation idempotent", async () => {
@@ -383,19 +350,8 @@ describe("RACP v2 websocket", () => {
   });
 
   async function revokeCurrentSocket() {
-    const root = await mkdtemp(join(tmpdir(), "pi-adaptor-revoke-"));
-    const config = parseHostConfig(
-      ["--data-dir", join(root, "data"), "--agent-dir", join(root, "agent"), "--port", "0"],
-      {},
-      root
-    );
-    await ensureHostDirectories(config);
-    const service = new HostService(config, new DeterministicAgentDriver());
-    await service.init();
+    const { config, service, url } = await loopbackHost();
     const pairing = await service.createPairingToken();
-    const server = await startWebSocketServer(service, 0);
-    const url = `ws://127.0.0.1:${server.port}/v1/racp/ws`;
-
     const pairingSocket = await connect(url, pairing.token);
     const paired = await rpc(pairingSocket, 1, "connection/pair", { deviceLabel: "self-revoke" });
     pairingSocket.close();
@@ -420,23 +376,12 @@ describe("RACP v2 websocket", () => {
     const unauthorized = await rpc(rejected, 3, "project/list");
     expect(unauthorized.error.data.code).toBe("UNAUTHORIZED");
     rejected.close();
-    await server.close();
   }
 
   async function repeatedRevocation() {
-    const root = await mkdtemp(join(tmpdir(), "pi-adaptor-revoke-repeat-"));
-    const config = parseHostConfig(
-      ["--data-dir", join(root, "data"), "--agent-dir", join(root, "agent"), "--port", "0"],
-      {},
-      root
-    );
-    await ensureHostDirectories(config);
-    const service = new HostService(config, new DeterministicAgentDriver());
-    await service.init();
+    const { service, url } = await loopbackHost();
     const first = await service.createPairingToken();
     const second = await service.createPairingToken();
-    const server = await startWebSocketServer(service, 0);
-    const url = `ws://127.0.0.1:${server.port}/v1/racp/ws`;
 
     const ownerPairing = await connect(url, first.token);
     const ownerPaired = await rpc(ownerPairing, 1, "connection/pair", { deviceLabel: "owner" });
@@ -459,36 +404,9 @@ describe("RACP v2 websocket", () => {
     });
     expect(secondRevoke.result.revoked).toBe(false);
     owner.close();
-    await server.close();
   }
 
-  it("rejects a wrong loopback path before entering RACP", async () => {
-    const root = await mkdtemp(join(tmpdir(), "pi-adaptor-loopback-path-"));
-    const config = parseHostConfig([
-      "--data-dir", join(root, "data"),
-      "--agent-dir", join(root, "agent")
-    ], {}, root);
-    await ensureHostDirectories(config);
-    const service = new HostService(config, new DeterministicAgentDriver());
-    await service.init();
-    const server = await startWebSocketServer(service, 0);
-    const wrongPath = new Promise<WebSocket>((resolve, reject) => {
-      const socket = new WebSocket(`ws://127.0.0.1:${server.port}/v1/racp/ws/`);
-      socket.once("open", () => resolve(socket));
-      socket.once("error", reject);
-    });
-    await expect(wrongPath).rejects.toThrow(/404/);
-    await server.close();
-  });
-
   it("carries provider discovery success and stable errors over authenticated RACP", async () => {
-    const root = await mkdtemp(join(tmpdir(), "pi-adaptor-discovery-ws-"));
-    const config = parseHostConfig([
-      "--data-dir", join(root, "data"),
-      "--agent-dir", join(root, "agent"),
-      "--port", "0"
-    ], {}, root);
-    await ensureHostDirectories(config);
     const requests: ProviderDiscoveryRequest[] = [];
     let statusCode = 200;
     const testOnly: ProviderDiscoveryTestOnly = {
@@ -510,12 +428,9 @@ describe("RACP v2 websocket", () => {
         };
       }
     };
-    const service = new HostService(config, new DeterministicAgentDriver(), { testOnly });
-    await service.init();
+    const { service, url } = await loopbackHost(new DeterministicAgentDriver(), testOnly);
     const pairing = await service.createPairingToken();
     const paired = await service.tokens.pair(pairing.token, "discovery-ws");
-    const server = await startWebSocketServer(service, 0);
-    const url = `ws://127.0.0.1:${server.port}/v1/racp/ws`;
     const socket = await connect(url, paired.deviceToken);
     const initialized = await rpc(socket, 1, "connection/initialize", { protocolVersion: "2.0.0" });
     expect(initialized.result.capabilities).toMatchObject({ directTransport: true, providerDiscovery: true });
@@ -561,7 +476,6 @@ describe("RACP v2 websocket", () => {
     expect(requests).toHaveLength(countBefore);
     rejected.close();
     socket.close();
-    await server.close();
   });
 });
 

@@ -54,6 +54,9 @@ describe("session experience", () => {
       expect(turn).toMatchObject({ status: "completed", progress: { requests: 2, phase: "running", sessionTokens: 17,
         tokens: { input: 12, output: 5, total: 17 }, context: { contextWindow: 32768 } } });
       expect(transport.requests()).toBe(2);
+      expect(await fixture.service.handle("usage/tokens", {}, fixture.auth)).toMatchObject({
+        entries: [{ tokens: { input: 12, output: 5, total: 17 } }], hasMore: false
+      });
       expect(fixture.events().filter(event => ["turn.failed", "turn.completed"].includes(event.kind))).toHaveLength(1);
       expect(JSON.stringify(fixture.events())).not.toContain("private-upstream-message");
       expect(await fixture.call("session/attach")).toMatchObject({ snapshot: { activeTurn: null, lastTurn: turn } });

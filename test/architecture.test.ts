@@ -13,8 +13,8 @@ function sourceFiles(directory: string): string[] {
   });
 }
 
-function importsOf(path: string): string[] {
-  const source = ts.createSourceFile(path, readFileSync(path, "utf8"), ts.ScriptTarget.Latest, true);
+function importsOf(path: string, text: string): string[] {
+  const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
   return source.statements.flatMap(statement => {
     if (!ts.isImportDeclaration(statement) && !ts.isExportDeclaration(statement)) return [];
     const specifier = statement.moduleSpecifier;
@@ -24,7 +24,8 @@ function importsOf(path: string): string[] {
   });
 }
 
-const graph = new Map(sourceFiles(sourceRoot).map(path => [path, importsOf(path)]));
+const files = sourceFiles(sourceRoot).map(path => ({ path, text: readFileSync(path, "utf8") }));
+const graph = new Map(files.map(({ path, text }) => [path, importsOf(path, text)]));
 
 function cycles(): string[][] {
   const indexes = new Map<string, number>();
@@ -61,34 +62,27 @@ function cycles(): string[][] {
 }
 
 describe("Host architecture", () => {
-  it("enforces an acyclic graph with independent security and utility layers", () => {
+  it("enforces layer boundaries, an acyclic graph and a single SerialQueue implementation", () => {
     expect.soft(cycles()).toEqual([]);
 
     const forbidden = ["agent", "events", "extensions", "media", "meta", "pi", "providers", "server", "skills"];
-    const securityViolations = [...graph].flatMap(([source, dependencies]) => {
-      if (!relative(sourceRoot, source).startsWith("security/")) return [];
-      return dependencies
-        .map(dependency => relative(sourceRoot, dependency))
-        .filter(dependency => forbidden.some(layer => dependency.startsWith(`${layer}/`)))
-        .map(dependency => `${relative(sourceRoot, source)} -> ${dependency}`);
-    });
-    expect.soft(securityViolations).toEqual([]);
+    for (const [path, dependencies] of graph) {
+      const source = relative(sourceRoot, path);
+      const imports = dependencies.map(dependency => relative(sourceRoot, dependency));
+      if (source.startsWith("security/")) {
+        const blocked = imports.filter(name => forbidden.some(layer => name.startsWith(layer + "/")));
+        expect.soft(blocked, source).toEqual([]);
+      }
+      if (source.startsWith("util/")) {
+        const blocked = imports.filter(name => !name.startsWith("util/") && name !== "errors.ts");
+        expect.soft(blocked, source).toEqual([]);
+      }
+    }
 
-    const utilityViolations = [...graph].flatMap(([source, dependencies]) => {
-      if (!relative(sourceRoot, source).startsWith("util/")) return [];
-      return dependencies
-        .map(dependency => relative(sourceRoot, dependency))
-        .filter(dependency => !dependency.startsWith("util/") && dependency !== "errors.ts")
-        .map(dependency => `${relative(sourceRoot, source)} -> ${dependency}`);
-    });
-    expect.soft(utilityViolations).toEqual([]);
-  });
-
-  it("keeps async serialization in the one SerialQueue implementation", () => {
-    const violations = sourceFiles(sourceRoot)
-      .filter(path => relative(sourceRoot, path) !== "util/serial-queue.ts")
-      .filter(path => /private\s+serialized<|pending:\s*Promise<void>/.test(readFileSync(path, "utf8")))
-      .map(path => relative(sourceRoot, path));
-    expect(violations).toEqual([]);
+    const violations = files
+      .filter(({ path }) => relative(sourceRoot, path) !== "util/serial-queue.ts")
+      .filter(({ text }) => /private\s+serialized<|pending:\s*Promise<void>/.test(text))
+      .map(({ path }) => relative(sourceRoot, path));
+    expect.soft(violations).toEqual([]);
   });
 });

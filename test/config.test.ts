@@ -1,9 +1,8 @@
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { VERSION as PI_VERSION } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
-import { checkScenarios, onScenarioFinished } from "./fixtures/scenarios.js";
+import { checkScenarios, makeTempDirectory } from "./fixtures/scenarios.js";
 import {
   DEFAULT_HOME_DIR_NAME,
   ensureHostDirectories,
@@ -19,8 +18,7 @@ describe("host config", () => {
   });
 
   async function ownerOnlyDirectories() {
-    const root = await mkdtemp(join(tmpdir(), "pi-adaptor-config-"));
-    onScenarioFinished(() => rm(root, { recursive: true, force: true }));
+    const root = await makeTempDirectory("pi-adaptor-config-");
     const config = parseHostConfig(["--data-dir", root, "--agent-dir", join(root, "agent")], {}, root);
     await ensureHostDirectories(config);
     expect((await stat(root)).mode & 0o777).toBe(0o700);
@@ -65,8 +63,7 @@ describe("host config", () => {
   }
 
   async function fileAndCLIOverrides() {
-    const home = await mkdtemp(join(tmpdir(), "pi-adaptor-home-"));
-    onScenarioFinished(() => rm(home, { recursive: true, force: true }));
+    const home = await makeTempDirectory("pi-adaptor-home-");
     await mkdir(join(home, DEFAULT_HOME_DIR_NAME), { recursive: true });
     await writeFile(
       join(home, DEFAULT_HOME_DIR_NAME, "config.json"),
@@ -133,8 +130,7 @@ describe("host config", () => {
   }
 
   async function malformedConfig() {
-    const home = await mkdtemp(join(tmpdir(), "pi-adaptor-badcfg-"));
-    onScenarioFinished(() => rm(home, { recursive: true, force: true }));
+    const home = await makeTempDirectory("pi-adaptor-badcfg-");
     await mkdir(join(home, DEFAULT_HOME_DIR_NAME), { recursive: true });
     await writeFile(join(home, DEFAULT_HOME_DIR_NAME, "config.json"), "{ not json", "utf8");
     expect(() => readHostConfigFile(join(home, DEFAULT_HOME_DIR_NAME))).toThrow(/invalid config file/);
@@ -154,22 +150,18 @@ describe("release version", () => {
     expect(parseHostConfig([], {}, "/home/tester").hostVersion).toBe(manifest.version);
     expect(parseHostConfig([], {}, "/home/tester").piVersion).toBe(PI_VERSION);
 
-    const home = await mkdtemp(join(tmpdir(), "pi-adaptor-release-config-"));
-    try {
-      const example = JSON.parse(await readFile(new URL("../config.example.json", import.meta.url), "utf8"));
-      expect(example).not.toHaveProperty("hostVersion");
-      expect(example).not.toHaveProperty("piVersion");
-      const configFile = join(home, "config.json");
-      await writeFile(configFile, JSON.stringify({ ...example, hostVersion: "0.0.2", piVersion: "1.3.0" }));
-      const config = loadHostConfig(["--config", configFile], {
-        PI_ADAPTOR_VERSION: "0.0.1",
-        PI_CODING_AGENT_VERSION: "1.6.0"
-      }, home);
-      expect(config.hostVersion).toBe(manifest.version);
-      expect(config.piVersion).toBe(PI_VERSION);
-    } finally {
-      await rm(home, { recursive: true, force: true });
-    }
+    const home = await makeTempDirectory("pi-adaptor-release-config-");
+    const example = JSON.parse(await readFile(new URL("../config.example.json", import.meta.url), "utf8"));
+    expect(example).not.toHaveProperty("hostVersion");
+    expect(example).not.toHaveProperty("piVersion");
+    const configFile = join(home, "config.json");
+    await writeFile(configFile, JSON.stringify({ ...example, hostVersion: "0.0.2", piVersion: "1.3.0" }));
+    const config = loadHostConfig(["--config", configFile], {
+      PI_ADAPTOR_VERSION: "0.0.1",
+      PI_CODING_AGENT_VERSION: "1.6.0"
+    }, home);
+    expect(config.hostVersion).toBe(manifest.version);
+    expect(config.piVersion).toBe(PI_VERSION);
   });
 });
 
@@ -192,31 +184,22 @@ describe("direct listener config", () => {
     await checkScenarios(listenerPrecedence, incompatibleFlags, invalidListenerSettings, deploymentBindings);
   });
 
-  function listenerPrecedence() {
-    const fromFile = parseHostConfig([], {}, "/home/tester", completeFile);
-    expect(fromFile.direct).toEqual({
-      enabled: true,
-      host: "127.0.0.1",
-      port: 9444,
-      certificateFile: "/tmp/file-cert.pem",
-      privateKeyFile: "/tmp/file-key.pem",
-      maxConnections: 10,
-      messageRateCount: 20,
-      messageRateWindowMs: 2_000,
-      unauthenticatedTimeoutMs: 3_000
-    });
+  const env = {
+    PI_ADAPTOR_DIRECT_ENABLED: "1",
+    PI_ADAPTOR_DIRECT_HOST: "0.0.0.0",
+    PI_ADAPTOR_DIRECT_PORT: "9445",
+    PI_ADAPTOR_DIRECT_CERTIFICATE_FILE: "/tmp/env-cert.pem",
+    PI_ADAPTOR_DIRECT_PRIVATE_KEY_FILE: "/tmp/env-key.pem",
+    PI_ADAPTOR_DIRECT_MAX_CONNECTIONS: "11",
+    PI_ADAPTOR_DIRECT_MESSAGE_RATE_COUNT: "21",
+    PI_ADAPTOR_DIRECT_MESSAGE_RATE_WINDOW_MS: "2001",
+    PI_ADAPTOR_DIRECT_UNAUTHENTICATED_TIMEOUT_MS: "3001"
+  };
 
-    const env = {
-      PI_ADAPTOR_DIRECT_ENABLED: "1",
-      PI_ADAPTOR_DIRECT_HOST: "0.0.0.0",
-      PI_ADAPTOR_DIRECT_PORT: "9445",
-      PI_ADAPTOR_DIRECT_CERTIFICATE_FILE: "/tmp/env-cert.pem",
-      PI_ADAPTOR_DIRECT_PRIVATE_KEY_FILE: "/tmp/env-key.pem",
-      PI_ADAPTOR_DIRECT_MAX_CONNECTIONS: "11",
-      PI_ADAPTOR_DIRECT_MESSAGE_RATE_COUNT: "21",
-      PI_ADAPTOR_DIRECT_MESSAGE_RATE_WINDOW_MS: "2001",
-      PI_ADAPTOR_DIRECT_UNAUTHENTICATED_TIMEOUT_MS: "3001"
-    };
+  function listenerPrecedence() {
+    const fromFile = parseHostConfig([], {}, "/home/tester", structuredClone(completeFile));
+    expect(fromFile.direct).toEqual(completeFile.direct);
+
     expect(parseHostConfig([], env, "/home/tester", completeFile).direct).toEqual({
       enabled: true,
       host: "0.0.0.0",
@@ -298,17 +281,7 @@ describe("direct listener config", () => {
       unauthenticatedTimeoutMs: 10_000
     });
     const unit = await readFile(new URL("../deploy/pi-adaptor.service", import.meta.url), "utf8");
-    for (const name of [
-      "PI_ADAPTOR_DIRECT_ENABLED",
-      "PI_ADAPTOR_DIRECT_HOST",
-      "PI_ADAPTOR_DIRECT_PORT",
-      "PI_ADAPTOR_DIRECT_CERTIFICATE_FILE",
-      "PI_ADAPTOR_DIRECT_PRIVATE_KEY_FILE",
-      "PI_ADAPTOR_DIRECT_MAX_CONNECTIONS",
-      "PI_ADAPTOR_DIRECT_MESSAGE_RATE_COUNT",
-      "PI_ADAPTOR_DIRECT_MESSAGE_RATE_WINDOW_MS",
-      "PI_ADAPTOR_DIRECT_UNAUTHENTICATED_TIMEOUT_MS"
-    ]) {
+    for (const name of Object.keys(env)) {
       expect(unit).toContain(`Environment=${name}=`);
     }
   }

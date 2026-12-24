@@ -1,4 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { onTestFinished, vi } from "vitest";
 
 type Check = () => void | Promise<void>;
@@ -10,6 +13,22 @@ export function onScenarioFinished(cleanup: Cleanup) {
   const stack = cleanups.getStore();
   if (stack) stack.push(cleanup);
   else onTestFinished(async () => { await cleanup(); });
+}
+
+export async function makeTempDirectory(prefix: string): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), prefix));
+  onScenarioFinished(() => rm(root, { recursive: true, force: true }));
+  return root;
+}
+
+export async function persistedText(dir: string): Promise<string> {
+  let output = "";
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const child = join(dir, entry.name);
+    if (entry.isDirectory()) output += await persistedText(child);
+    else if (entry.isFile()) output += await readFile(child, "utf8");
+  }
+  return output;
 }
 
 export function variants<T>(values: readonly T[], check: (value: T) => Promise<void>) {
