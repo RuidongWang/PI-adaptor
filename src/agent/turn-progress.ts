@@ -40,8 +40,11 @@ export class TurnMonitor {
 
   constructor(
     private readonly budget: TurnBudget | undefined,
-    private readonly publish: (progress: TurnProgress) => void
+    private readonly publish: (progress: TurnProgress) => void,
+    private readonly allowMissingUsage = false
   ) {}
+
+  snapshot() { return structuredClone(this.progress); }
 
   private stop(reason: NonNullable<TurnMonitor["stopped"]>) {
     if (this.stopped) return;
@@ -81,7 +84,7 @@ export class TurnMonitor {
         if (used === 0) this.progress.missingUsage = true;
         if (this.progress.sessionTokens !== undefined) this.progress.sessionTokens += used;
         if (!maxTokens || message.stopReason === "aborted") return;
-        if (!used && message.stopReason !== "error") this.stop("budget_usage_unavailable");
+        if (!used && !this.allowMissingUsage && message.stopReason !== "error") this.stop("budget_usage_unavailable");
         if (totals.total > maxTokens || (totals.total === maxTokens && message.stopReason !== "stop")) {
           this.stop("budget_tokens");
         }

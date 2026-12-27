@@ -11,6 +11,8 @@ import {
   type CompactionEntry
 } from "@earendil-works/pi-coding-agent";
 import type { ImageContent } from "@earendil-works/pi-ai";
+import { PersistentEngine } from "../persistent/engine.js";
+import type { PersistentState } from "../persistent/state.js";
 import { HostError } from "../errors.js";
 import { providerApi } from "../providers/protocol.js";
 import { createProviderRuntime, publicAssistantMessage } from "../providers/runtime.js";
@@ -44,6 +46,8 @@ export type AgentTurnRequest = {
   sessionFile?: string | undefined;
   compact?: boolean;
   budget?: TurnBudget;
+  persistent?: PersistentState;
+  implicitTokenLimit?: boolean;
   allowedHttpProviderOrigins?: readonly string[];
   skills?: Array<{ name: string; filePath: string }>;
   provider?: {
@@ -78,13 +82,14 @@ export type AgentTurnHandle = {
   turnId: string;
   abort(): Promise<void>;
   wait(): Promise<void>;
-  steer?(text: string): Promise<boolean>;
+  steer?(text: string, event?: string): Promise<boolean>;
 };
 
 export interface AgentDriver {
   readonly appendsPrompt: boolean;
   readonly supportsSteering?: boolean;
   readonly supportsTurnControls?: boolean;
+  readonly supportsPersistent?: boolean;
   start(request: AgentTurnRequest): AgentTurnHandle;
 }
 
@@ -182,6 +187,7 @@ export class PiAgentDriver implements AgentDriver {
   readonly appendsPrompt = true;
   readonly supportsSteering = true;
   readonly supportsTurnControls = true;
+  readonly supportsPersistent = true;
   constructor(private readonly agentDir: string) {}
 
   start(request: AgentTurnRequest): AgentTurnHandle {
@@ -198,9 +204,13 @@ export class PiAgentDriver implements AgentDriver {
     let unsubscribe: (() => void) | undefined;
     let terminalError = false;
     let compactionFailure: string | undefined;
+    let persistent: PersistentEngine | undefined;
     const monitor = new TurnMonitor(request.budget, progress => {
       request.onEvent({ kind: "agent.progress", payload: { progress } });
-    });
+    }, request.implicitTokenLimit);
+    const checkpoint = () => request.onEvent({ kind: "agent.progress", payload: {
+      progress: monitor.snapshot(), persistent: structuredClone(request.persistent)
+    } });
     let failure: unknown;
     let publishChain = Promise.resolve();
     let publishFailure: unknown;
@@ -245,6 +255,11 @@ export class PiAgentDriver implements AgentDriver {
         const model = runtime.getModel(request.provider.id, request.modelId);
         if (!model) throw new HostError("PROVIDER_NOT_CONFIGURED", "model is not configured");
         monitor.observe(runtime);
+        if (request.persistent) {
+          persistent = new PersistentEngine(request.persistent, runtime, request.provider.id, request.modelId,
+            request.provider.models.find(candidate => candidate.id === request.modelId)?.thinkingLevels ?? [],
+            monitor, request.budget ?? {}, checkpoint);
+        }
         const settings = SettingsManager.inMemory({
           cacheWarming: "off",
           defaultProvider: request.provider.id,
@@ -278,9 +293,15 @@ export class PiAgentDriver implements AgentDriver {
           noExtensions: true,
           additionalExtensionPaths: [...selectedPaths.values()],
           extensionFactories: [hostApprovalExtension(async (name, input) => {
-            if (aborted || monitor.stopped || request.compact) return false;
-            return await request.requestApproval?.(name, input) === true;
-          }, () => { approvalStarted = true; })]
+            if (aborted || monitor.stopped || request.compact || persistent?.isBlocked) return false;
+            let approved = false;
+            try {
+              approved = await request.requestApproval?.(name, input) === true;
+              return approved;
+            } finally {
+              if (!approved && !aborted) persistent?.denied(name);
+            }
+          }, () => { approvalStarted = true; }), ...(persistent ? [persistent.extension()] : [])]
         });
         cleanupUnbound = async () => {
           const result = loader.getExtensions();
@@ -309,6 +330,9 @@ export class PiAgentDriver implements AgentDriver {
         }
         const approval = loaded.extensions.find(extension => extension.path === HOST_APPROVAL_PATH);
         if (!approval?.hidden || approval.handlers.get("tool_call")?.length !== 1 || approval.handlers.get("session_start")?.length !== 1 || loaded.errors.some(error => error.path === HOST_APPROVAL_PATH)) throw new HostError("INTERNAL", "Host approval extension initialization failed");
+        if (persistent && !loaded.extensions.some(entry => entry.path === "<inline:host-persistent>" && entry.handlers.has("agent_before_settle"))) {
+          throw new HostError("INTERNAL", "Persistent extension initialization failed");
+        }
         const manager = request.sessionFile
           ? await openNativeSessionForWrite(request.sessionFile, request.sessionId)
           : SessionManager.create(request.cwd, request.sessionDir, { id: request.sessionId });
@@ -489,6 +513,8 @@ export class PiAgentDriver implements AgentDriver {
             throw error;
           }
         } else {
+          await persistent?.prepare();
+          if (aborted || monitor.stopped) return;
           await session.prompt(request.text, { images: request.images, streamingBehavior: "followUp" });
         }
       } catch (error) {
@@ -518,11 +544,13 @@ export class PiAgentDriver implements AgentDriver {
         if (failure instanceof HostError && failure.code === "SESSION_READ_ONLY") {
           await request.onSessionReadOnly?.(failure.message);
         }
+        // A failed auxiliary call has usage but no SDK turn_end event.
+        if (persistent && (persistent.stopped || monitor.stopped)) checkpoint();
         if (!aborted) {
-          if (failure || terminalError || publishFailure || monitor.stopped) {
+          if (failure || terminalError || publishFailure || monitor.stopped || persistent?.stopped) {
             const reason = failure instanceof HostError && failure.code === "SESSION_READ_ONLY"
               ? failure.message : "Agent turn failed; sensitive error details withheld";
-            request.onEvent({ kind: "turn.failed", payload: { turnId, error: reason, settledReason: monitor.stopped ?? compactionFailure } });
+            request.onEvent({ kind: "turn.failed", payload: { turnId, error: reason, settledReason: monitor.stopped ?? compactionFailure ?? persistent?.stopped } });
           } else {
             request.onEvent({ kind: "turn.completed", payload: { turnId } });
           }
@@ -533,15 +561,19 @@ export class PiAgentDriver implements AgentDriver {
       turnId,
       async abort() {
         aborted = true;
+        persistent?.abort();
         await session?.abort();
         await waitPromise;
       },
       wait: () => waitPromise,
-      async steer(text) {
+      async steer(text, event) {
         if (request.compact || monitor.stopped || aborted || extensionStage !== "runtime" || !session?.isStreaming) return false;
+        if (persistent?.isBlocked) return false;
+        if (event !== undefined) return persistent?.notify(event, text) ?? false;
         // Enqueue literal user text through Pi's public steering queue. The
         // higher-level input handler can expand commands and await extensions;
         // neither is needed for text on a specific, already running turn.
+        persistent?.steer(text);
         session.agent.steer({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
         return true;
       }

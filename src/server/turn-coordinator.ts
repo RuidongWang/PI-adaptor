@@ -1,4 +1,5 @@
 import { AgentDriver, textFromToolResult, type AgentEvent, type AgentTurnHandle, type AgentTurnRequest } from "../agent/driver.js";
+import { beginPersistent, defaultBudget, parsePersistent, terminalState, type PersistentState } from "../persistent/state.js";
 import { parseTurnBudget, type TurnProgress } from "../agent/turn-progress.js";
 import type { HostConfig } from "../config.js";
 import { HostError } from "../errors.js";
@@ -78,6 +79,16 @@ export type QueuedTurnStart = {
 };
 
 export type TurnProvider = Awaited<ReturnType<ProviderStore["list"]>>[number];
+
+function checkPersistentModels(state: PersistentState, provider: TurnProvider | undefined, modelId: string | null | undefined) {
+  const { plannerModelId, reviewModelId, nativeReasoning } = state.options;
+  if (!provider || !modelId || [modelId, plannerModelId, reviewModelId].some(id => id && !provider.models.some(model => model.id === id))) {
+    throw new HostError("PROVIDER_NOT_CONFIGURED", "Select available models from the same provider for persistent mode");
+  }
+  if (nativeReasoning && (provider.protocol !== "openai-responses" || modelId !== "gpt-6.3-astra")) {
+    throw new HostError("CAPABILITY_UNAVAILABLE", "Native persistent reasoning requires GPT-6.3 Astra on Responses");
+  }
+}
 
 function providerCredentialScope(provider: TurnProvider | undefined): string | undefined {
   if (!provider) return undefined;
@@ -292,7 +303,11 @@ export class TurnCoordinator {
   async startTurn(params: Record<string, unknown>, compact = false, submittingDevice?: string) {
     if (this.deps.isShuttingDown()) throw new HostError("CAPABILITY_UNAVAILABLE", "host is shutting down");
     const sessionId = str(params.sessionId, "sessionId");
-    const budget = parseTurnBudget(params.budget);
+    const start = parsePersistent(params.persistent);
+    if (start && compact) throw new HostError("INVALID_ARGUMENT", "Cannot combine compaction with persistent execution");
+    if (start && !this.deps.driver.supportsPersistent) throw new HostError("CAPABILITY_UNAVAILABLE", "Persistent mode unavailable");
+    const limits = parseTurnBudget(params.budget);
+    const budget = start ? { ...defaultBudget, ...limits } : limits;
     if ((compact || budget) && !this.deps.driver.supportsTurnControls) {
       throw new HostError("CAPABILITY_UNAVAILABLE", "driver does not support turn controls");
     }
@@ -327,6 +342,21 @@ export class TurnCoordinator {
       this.assertProviderKey(provider, apiKey, params.providerBinding);
       if (this.deps.isShuttingDown()) throw new HostError("CAPABILITY_UNAVAILABLE", "host is shutting down");
       const previousActivity = this.sessionActivity(sessionId);
+      let persistent: PersistentState | undefined;
+      if (start) {
+        const previous = start.resumeTurnId ? this.getTurn(start.resumeTurnId) : undefined;
+        if (previous) {
+          if (previous.sessionId !== sessionId) throw new HostError("NOT_FOUND", "Checkpoint unavailable");
+          if (!previous.persistent || !previous.settledAt || !["paused", "blocked", "budget_exhausted", "uncertain", "needs_input"].includes(previous.persistent.phase) ||
+              [...this.turns.values()].some(turn => turn.persistent?.previousTurnId === previous.id)) {
+            throw new HostError("CONFLICT", "Checkpoint already resumed or no longer resumable");
+          }
+          if (this.sessionBusy(sessionId)) throw new HostError("SESSION_BUSY", "Resume requires an idle session");
+        }
+        persistent = beginPersistent(start, text, previous?.persistent);
+        checkPersistentModels(persistent, provider, session.modelId);
+      }
+      const checkpoint = persistent ? { persistent, implicitTokenLimit: limits?.maxTokens === undefined } : {};
       if (this.sessionBusy(sessionId)) {
         if (admission === "reject_if_busy") {
           throw new HostError("SESSION_BUSY", "session already has a running or queued turn");
@@ -348,6 +378,7 @@ export class TurnCoordinator {
           id: queuedId,
           ...(submittingDevice ? { submittingDevice } : {}),
           ...(budget ? { budget } : {}),
+          ...checkpoint,
           sessionId,
           status: "queued",
           createdAt: new Date().toISOString(),
@@ -389,6 +420,7 @@ export class TurnCoordinator {
         id: turnId,
         ...(submittingDevice ? { submittingDevice } : {}),
         ...(budget ? { budget } : {}),
+        ...checkpoint,
         ...(compact ? { compact } : {}),
         sessionId,
         status: "running",
@@ -429,6 +461,8 @@ export class TurnCoordinator {
     const sessionId = str(params.sessionId, "sessionId");
     const turnId = str(params.turnId, "turnId");
     const text = str(params.text, "text");
+    const event = params.event === undefined ? undefined : str(params.event, "event");
+    if (event !== undefined && (!event.trim() || event.length > 480)) throw new HostError("INVALID_ARGUMENT", "Invalid event name");
     if (!text.trim() || Buffer.byteLength(text, "utf8") > MAX_STEERING_TEXT_BYTES) {
       throw new HostError("INVALID_ARGUMENT", "steering text must be nonempty and at most 16 KiB", { field: "text" });
     }
@@ -440,13 +474,16 @@ export class TurnCoordinator {
       if (turn.compact || this.sessionActivity(sessionId).activeTurnId !== turnId || turn.stopRequested || this.settlements.has(turnId) || !turn.handle?.steer) {
         throw new HostError("CONFLICT", "turn is no longer accepting steering");
       }
+      if (event && (turn.persistent?.phase !== "waiting_event" || turn.persistent.event !== event)) {
+        throw new HostError("CONFLICT", "No matching event wait on this turn");
+      }
       if ((turn.steeringMessages ?? 0) >= MAX_STEERING_MESSAGES_PER_TURN) {
         throw new HostError("RATE_LIMITED", "steering limit reached for this turn");
       }
       turn.steeringMessages = (turn.steeringMessages ?? 0) + 1;
       // Initiate delivery before releasing the turn check, but never hold the
       // session lock while the worker might need to ask for tool approval.
-      return { turn, delivery: turn.handle.steer(text).catch(() => undefined) };
+      return { turn, delivery: turn.handle.steer(text, event).catch(() => undefined) };
     });
     const accepted = await delivery;
     if (accepted === undefined) {
@@ -466,8 +503,8 @@ export class TurnCoordinator {
     return turn;
   }
 
-  stopTurn(turnId: string, status: "interrupted" | "canceled") {
-    return this.turnStopLocks.run(turnId, () => this.stopTurnOnce(turnId, status));
+  stopTurn(turnId: string, status: "interrupted" | "canceled", pause = false) {
+    return this.turnStopLocks.run(turnId, () => this.stopTurnOnce(turnId, status, pause));
   }
 
   readApproval(params: Record<string, unknown>, deviceRole: string) {
@@ -564,6 +601,7 @@ export class TurnCoordinator {
       settledAt: turn.settledAt,
       ...(turn.startedAt ? { startedAt: turn.startedAt } : {}),
       ...(turn.submittingDevice ? { submittingDevice: turn.submittingDevice } : {}),
+      ...(turn.persistent ? { persistent: turn.persistent } : {}),
       ...(turn.budget ? { budget: turn.budget } : {}),
       ...(turn.compact ? { compact: true } : {}),
       ...(turn.progress ? { progress: turn.progress } : {}),
@@ -585,6 +623,7 @@ export class TurnCoordinator {
   ): Promise<TurnState> {
     const turn = this.getTurn(turnId);
     if (turn.stopRequested || !ACTIVE_TURN_STATUSES.has(turn.status)) return turn;
+    if (turn.persistent) checkPersistentModels(turn.persistent, provider, session.modelId);
     const skills = this.deps.driver.appendsPrompt ? await this.deps.skills.activeSkills() : undefined;
     const images = [];
     for (const id of attachmentIds) {
@@ -616,6 +655,7 @@ export class TurnCoordinator {
       cwd: session.projectPath,
       sessionDir: this.deps.config.sessionRoots[0]!,
       sessionFile: nativePath,
+      ...(turn.persistent ? { persistent: structuredClone(turn.persistent), implicitTokenLimit: !!turn.implicitTokenLimit } : {}),
       ...(turn.budget ? { budget: turn.budget } : {}),
       ...(turn.compact ? { compact: true } : {}),
       allowedHttpProviderOrigins: this.deps.config.allowedHttpProviderOrigins,
@@ -705,7 +745,7 @@ export class TurnCoordinator {
           const current = this.turns.get(turn.id);
           if (current && ACTIVE_TURN_STATUSES.has(current.status) && !current.stopRequested) {
             await this.handleAgentEvent(session.id, turn.id, {
-              kind: failed ? "turn.failed" : "turn.completed",
+              kind: failed || current.persistent ? "turn.failed" : "turn.completed",
               payload: failed ? { error: "Agent turn failed; sensitive error details withheld" } : {}
             });
           }
@@ -735,6 +775,7 @@ export class TurnCoordinator {
       const pending = this.settlements.get(turnId) ?? { status, ...(settledReason ? { reason: settledReason } : {}), error, settledAt: new Date().toISOString(), timer: undefined };
       this.settlements.set(turnId, pending);
       const candidate = { ...turn, status: pending.status, settledAt: pending.settledAt, ...(pending.reason ? { settledReason: pending.reason } : {}) };
+      if (turn.persistent) candidate.persistent = terminalState(turn.persistent, pending.status, pending.reason);
       try {
         for (const id of await this.deps.turnStore.upsert({ ...this.toRecord(candidate), eventPending: true })) this.forgetTurn(id);
         await this.publishPendingTerminal(candidate, pending.error);
@@ -962,7 +1003,17 @@ export class TurnCoordinator {
       await this.deps.sessionLocks.run(sessionId, async () => {
         const turn = this.getTurn(turnId);
         if (!ACTIVE_TURN_STATUSES.has(turn.status)) return;
-        if (event.kind === "agent.progress") turn.progress = payload.progress as TurnProgress;
+        if (event.kind === "agent.progress") {
+          const progress = payload.progress as TurnProgress;
+          if (turn.persistent && payload.persistent) {
+            // Task queries can read this object without taking the session lock.
+            // Publish a checkpoint only once its journal entry is durable.
+            const persistent = payload.persistent as PersistentState;
+            await this.saveTurn({ ...turn, progress, persistent });
+            turn.persistent = persistent;
+          }
+          turn.progress = progress;
+        }
         if (turn.stopRequested) return;
         await this.deps.emit("session", event.kind, { turn: this.publicTurn(turn) }, { sessionId, turnId });
       });
@@ -1066,8 +1117,9 @@ export class TurnCoordinator {
     );
   }
 
-  private async stopTurnOnce(turnId: string, status: "interrupted" | "canceled" | "failed") {
+  private async stopTurnOnce(turnId: string, status: "interrupted" | "canceled" | "failed", pause = false) {
     const turn = this.getTurn(turnId);
+    if (pause && (!turn.persistent || turn.status === "queued")) throw new HostError("INVALID_ARGUMENT", "Only a running persistent turn can pause");
     if (!ACTIVE_TURN_STATUSES.has(turn.status) && turn.status !== "queued") {
       return { turn: this.publicTurn(turn) };
     }
@@ -1090,13 +1142,14 @@ export class TurnCoordinator {
       await (this.turnEventChains.get(turnId) ?? Promise.resolve());
     }
     const queued = this.queuedStarts.get(turn.sessionId);
-    if (status === "interrupted" && queued && queued.length > 0) {
+    if (status === "interrupted" && !pause && queued && queued.length > 0) {
       for (const entry of queued) {
         await this.settleTurn(entry.turnId, "canceled");
       }
     }
     const expired = status === "failed";
-    if (!(await this.settleTurn(turnId, status, expired ? "budget_time" : undefined, false,
+    const reason = expired ? "budget_time" : pause || (turn.persistent && this.deps.isShuttingDown()) ? "persistent_paused" : undefined;
+    if (!(await this.settleTurn(turnId, status, reason, false,
       expired ? "Turn time budget exhausted" : undefined))) return { turn: this.publicTurn(turn) };
     void this.drainQueue(turn.sessionId);
     return { turn: this.publicTurn(turn) };

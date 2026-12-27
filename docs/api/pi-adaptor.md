@@ -749,6 +749,47 @@ ACK 仅推进本连接对应订阅的已投递游标。回放和实时事件共�
 - `task/notifications {enabled?:boolean}` → `{available,enabled}`。省略参数只读，显式布尔值修改开关，设置相同值幂等。默认关闭；管理员只能配置一台设备及受保护的 Bark 密钥文件。限该设备提交的待审批、最终成功和失败，按轮次、事件及审批 ID/版本去重；队列最多 1000 项，24 小时过期，最多尝试 5 次。每次投递前核对撤销、任务和审批有效性。外部接收与手机送达不是同一承诺。
 - `task/resolve {locator:uuid}` → `{turn,notice:{kind,sessionId,turnId,approvalId?,revision?},actionable}`。`kind` 为 `approval|completed|failed`。链接 `pi-ios://task/<设备 ID 的 SHA-256 前 24 个小写十六进制字符>/<随机 UUID>` 没有操作权限。只有未过期、仍匹配该设备的定位符才可解析；旧审批返回 `actionable:false`。进入审批需重新获取会话快照及当前版本，用户明确决定后单独调用 `approval/respond`，大参数仍需校验完整输入摘要。
 
+### 8.1.3 持续执行
+
+仅在 `capabilities.persistentMode` 为真时，在 `turn/start` 传入顶层 `persistent`。省略该字段沿用普通模式。iOS 输入区的 ∞ 只作用于下一次发送，发送后会重置。可以在「持续执行」里选模型、验收条件或纯文本模式。
+
+```json
+{
+  "sessionId": "session-id",
+  "input": { "text": "总结变更并给出复查步骤" },
+  "persistent": {
+    "enabled": true,
+    "acceptanceCriteria": ["列明尚未验证的部分"],
+    "requiredText": ["复查步骤"],
+    "adaptiveThinking": true,
+    "review": true
+  },
+  "budget": { "maxRequests": 12 },
+  "context": { "idempotencyKey": "summary-1" }
+}
+```
+
+- 初始目标取自非空 `input.text`，最多 16384 个 UTF-16 单元。两组条件各最多 10 条，每条最多 480 个 UTF-16 单元。`requiredText` 对最终回答区分大小写逐条匹配。`acceptanceCriteria` 由模型审查。空答、输出被截断、原文缺失或检测到构建与测试失败时，Host 在同一轮追加隐藏反馈，不伪造用户消息。连续 3 次无进展或用尽 3 次重新规划后仍需重新规划时停止。
+- `plannerModelId` 可选，提供后先规划。`review` 默认开启，默认由当前模型在独立上下文中审查，可用 `reviewModelId` 指定其他模型。两个辅助模型必须属于当前服务商，使用同一临时凭据，均不提供工具。无效审查结果按未验证停止。关闭审查后保留程序化检查。`persistent.verification` 的 `checked` 仅表示原文匹配，`reviewed` 表示模型审查通过，`unconfirmed` 表示缺少验证。工作区文件和测试证据见 `turn/report`。
+- `textOnly:true` 关闭执行工具，适用于只支持文本生成的模型。支持工具时，模型可以调用 `get_time`、`update_progress`、`sleep_until`、`wait_for_event`、`request_input`、`submit_completion`。沿用会话的工具审批策略。拒绝审批或要求补充信息会结束本轮，保留待确认的检查点。已启用任务提醒的设备会收到不含目标和问题正文的提示。
+- `adaptiveThinking` 默认开启，依据模型声明的档位、规划难度及进展调整执行模型的思考强度。`nativeReasoning:true` 仅限支持原生持续推理的 `gpt-6.3-astra` 和 `openai-responses`。使用 [Responses 持续推理](https://developers.openai.com/api/docs/guides/persistent-reasoning/) 的 24 小时推理期限与 clock，省略 effort。Host 在当前进程内按顺序回传完整输出项，禁用服务端存储。上下文前缀变化时停止，恢复会生成新的原生推理上下文。
+- 持续模式未指定的预算项分别使用 7200 秒、100 次模型请求、100 万 Token。规划、执行、审查和重试合并计量，休眠和审批消耗时间。若服务商不报告用量，默认 Token 上限只能统计已报告部分，`progress.missingUsage` 为真。显式指定 `budget.maxTokens` 时缺少用量即停止。
+
+`agent.progress`、会话快照和任务记录的 `turn.persistent` 包含执行阶段、目标、补充要求、进展、失败尝试、验收次数和下一步。检查点随任务记录保存，受任务保留期限约束。手机断开连接时 Host 继续工作。等待阶段 `sleeping` 或 `waiting_event` 带有 `wakeAt`，单次等待最多 24 小时，期间不轮询模型。普通引导可提前唤醒。已认证的事件生产方可在 `turn/steer` 另外传入与 `turn.persistent.event` 相等的 `event` 字段，文本作为工具结果交付，错误名称或非等待阶段返回 `CONFLICT`。事件沿用引导的幂等和次数限制，Host 不会自行订阅外部 CI。
+
+向 `turn/interrupt` 传入 `pause:true` 可暂停运行中的持续任务，释放 Worker，保留后续排队任务。普通中止和取消不提供恢复。Host 异常重启后将未确认任务标成 `uncertain`，不自动回放。请先核对会话与实际操作结果，再在同一空闲会话用新的幂等键、凭据和本轮预算发送以下请求。
+
+```json
+{
+  "sessionId": "session-id",
+  "input": { "text": "已核对已有结果，请继续完成复查步骤" },
+  "persistent": { "enabled": true, "resumeTurnId": "turn-id", "confirmResume": true },
+  "context": { "idempotencyKey": "summary-resume-1" }
+}
+```
+
+仅 `paused`、`needs_input`、`blocked`、`budget_exhausted`、`uncertain` 可恢复。新轮次通过 `previousTurnId` 指向原轮次，继承原目标、选项和检查点，重置停滞与重规划计数。每个检查点只可恢复一次。恢复不会回滚已发生的外部操作。
+
 ### 8.2 中断与取消
 
 `turn/interrupt` 与 `turn/cancel`：`{"turnId":"turn_uuid","context":{"requestId":"req","idempotencyKey":"key"}}`。结果：`{"turn":{}}`。

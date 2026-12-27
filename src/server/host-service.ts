@@ -352,6 +352,7 @@ export class HostService {
         turnSteering: this.driver.supportsSteering === true,
         turnProgress: this.driver.supportsTurnControls === true,
         turnBudget: this.driver.supportsTurnControls === true,
+        persistentMode: this.driver.supportsPersistent === true,
         manualCompaction: this.driver.supportsTurnControls === true,
         projectFiles: true,
         promptEnhancement: true
@@ -572,7 +573,8 @@ export class HostService {
         if (Object.keys(params).some(key => key !== "locator")) throw new HostError("INVALID_ARGUMENT");
         return this.delivery.resolve(auth.device.deviceId, str(params.locator, "locator"));
       case "turn/interrupt":
-        return this.turnCoordinator.stopTurn(str(params.turnId, "turnId"), "interrupted");
+        if (params.pause !== undefined && typeof params.pause !== "boolean") throw new HostError("INVALID_ARGUMENT");
+        return this.turnCoordinator.stopTurn(str(params.turnId, "turnId"), "interrupted", params.pause === true);
       case "turn/cancel":
         return this.turnCoordinator.stopTurn(str(params.turnId, "turnId"), "canceled");
       case "approval/respond":

@@ -1,3 +1,4 @@
+import { terminalState, type PersistentState } from "../persistent/state.js";
 import { join } from "node:path";
 import type { TurnBudget, TurnProgress } from "../agent/turn-progress.js";
 import { CachedJsonDocument } from "../util/cached-json-document.js";
@@ -14,6 +15,8 @@ export type TurnRecord = {
   settledAt: string | null;
   settledReason?: string;
   budget?: TurnBudget;
+  persistent?: PersistentState;
+  implicitTokenLimit?: boolean;
   progress?: TurnProgress;
   compact?: boolean;
   eventPending?: boolean;
@@ -105,6 +108,7 @@ export class TurnStore {
       for (const turn of data.turns) {
         if (!ACTIVE_TURN_STATUSES.has(turn.status)) continue;
         turn.status = "uncertain";
+        if (turn.persistent) turn.persistent = terminalState(turn.persistent, "uncertain");
         turn.settledAt = now.toISOString();
         turn.settledReason = "agent_restarted_unconfirmed";
       }

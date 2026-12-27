@@ -18,6 +18,7 @@ type State = { deviceId: string; enabled: boolean; enabledSince?: number; entrie
 type Options = {
   dataDir: string;
   settings: NotificationSettings;
+  needsInput?: (turnId: string) => boolean;
   eligible: (notice: TaskNotice) => Promise<boolean>;
   send?: (body: object) => Promise<void>;
 };
@@ -145,7 +146,7 @@ export class TaskNotifications {
         if (await this.options.eligible(entry) && this.running && await this.resolve(entry.locator, deviceId)) {
           await (this.options.send ?? deliver)({
             device_key: key, title: "PI-IOS", group: "PI-IOS", id: entry.locator,
-            body: entry.kind === "approval" ? "有任务需要审批" : "任务已结束",
+            body: entry.kind === "approval" ? "有任务需要审批" : this.options.needsInput?.(entry.turnId) ? "持续任务需要你补充信息" : "任务已结束",
             url: `pi-ios://task/${sha256(deviceId).slice(0, 24)}/${entry.locator}`
           });
         }

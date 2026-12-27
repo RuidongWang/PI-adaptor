@@ -1026,6 +1026,75 @@
       ],
       "additionalProperties": false
     },
+    "persistentLines": {
+      "type": "array",
+      "maxItems": 10,
+      "items": { "type": "string", "minLength": 1, "maxLength": 480 }
+    },
+    "persistentOptions": {
+      "type": "object",
+      "properties": {
+        "enabled": { "const": true },
+        "plannerModelId": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "reviewModelId": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "review": { "type": "boolean" },
+        "adaptiveThinking": { "type": "boolean" },
+        "nativeReasoning": { "type": "boolean" },
+        "textOnly": { "type": "boolean" },
+        "acceptanceCriteria": { "$ref": "#/$defs/persistentLines" },
+        "requiredText": { "$ref": "#/$defs/persistentLines" }
+      },
+      "required": [ "enabled" ],
+      "additionalProperties": false
+    },
+    "persistentStart": {
+      "oneOf": [
+        { "$ref": "#/$defs/persistentOptions" },
+        {
+          "type": "object",
+          "properties": {
+            "enabled": { "const": true },
+            "resumeTurnId": { "$ref": "#/$defs/id" },
+            "confirmResume": { "const": true }
+          },
+          "required": [ "enabled", "resumeTurnId", "confirmResume" ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "persistentState": {
+      "type": "object",
+      "properties": {
+        "options": { "$ref": "#/$defs/persistentOptions" },
+        "goal": { "type": "string", "minLength": 1, "maxLength": 16384 },
+        "phase": {
+          "enum": [ "planning", "working", "reviewing", "replanning", "sleeping", "waiting_event", "needs_input", "paused", "blocked", "budget_exhausted", "uncertain", "stopped", "completed" ]
+        },
+        "constraints": { "$ref": "#/$defs/persistentLines" },
+        "criteria": { "$ref": "#/$defs/persistentLines" },
+        "completed": { "$ref": "#/$defs/persistentLines" },
+        "remaining": { "$ref": "#/$defs/persistentLines" },
+        "failedApproaches": { "$ref": "#/$defs/persistentLines" },
+        "failedChecks": { "type": "array", "maxItems": 10, "items": { "type": "string", "pattern": "^[a-f0-9]{64}$" } },
+        "evidence": { "$ref": "#/$defs/persistentLines" },
+        "nextAction": { "type": "string", "maxLength": 480 },
+        "verification": {
+          "enum": [ "unconfirmed", "checked", "reviewed" ]
+        },
+        "checks": { "type": "integer", "minimum": 0 },
+        "continuations": { "type": "integer", "minimum": 0 },
+        "replans": { "type": "integer", "minimum": 0 },
+        "stalled": { "type": "integer", "minimum": 0 },
+        "lastProgressAt": { "$ref": "#/$defs/timestamp" },
+        "previousTurnId": { "$ref": "#/$defs/id" },
+        "wakeAt": { "$ref": "#/$defs/timestamp" },
+        "event": { "type": "string", "minLength": 1, "maxLength": 480 },
+        "thinkingLevel": { "type": "string" },
+        "reasoningDeadline": { "$ref": "#/$defs/timestamp" }
+      },
+      "required": [ "options", "goal", "phase", "constraints", "criteria", "completed", "remaining", "failedApproaches", "evidence", "nextAction", "verification", "checks", "continuations", "replans", "stalled", "lastProgressAt" ],
+      "additionalProperties": false
+    },
     "turnBudget": {
       "type": "object",
       "properties": {
@@ -1084,6 +1153,7 @@
         "startedAt": { "$ref": "#/$defs/timestamp" },
         "budget": { "$ref": "#/$defs/turnBudget" },
         "progress": { "$ref": "#/$defs/turnProgress" },
+        "persistent": { "$ref": "#/$defs/persistentState" },
         "compact": { "type": "boolean" },
         "id": {
           "$ref": "#/$defs/id"
@@ -3100,6 +3170,7 @@
               "type": "boolean"
             },
             "turnProgress": { "type": "boolean" },
+            "persistentMode": { "type": "boolean" },
             "taskHistory": { "type": "boolean" },
             "tokenUsage": { "type": "boolean" },
             "taskReports": { "type": "boolean" },
@@ -4119,6 +4190,7 @@
     "params_turnStart": {
       "type": "object",
       "properties": {
+        "persistent": { "$ref": "#/$defs/persistentStart" },
         "budget": { "$ref": "#/$defs/turnBudget" },
         "sessionId": {
           "$ref": "#/$defs/id"
@@ -4200,6 +4272,7 @@
     "params_turnSteer": {
       "type": "object",
       "properties": {
+        "event": { "type": "string", "minLength": 1, "maxLength": 480 },
         "sessionId": {
           "$ref": "#/$defs/id"
         },
@@ -4422,6 +4495,7 @@
     "params_turnInterrupt": {
       "type": "object",
       "properties": {
+        "pause": { "type": "boolean" },
         "turnId": {
           "$ref": "#/$defs/id"
         },

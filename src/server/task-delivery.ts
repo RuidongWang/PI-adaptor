@@ -22,6 +22,7 @@ function summary(turn: TurnRecord, source: TurnSource) {
     id: turn.id, sessionId: turn.sessionId, status: waiting ? "waiting_approval" : turn.status,
     createdAt: turn.createdAt, settledAt: turn.settledAt, settledReason: turn.settledReason ?? null,
     ...(turn.startedAt ? { startedAt: turn.startedAt } : {}), ...(turn.compact ? { compact: true } : {}),
+    ...(turn.persistent ? { persistent: turn.persistent } : {}),
     ...(turn.budget ? { budget: turn.budget } : {}), ...(turn.progress ? { progress: turn.progress } : {})
   };
 }
@@ -42,6 +43,7 @@ export class TaskDelivery {
     const settings = config.taskNotifications;
     if (settings) this.reminders = new TaskNotifications({
       dataDir: config.dataDir, settings,
+      needsInput: id => this.source().turns.get(id)?.persistent?.phase === "needs_input",
       eligible: async notice => {
         const devices = await tokens.listDevices();
         if (!devices.some(device => device.deviceId === settings.deviceId && !device.revokedAt)) return false;
@@ -148,7 +150,14 @@ export class TaskDelivery {
           (right.settledAt ?? right.createdAt).localeCompare(left.settledAt ?? left.createdAt) || right.id.localeCompare(left.id));
       page = { deviceId, limit, rows, expires: now + 60_000, offset: 0 };
     }
-    const turns = page.rows.slice(page.offset, page.offset + limit);
+    // A full page of checkpoints can exceed the client's 1 MiB receive limit.
+    const turns: Page["rows"] = [];
+    let bytes = 0;
+    for (const row of page.rows.slice(page.offset, page.offset + limit)) {
+      bytes += Buffer.byteLength(JSON.stringify(row)) + 1;
+      if (turns.length && bytes > 768 * 1024) break;
+      turns.push(row);
+    }
     page.offset += turns.length;
     const result = { turns, total: page.rows.length, retention: MAX_TERMINAL_TURNS };
     if (page.offset === page.rows.length) return result;

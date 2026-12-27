@@ -9,13 +9,14 @@ type Call =
 type Message = (Call & { id: number }) | { method: "event"; event: AgentEvent } | { method: "done" }
   | { method: "steerResult"; id: number; accepted: boolean };
 type Reply = { id: number; result?: unknown; failed?: boolean } | { abort: true }
-  | { steer: true; id: number; text: string; expiresAt: number };
+  | { steer: true; id: number; text: string; event?: string; expiresAt: number };
 type Input = { agentDir: string; request: Omit<AgentTurnRequest, "onEvent" | "onSessionReadOnly" | "extensions" | "requestApproval">; extensionIdentity?: { hostId: string; configRevision: string } };
 
 export class WorkerAgentDriver implements AgentDriver {
   readonly appendsPrompt = true;
   readonly supportsSteering = true;
   readonly supportsTurnControls = true;
+  readonly supportsPersistent = true;
   constructor(private readonly agentDir: string) {}
 
   start(request: AgentTurnRequest) {
@@ -56,7 +57,7 @@ export class WorkerAgentDriver implements AgentDriver {
       turnId: request.turnId,
       wait: () => wait,
       abort: async () => { worker.postMessage({ abort: true }); await wait; },
-      steer: (text: string) => {
+      steer: (text: string, event?: string) => {
         if (done || exited) return Promise.resolve(false);
         const id = ++nextSteerId;
         const timeout = 5_000;
@@ -71,7 +72,7 @@ export class WorkerAgentDriver implements AgentDriver {
           const timer = setTimeout(finish, timeout);
           timer.unref();
           steering.set(id, finish);
-          try { worker.postMessage({ steer: true, id, text, expiresAt } satisfies Reply); }
+          try { worker.postMessage({ steer: true, id, text, ...(event ? { event } : {}), expiresAt } satisfies Reply); }
           catch { finish(); }
         });
       }
@@ -103,7 +104,7 @@ if (parentPort && workerData?.request && workerData?.agentDir) {
     if ("abort" in reply) { void handle.abort(); return; }
     if ("steer" in reply) {
       // A stalled worker must not enqueue an expired request after Host timed out.
-      const accepted = Date.now() < reply.expiresAt && await handle.steer?.(reply.text) === true;
+      const accepted = Date.now() < reply.expiresAt && await handle.steer?.(reply.text, reply.event) === true;
       port.postMessage({ method: "steerResult", id: reply.id, accepted } satisfies Message);
       return;
     }
