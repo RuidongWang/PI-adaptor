@@ -4,7 +4,8 @@ import { HostError } from "../errors.js";
 const limits = { maxRequests: 1000, maxTokens: 100_000_000, maxSeconds: 86_400 };
 export type TurnBudget = Partial<typeof limits>;
 
-export function parseTurnBudget(value: unknown): TurnBudget | undefined {
+// Only persistent turns distinguish omitted defaults from an explicit unlimited (0).
+export function parseTurnBudget(value: unknown, persistent = false): TurnBudget | undefined {
   if (value === undefined) return undefined;
   if (!value || typeof value !== "object" || Array.isArray(value) || !Object.keys(value).length) {
     throw new HostError("INVALID_ARGUMENT", "budget requires at least one limit");
@@ -12,7 +13,7 @@ export function parseTurnBudget(value: unknown): TurnBudget | undefined {
   const budget: TurnBudget = {};
   for (const [name, amount] of Object.entries(value)) {
     const key = name as keyof TurnBudget;
-    if (!Object.hasOwn(limits, key) || !Number.isSafeInteger(amount) || amount < 1 || amount > limits[key]) {
+    if (!Object.hasOwn(limits, key) || !Number.isSafeInteger(amount) || amount < (persistent ? 0 : 1) || amount > limits[key]) {
       throw new HostError("INVALID_ARGUMENT", "invalid turn budget limit", { field: "budget" });
     }
     budget[key] = amount;
@@ -41,8 +42,13 @@ export class TurnMonitor {
   constructor(
     private readonly budget: TurnBudget | undefined,
     private readonly publish: (progress: TurnProgress) => void,
-    private readonly allowMissingUsage = false
+    private allowMissingUsage = false
   ) {}
+
+  updateBudget(budget: TurnBudget, implicitTokenLimit: boolean) {
+    if (this.budget) Object.assign(this.budget, budget);
+    this.allowMissingUsage = implicitTokenLimit;
+  }
 
   snapshot() { return structuredClone(this.progress); }
 
@@ -52,13 +58,12 @@ export class TurnMonitor {
     void this.session?.abort();
   }
 
-  observe(runtime: ModelRuntime) {
-    const stream = runtime.streamSimple.bind(runtime);
-    runtime.streamSimple = (model, context, options) => {
+  metered(stream: ModelRuntime["streamSimple"]): ModelRuntime["streamSimple"] {
+    return (model, context, options) => {
       options?.signal?.throwIfAborted();
       const { maxRequests, maxTokens } = this.budget ?? {};
       if (maxRequests && this.progress.requests >= maxRequests) this.stop("budget_requests");
-      const remaining = maxTokens === undefined ? undefined : maxTokens - this.progress.tokens.total;
+      const remaining = maxTokens ? maxTokens - this.progress.tokens.total : undefined;
       if (remaining !== undefined && remaining <= 0) this.stop("budget_tokens");
       if (this.stopped) throw new Error("Turn execution budget exhausted");
       this.progress.requests++;
@@ -83,6 +88,8 @@ export class TurnMonitor {
         totals.total += used;
         if (used === 0) this.progress.missingUsage = true;
         if (this.progress.sessionTokens !== undefined) this.progress.sessionTokens += used;
+        // A user can edit the cap while this request is in flight.
+        const maxTokens = this.budget?.maxTokens;
         if (!maxTokens || message.stopReason === "aborted") return;
         if (!used && !this.allowMissingUsage && message.stopReason !== "error") this.stop("budget_usage_unavailable");
         if (totals.total > maxTokens || (totals.total === maxTokens && message.stopReason !== "stop")) {

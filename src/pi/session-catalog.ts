@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
 import { moduleWorker } from "../util/module-worker.js";
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync, unlinkSync, writeSync, type BigIntStats } from "node:fs";
-import { mkdir, open, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync, realpathSync, statSync, unlinkSync, writeSync, type BigIntStats } from "node:fs";
+import { mkdir, open, readdir, realpath, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { SessionManager, type FileEntry, type SessionEntry, type SessionHeader } from "@earendil-works/pi-coding-agent";
 import { HostError } from "../errors.js";
 import { publicAssistantMessage } from "../providers/runtime.js";
-import { sha256 } from "../util/id.js";
+
 
 export type NativeSession = {
   id: string;
@@ -162,6 +162,10 @@ function hashPrefix(fd: number, size: number, buffer: Buffer): string {
 }
 
 export async function openNativeSessionForWrite(path: string, expectedId?: string): Promise<SessionManager> {
+  return (await nativeWriter(path, expectedId)).manager;
+}
+
+async function nativeWriter(path: string, expectedId?: string) {
   let source: Awaited<ReturnType<typeof readSession>>;
   try {
     source = await readSession(path);
@@ -217,7 +221,9 @@ export async function openNativeSessionForWrite(path: string, expectedId?: strin
       if (fd !== undefined) closeSync(fd);
     }
   };
-  return manager;
+  // Receipts use the precise versions verified by the append, not two new
+  // whole-file reads which could also include a subsequent external write.
+  return { manager, fingerprint: () => prefix.copy().digest("hex") };
 }
 
 const MAX_CACHED_TEXT_BYTES = 32 * 1024 * 1024;
@@ -331,15 +337,10 @@ export class NativeSessionCatalog {
     expectedId?: string
   ): Promise<NativeWriteResult> {
     if (isMainThread) return writeOffThread({ operation: "user", path: sessionPath, text, now, expectedId });
-    const beforeBytes = await readFile(sessionPath);
-    const manager = await openNativeSessionForWrite(sessionPath, expectedId);
+    const { manager, fingerprint } = await nativeWriter(sessionPath, expectedId);
+    const fingerprintBefore = fingerprint();
     const entryId = manager.appendMessage({ role: "user", content: text, timestamp: now });
-    return {
-      entryId,
-      file: sessionPath,
-      fingerprintBefore: sha256(beforeBytes),
-      fingerprintAfter: sha256(readFileSync(sessionPath))
-    };
+    return { entryId, file: sessionPath, fingerprintBefore, fingerprintAfter: fingerprint() };
   }
 
   async appendSessionInfo(sessionPath: string, title: string, expectedId?: string): Promise<string> {

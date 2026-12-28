@@ -35,6 +35,15 @@ async function run(): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), "pi-ios-real-direct-wss-"));
   const modelID = "local-test-model";
   const upstreamFailurePath = join(root, "upstream-failed");
+  // The tool must never actually run. Editing the goal should retire its approval,
+  // restart planning, and reach the final review on the same turn.
+  const persistentScript = process.env.DIRECT_IOS_SCENARIO === "persistent" ? [
+    JSON.stringify({ steps: ["wait for build"], criteria: ["include B"], difficulty: "high" }),
+    { name: "wait_for_event", arguments: JSON.stringify({ event: "build", timeoutSeconds: 30 }) },
+    JSON.stringify({ steps: ["write C"], criteria: ["include C"], difficulty: "high" }),
+    "C",
+    JSON.stringify({ action: "completed", reason: "The new acceptance criteria passed" })
+  ] : undefined;
   let modelRequests = 0;
   const model = createModelServer(async (request, response) => {
     for await (const part of request) void part;
@@ -42,7 +51,9 @@ async function run(): Promise<void> {
       response.writeHead(404).end();
       return;
     }
-    if (++modelRequests > 1) {
+    const reply = persistentScript?.[modelRequests];
+    modelRequests++;
+    if (persistentScript ? !reply : modelRequests > 1) {
       await writeFile(upstreamFailurePath, "401");
       response.writeHead(401, { "Content-Type": "application/json" });
       response.end(JSON.stringify({ error: { message: "Forced local upstream failure" } }));
@@ -53,9 +64,16 @@ async function run(): Promise<void> {
       id: "local-fixture", object: "chat.completion.chunk", created: 1, model: modelID,
       choices: [{ index: 0, delta, finish_reason: finishReason }]
     })}\n\n`);
-    writeChunk({ role: "assistant", content: "Reply through " }, null);
-    writeChunk({ content: "direct WSS" }, null);
-    writeChunk({}, "stop");
+    if (typeof reply === "object") {
+      writeChunk({ role: "assistant", tool_calls: [{ index: 0, id: "waiting", type: "function", function: reply }] }, null);
+      writeChunk({}, "tool_calls");
+    } else {
+      writeChunk({ role: "assistant", content: reply ?? "Reply through " }, null);
+      if (!persistentScript) writeChunk({ content: "direct WSS" }, null);
+      writeChunk({}, "stop");
+    }
+    if (persistentScript) response.write(`data: ${JSON.stringify({ id: "local-fixture", object: "chat.completion.chunk",
+      created: 1, model: modelID, choices: [], usage: { prompt_tokens: 12, completion_tokens: 5, total_tokens: 17 } })}\n\n`);
     response.end("data: [DONE]\n\n");
   });
   let service: HostService | undefined;
@@ -78,8 +96,9 @@ async function run(): Promise<void> {
   };
 
   try {
-    const tlsDirectory = join(root, "tls");
-    await mkdir(tlsDirectory, { mode: 0o700 });
+    const home = join(root, ".pi-adaptor");
+    const tlsDirectory = join(home, "tls");
+    await mkdir(tlsDirectory, { mode: 0o700, recursive: true });
     await chmod(tlsDirectory, 0o700);
     const certificateFile = join(tlsDirectory, "direct-cert.pem");
     const privateKeyFile = join(tlsDirectory, "direct-key.pem");
@@ -96,9 +115,7 @@ async function run(): Promise<void> {
     await chmod(privateKeyFile, 0o600);
 
     const config = parseHostConfig([
-      "--home", root,
-      "--data-dir", join(root, "data"),
-      "--agent-dir", join(root, "agent"),
+      "--home", home,
       "--port", "0",
       "--direct",
       "--direct-host", "127.0.0.1",

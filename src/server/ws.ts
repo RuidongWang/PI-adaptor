@@ -5,12 +5,26 @@ import type { Duplex } from "node:stream";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { DirectConfig } from "../config.js";
 import { HostError, asHostError } from "../errors.js";
+import { validateParams, validRequestId } from "./contract.js";
 import { loadDirectTlsIdentity, type DirectTlsIdentity } from "../security/direct-tls.js";
 import { HISTORY_TEXT_CHUNK_BYTES, HostService, SUBSCRIPTION_BYTE_LIMIT, SUBSCRIPTION_EVENT_LIMIT } from "./host-service.js";
 import { MAX_IMAGE_BYTES, MAX_READ_CHUNK_BYTES } from "../media/blob-store.js";
 import type { Cursor, HostEvent } from "../events/journal.js";
 
 const RACP_PATH = "/v1/racp/ws";
+// Keep one bounded lane for media in addition to each subscription's ACK window.
+const SOCKET_BYTE_LIMIT = SUBSCRIPTION_BYTE_LIMIT + 4 * Math.ceil(MAX_READ_CHUNK_BYTES * 4 / 3) + 64 * 1024;
+const encodedEvents = new WeakMap<HostEvent, { text: string; bytes: number }>();
+function encodeEvent(event: HostEvent) {
+  let frame = encodedEvents.get(event);
+  if (!frame) {
+    const text = JSON.stringify({ jsonrpc: "2.0", method: "events/event", params: { event } });
+    frame = { text, bytes: Buffer.byteLength(text) };
+    encodedEvents.set(event, frame);
+  }
+  return frame;
+}
+
 const V2_PROTOCOL = "pi-racp.v2.jsonrpc";
 type RacpProtocol = typeof V2_PROTOCOL;
 type ListenerKind = "loopback" | "direct";
@@ -74,9 +88,8 @@ export class SocketDeviceRegistry {
   sendEvent(socket: WebSocket, id: string, event: HostEvent): boolean {
     const window = this.bySocket.get(socket)?.subscriptions.get(id);
     if (!window || socket.readyState !== socket.OPEN) return false;
-    const text = JSON.stringify({ jsonrpc: "2.0", method: "events/event", params: { event } });
-    const bytes = Buffer.byteLength(text);
-    if (socket.bufferedAmount + bytes > SUBSCRIPTION_BYTE_LIMIT || window.bytes + bytes > SUBSCRIPTION_BYTE_LIMIT || window.frames.length >= SUBSCRIPTION_EVENT_LIMIT) return false;
+    const { text, bytes } = encodeEvent(event);
+    if (socket.bufferedAmount + bytes > SOCKET_BYTE_LIMIT || window.bytes + bytes > SUBSCRIPTION_BYTE_LIMIT || window.frames.length >= SUBSCRIPTION_EVENT_LIMIT) return false;
     socket.send(text);
     if (event.sequence !== undefined) {
       window.frames.push({ sequence: event.sequence, bytes });
@@ -85,9 +98,11 @@ export class SocketDeviceRegistry {
     return true;
   }
 
-  acknowledge(socket: WebSocket, id: string, sequence: unknown): void {
+  acknowledge(socket: WebSocket, id: string, sequence: unknown, epoch?: unknown): void {
     const window = this.bySocket.get(socket)?.subscriptions.get(id);
-    if (!window) throw new HostError("CURSOR_EXPIRED", "subscription is no longer active");
+    if (!window || (epoch !== undefined && epoch !== window.safe.epoch)) {
+      throw new HostError("CURSOR_EXPIRED", "subscription is no longer active");
+    }
     if (typeof sequence !== "number" || !Number.isSafeInteger(sequence) || sequence < 0) throw new HostError("INVALID_ARGUMENT", "invalid ACK sequence");
     if (sequence <= window.safe.sequence) return;
     const index = window.frames.findIndex(frame => frame.sequence === sequence);
@@ -157,7 +172,13 @@ function credentialHash(token: string): string {
 }
 
 function send(socket: WebSocket, value: unknown): void {
-  if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(value));
+  if (socket.readyState !== socket.OPEN) return;
+  const frame = JSON.stringify(value);
+  if (socket.bufferedAmount + Buffer.byteLength(frame) > SOCKET_BYTE_LIMIT) {
+    socket.close(1013, "client too slow");
+    return;
+  }
+  socket.send(frame);
 }
 
 export type RunningHostServer = {
@@ -198,8 +219,9 @@ export async function startWebSocketServer(
   });
   const sockets = new Set<WebSocket>();
   server.on("connection", (socket, request) => {
+    if (sockets.size >= 64) { socket.terminate(); return; }
     sockets.add(socket);
-    attachConnection(service, registry, socket, request, "loopback");
+    attachConnection(service, registry, socket, request, "loopback", undefined, { count: 240, windowMs: 10_000 });
     socket.on("close", () => sockets.delete(socket));
   });
   return {
@@ -585,7 +607,15 @@ function attachConnection(
   rateLimit?: RateLimit
 ): void {
   socket.on("error", () => undefined);
-  socket.on("close", () => registry.release(socket));
+  let awaitingPong = false;
+  const heartbeat = setInterval(() => {
+    if (awaitingPong || socket.readyState !== socket.OPEN) { socket.terminate(); return; }
+    awaitingPong = true;
+    socket.ping();
+  }, 30_000);
+  heartbeat.unref();
+  socket.on("pong", () => { awaitingPong = false; });
+  socket.on("close", () => { clearInterval(heartbeat); registry.release(socket); });
   const token = tokenFrom(request);
   const handshake = listener === "direct" ? { stage: "initialize" } as DirectHandshake : undefined;
   const window = rateLimit ? { startedAt: Date.now(), count: 0 } : undefined;
@@ -599,7 +629,7 @@ function attachConnection(
     let frame: RequestFrame | undefined;
     try { frame = JSON.parse(text) as RequestFrame; } catch { /* handled as a parse error below */ }
     if (rateLimit && window) {
-      const method = frame?.jsonrpc === "2.0" && handshake?.stage === "ready" ? frame.method : undefined;
+      const method = frame?.jsonrpc === "2.0" && (!handshake || handshake.stage === "ready") ? frame.method : undefined;
       const params = frame?.params as { textRange?: unknown; length?: unknown } | undefined;
       const isHistoryChunk = method === "approval/read" || (method === "session/history" && params?.textRange !== undefined);
       const isMedia = isHistoryChunk || method === "attachment/read" || method === "attachment/chunk";
@@ -651,10 +681,11 @@ async function handleMessage(
     });
     return;
   }
-  if (!frame || typeof frame !== "object" || Array.isArray(frame) || frame.jsonrpc !== "2.0" || typeof frame.method !== "string") {
+  if (!frame || typeof frame !== "object" || Array.isArray(frame) || frame.jsonrpc !== "2.0" || typeof frame.method !== "string"
+    || (frame.method !== "notifications/initialized" && !validRequestId(frame.id))) {
     send(socket, {
       jsonrpc: "2.0",
-      id: frame?.id ?? null,
+      id: validRequestId(frame?.id) ? frame.id : null,
       error: { code: -32600, message: "invalid request" }
     });
     return;
@@ -683,6 +714,7 @@ async function handleMessage(
         if (handshake.stage !== "initialized" || frame.id !== undefined) {
           throw new HostError("PROTOCOL_MISMATCH", "notifications/initialized is invalid at this handshake stage");
         }
+        validateParams(frame.method, frame.params);
         handshake.stage = "ready";
         return;
       }
@@ -710,7 +742,11 @@ async function handleMessage(
       if (frame.id !== undefined && frame.id !== null) {
         throw new HostError("PROTOCOL_MISMATCH", "notifications/initialized must not carry an id");
       }
+      validateParams(frame.method, frame.params);
       return;
+    }
+    if (auth || frame.method === "connection/initialize" || frame.method === "connection/pair") {
+      validateParams(frame.method, frame.params);
     }
     let rotatedCredential: { deviceId: string; credentialHash: string } | undefined;
     const result = await service.handle(
@@ -719,7 +755,7 @@ async function handleMessage(
       auth,
       listener === "loopback" && frame.method === "connection/pair" && token?.startsWith("ppt2.") ? token : undefined,
       {
-        acknowledge: (id, sequence) => registry.acknowledge(socket, id, sequence),
+        acknowledge: (id, sequence, epoch) => registry.acknowledge(socket, id, sequence, epoch),
         rotationConfirmed: (deviceId, previousCredentialHash) => {
           rotatedCredential = { deviceId, credentialHash: previousCredentialHash };
         }
@@ -743,18 +779,34 @@ async function handleMessage(
       const id = subscription.subscriptionId;
       const after = (frame.params as { after?: Cursor } | undefined)?.after;
       registry.addSubscription(socket, id, after ?? subscription.starting);
+      // setSubscriptionSink drains any synchronous handoff backlog. Validate it
+      // together with the replay before sending a success or any event frame.
+      const staged: HostEvent[] = [];
+      let bytes = 0;
       let subscribed = false;
       const deliver = (event: HostEvent) => {
-        if (registry.sendEvent(socket, id, event)) return;
-        if (subscribed) registry.closeSlowSubscription(socket, id);
-        else throw new HostError("CLIENT_TOO_SLOW", "replay exceeds delivery window; refresh snapshot");
+        if (subscribed) {
+          if (!registry.sendEvent(socket, id, event)) registry.closeSlowSubscription(socket, id);
+          return;
+        }
+        bytes += encodeEvent(event).bytes;
+        if (bytes > SUBSCRIPTION_BYTE_LIMIT || staged.length >= SUBSCRIPTION_EVENT_LIMIT) {
+          throw new HostError("CLIENT_TOO_SLOW", "replay exceeds delivery window; refresh snapshot");
+        }
+        staged.push(event);
       };
       try {
         for (const event of subscription.replay ?? []) deliver(event);
+        delete subscription.replay;
         service.setSubscriptionSink(id, deliver);
+        send(socket, { jsonrpc: "2.0", id: frame.id, result });
         subscribed = true;
+        for (const event of staged) {
+          if (!registry.sendEvent(socket, id, event)) { registry.closeSlowSubscription(socket, id); break; }
+        }
+        staged.length = 0;
+        return;
       } catch (error) { registry.removeSubscription(socket, id); throw error; }
-      delete subscription.replay;
     }
     if (frame.method === "events/unsubscribe") {
       const id = (frame.params as { subscriptionId?: unknown } | undefined)?.subscriptionId;

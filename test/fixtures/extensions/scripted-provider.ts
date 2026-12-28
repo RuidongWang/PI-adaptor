@@ -1,8 +1,10 @@
 import { createServer } from "node:http";
 
+type ToolCall = { name: string; arguments: string };
+
 // Scripted local transport, not a live model. Alternates a tool call and final text.
-export async function scriptedProvider(toolCall: { name: string; arguments: string } | null = { name: "fixture_tool", arguments: "{}" },
-  options: { retryFirst?: boolean; usage?: boolean; replies?: (string | { name: string; arguments: string })[] } = {}) {
+export async function scriptedProvider(toolCall: ToolCall | null = { name: "fixture_tool", arguments: "{}" },
+  options: { retryFirst?: boolean; usage?: boolean; replies?: (string | ToolCall | Promise<string | ToolCall>)[] } = {}) {
   const bodies: Record<string, unknown>[] = [];
   const server = createServer(async (request, response) => {
     const chunks: Buffer[] = [];
@@ -14,7 +16,7 @@ export async function scriptedProvider(toolCall: { name: string; arguments: stri
       return;
     }
     response.writeHead(200, { "Content-Type": "text/event-stream" });
-    const reply = options.replies?.[bodies.length - 1] ?? (toolCall && bodies.length % 2 === 1 ? toolCall : "done");
+    const reply = await options.replies?.[bodies.length - 1] ?? (toolCall && bodies.length % 2 === 1 ? toolCall : "done");
     if (request.url?.endsWith("/responses") && typeof reply === "string") {
       const number = bodies.length;
       const output = [

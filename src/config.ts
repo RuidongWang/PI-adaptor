@@ -37,6 +37,7 @@ export type HostConfig = {
   dataDir: string;
   agentDir: string;
   sessionRoots: string[];
+  projectRoot: string;
   logsDir: string;
   runDir: string;
   /** Config file that was actually read, or null when none existed. */
@@ -63,6 +64,7 @@ export type HostConfigFile = {
   dataDir?: string;
   agentDir?: string;
   sessionDir?: string;
+  projectRoot?: string;
   port?: number;
   pair?: boolean;
   hostId?: string;
@@ -271,6 +273,9 @@ export function parseHostConfig(
 ): HostConfig {
   const homeDir = resolve(valueAfter(args, "--home") ?? env.PI_ADAPTOR_HOME ?? join(home, DEFAULT_HOME_DIR_NAME));
 
+  if (fileConfig.projectRoot !== undefined && (typeof fileConfig.projectRoot !== "string" || !isAbsolute(fileConfig.projectRoot))) {
+    throw new Error("projectRoot must be an absolute path");
+  }
   const notification = fileConfig.taskNotifications;
   if (notification !== undefined && (!notification || Object.keys(notification).some(key => key !== "keyFile" && key !== "deviceId") ||
       typeof notification.deviceId !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(notification.deviceId) ||
@@ -311,6 +316,7 @@ export function parseHostConfig(
     dataDir,
     agentDir,
     sessionRoots,
+    projectRoot: resolve(fileConfig.projectRoot ?? home),
     logsDir: join(homeDir, "logs"),
     runDir: join(homeDir, "run"),
     configFile: null,

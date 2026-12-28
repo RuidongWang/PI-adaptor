@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { receiptText, setReceiptTime } from "./fixtures/host-state.js";
 import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -157,7 +158,7 @@ rule("independent idempotency keys progress while same-device retries share one 
     await expect(reopened.run(key, "turn/start", requestDigest({ payload: payload + "!" }), work, "a"))
       .rejects.toMatchObject({ code: "IDEMPOTENCY_CONFLICT" });
     expect(executions).toBe(1);
-    expect(await readFile(join(root, "meta", "idempotency.json"), "utf8")).not.toContain(marker);
+    expect(receiptText(root)).not.toContain(marker);
   } finally {
     blocked.release();
     await Promise.allSettled(attempts);
@@ -288,9 +289,7 @@ rule("capacity cleanup retains every live receipt and expired identities cannot 
     const liveIndex = (stale + 1) % 5000;
     expect(await store.run(String(liveIndex), "turn/start", "original", work, "phone", now)).toBe(`result-${liveIndex}`);
     expect(workCalls).toBe(0);
-    records[stale]!.state = random.pick(["done", "pending"]);
-    records[stale]!.createdAt = new Date(now.getTime() - ttl - random.int(1, 1000)).toISOString();
-    await writeFile(path, JSON.stringify({ version: 1, records }));
+    setReceiptTime(root, "phone", String(stale), new Date(now.getTime() - ttl - random.int(1, 1000)), random.pick([true, false]));
     expect(await reopened.run("new", "turn/start", "fresh", work, "phone", now)).toBe("fresh");
     const clean = new IdempotencyStore(root);
     try {

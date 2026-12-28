@@ -18,7 +18,7 @@
 2. 除 `connection/initialize` 与 `connection/pair` 外，所有请求都要求设备令牌。
 3. 所有写操作都携带 `context.requestId`；可重试写操作还必须携带 `context.idempotencyKey`。
 4. 事件只通过持久游标去重；不得用墙钟时间判断新旧。
-5. provider 密钥不落 Host 持久化：`provider/create|update` 与 seed 只校验并丢弃 `apiKey`，`turn/start` 的 transient `apiKey` 仅存在于请求与进程内存（排队时随队列条目）；密钥永不进入响应、日志、事件、错误体或 `meta/idempotency.json`（请求 digest 对 `apiKey` 脱敏）。
+5. provider 密钥不落 Host 持久化：`provider/create|update` 与 seed 只校验并丢弃 `apiKey`，`turn/start` 的 transient `apiKey` 仅存在于请求与进程内存（排队时随队列条目）；密钥永不进入响应、日志、事件、错误体或 `meta/host-state.sqlite`（请求 digest 对 `apiKey` 脱敏）。
 6. 运行中会话不得被静默换 provider/model，也不得被删除。
 7. 删除会话前必须确认目标 ID；删除后不得继续返回该会话。
 
@@ -206,8 +206,6 @@ Host 只持久化令牌 SHA-256 哈希，不保存明文。设备记录至少包
 
 读取与一次性设备操作的 `context` 只必填 `requestId`。可重试写操作使用 `writeContext`，必须携带 `requestId` 与 `idempotencyKey`。审批/输入使用 `revisionContext`，必须携带 `requestId`、`idempotencyKey` 和 `expectedRevision`。
 
-读取与一次性设备操作的 `context` 只必填 `requestId`。可重试写操作使用 `writeContext`，必须携带 `requestId` 与 `idempotencyKey`。审批/输入使用 `revisionContext`，必须携带 `requestId`、`idempotencyKey` 和 `expectedRevision`。
-
 `writeContext` 示例：
 
 ```json
@@ -224,7 +222,7 @@ Host 只持久化令牌 SHA-256 哈希，不保存明文。设备记录至少包
 
 `CONFLICT` 的 `data.reason` 可为 `idempotency_key_expired` 或 `idempotency_outcome_unknown`。客户端应提示用户核对结果，不自动换键重发。
 
-回执窗口为 24 小时。回收过期回执前，Host 先在 `meta/expired-idempotency.sqlite` 持久保存设备与键的联合摘要；备份和恢复必须包含此文件以及 `meta/idempotency.json`。摘要不保存回执、请求正文或凭证。普通写入额度满时，新请求返回 `RATE_LIMITED`，设备撤销不占用这一额度，但仍执行相同的键冲突和重放检查。
+回执窗口为 24 小时。Host 在 `meta/host-state.sqlite` 的同一 WAL 事务中保存轮次及其开始或编辑回执，过期时归档设备与键的联合摘要。使用 SQLite 在线备份，或停服后连同 WAL、事件日志及游标文件一起备份。首次打开各表时一次性导入旧 `turns.json`、`idempotency.json` 和 `expired-idempotency.sqlite`，原件只作迁移前备份，不再双写；不可仅回退程序而沿用过期的旧文件。摘要不保存回执、请求正文或凭证。普通写入额度满时，新请求返回 `RATE_LIMITED`，设备撤销不占用这一额度，但仍执行相同的键冲突和重放检查。
 
 幂等矩阵：
 
@@ -425,6 +423,7 @@ Host 只持久化令牌 SHA-256 哈希，不保存明文。设备记录至少包
 | `events/ack` | owner | 否 | 确认持久游标 |
 | `turn/start` | owner | 是 | 开始或排队 turn |
 | `turn/steer` | owner | 是 | 给正在运行的指定 turn 追加引导文字 |
+| `turn/update-persistent` | owner | 是 | 按版本修改已发送的持续任务 |
 | `turn/get` | owner | 否 | 查询 turn |
 | `turn/list` | owner | 否 | `taskHistory`：按快照分页的轮次摘要 |
 | `turn/lookup` | owner | 否 | `taskHistory`：只读查询本设备提交回执 |
@@ -726,7 +725,7 @@ ACK 仅推进本连接对应订阅的已投递游标。回放和实时事件共�
 
 `admission`：`reject_if_busy`（默认）或 `queue`。结果：`{"turn":{}}`。
 
-`turnBudget:true` 时可加顶层 `budget`，至少指定一项正整数：`maxRequests`（1–1000）、`maxTokens`（1–100000000）、`maxSeconds`（1–86400）。未指定项不限制。预算绑定该轮及幂等键；排队不消耗时间，启动执行后计时包括审批和重试。请求限制在 Pi 发起下一次模型流之前检查，包含重试和摘要；设置请求预算时关闭模型 SDK 隐式重试。Token 预算限制模型输出上限，并在响应后核算包含输入和缓存的总量；已发请求可超额，不是费用硬上限。成功响应缺失用量时停止后续执行。时间超限先通知 Worker 中止并释放待批操作，再等待执行清理，不能把不合作扩展视为已停止。预算触发时当前轮次为 `failed`，`settledReason` 为 `budget_requests`、`budget_tokens`、`budget_usage_unavailable` 或 `budget_time`；不撤销已执行操作，不取消其他排队任务。
+`turnBudget:true` 时可加顶层 `budget`。普通任务至少指定一项正整数，可选 `maxRequests`（1–1000）、`maxTokens`（1–100000000）、`maxSeconds`（1–86400）。普通任务未指定项不限制。持续任务的默认值和不限设置见 [§8.1.3](#813-持续执行)。预算绑定该轮及幂等键；排队不消耗时间，启动执行后计时包括审批和重试。请求限制在 Pi 发起下一次模型流之前检查，包含重试和摘要；设置请求预算时关闭模型 SDK 隐式重试。Token 预算限制模型输出上限，并在响应后核算包含输入和缓存的总量；已发请求可超额，不是费用硬上限。显式指定正数 Token 上限时，成功响应缺失用量会停止后续执行。时间超限先通知 Worker 中止并释放待批操作，再等待执行清理，不能把不合作扩展视为已停止。预算触发时当前轮次为 `failed`，`settledReason` 为 `budget_requests`、`budget_tokens`、`budget_usage_unavailable` 或 `budget_time`；不撤销已执行操作，不取消其他排队任务。
 
 可选顶层 `apiKey`（字符串，1..16384 字符，不得含 CR/LF）：会话绑定 provider 的 `authKind==="api_key"` 时**必须**提供，否则返回 `PROVIDER_SECRET_MISSING`（`data.field:"apiKey"`），且不会创建 turn；`authKind==="none"` 时该字段被忽略。密钥只用于本次执行（排队时留在 Host 进程内存的队列条目里），不落盘、不进响应/事件/`turn/get`/幂等结果。
 
@@ -765,17 +764,56 @@ ACK 仅推进本连接对应订阅的已投递游标。回放和实时事件共�
     "review": true
   },
   "budget": { "maxRequests": 12 },
-  "context": { "idempotencyKey": "summary-1" }
+  "context": { "requestId": "req-1", "idempotencyKey": "summary-1" }
 }
 ```
 
-- 初始目标取自非空 `input.text`，最多 16384 个 UTF-16 单元。两组条件各最多 10 条，每条最多 480 个 UTF-16 单元。`requiredText` 对最终回答区分大小写逐条匹配。`acceptanceCriteria` 由模型审查。空答、输出被截断、原文缺失或检测到构建与测试失败时，Host 在同一轮追加隐藏反馈，不伪造用户消息。连续 3 次无进展或用尽 3 次重新规划后仍需重新规划时停止。
-- `plannerModelId` 可选，提供后先规划。`review` 默认开启，默认由当前模型在独立上下文中审查，可用 `reviewModelId` 指定其他模型。两个辅助模型必须属于当前服务商，使用同一临时凭据，均不提供工具。无效审查结果按未验证停止。关闭审查后保留程序化检查。`persistent.verification` 的 `checked` 仅表示原文匹配，`reviewed` 表示模型审查通过，`unconfirmed` 表示缺少验证。工作区文件和测试证据见 `turn/report`。
+- 初始目标取自非空 `input.text`，最多 16384 个 UTF-16 单元。两组条件各最多 10 条，每条最多 480 个 UTF-16 单元。`requiredText` 对最终回答区分大小写逐条匹配。`acceptanceCriteria` 由模型审查。空答、输出被截断、原文缺失或检测到构建与测试失败时，Host 在同一轮追加隐藏反馈，要求继续完成。
+- `persistentAutoPlan:true` 时，首次执行由当前模型自动根据任务和用户条件生成待办步骤与验收条件。`plannerModelId` 可指定其他规划模型。自动规划未返回有效步骤时，保留用户原始目标、要求和已有计划。恢复任务优先复用检查点。
+- `review` 默认开启，默认由当前模型在独立上下文中审查，可用 `reviewModelId` 指定其他模型。两个辅助模型必须属于当前服务商，使用同一临时凭据，均不提供工具。无效审查结果按未验证停止。关闭审查后保留程序化检查。`persistent.verification` 的 `checked` 仅表示原文匹配，`reviewed` 表示模型审查通过，`unconfirmed` 表示缺少验证。工作区文件和测试证据见 `turn/report`。
+- 审查模型可以逐项确认待办步骤。Host 也会跟踪原文缺项是否减少、工作工具是否产生新结果以及进度更新。连续两次验收没有新进展会尝试重新规划，连续三次无进展、已重新规划三次又要求重新规划，或重复调用工具空转时，以 `persistent_no_progress` 停止并保存检查点。
 - `textOnly:true` 关闭执行工具，适用于只支持文本生成的模型。支持工具时，模型可以调用 `get_time`、`update_progress`、`sleep_until`、`wait_for_event`、`request_input`、`submit_completion`。沿用会话的工具审批策略。拒绝审批或要求补充信息会结束本轮，保留待确认的检查点。已启用任务提醒的设备会收到不含目标和问题正文的提示。
 - `adaptiveThinking` 默认开启，依据模型声明的档位、规划难度及进展调整执行模型的思考强度。`nativeReasoning:true` 仅限支持原生持续推理的 `gpt-6.3-astra` 和 `openai-responses`。使用 [Responses 持续推理](https://developers.openai.com/api/docs/guides/persistent-reasoning/) 的 24 小时推理期限与 clock，省略 effort。Host 在当前进程内按顺序回传完整输出项，禁用服务端存储。上下文前缀变化时停止，恢复会生成新的原生推理上下文。
-- 持续模式未指定的预算项分别使用 7200 秒、100 次模型请求、100 万 Token。规划、执行、审查和重试合并计量，休眠和审批消耗时间。若服务商不报告用量，默认 Token 上限只能统计已报告部分，`progress.missingUsage` 为真。显式指定 `budget.maxTokens` 时缺少用量即停止。
+- 持续模式默认使用 7200 秒、100 万 Token、100 次模型请求。规划、执行、审查和重试共用本轮预算，休眠和审批计时。显式指定正数 `budget.maxTokens` 时，成功响应缺失用量即停止。默认和不限时只统计已报告部分，缺失时标记 `progress.missingUsage`。
+- 仅支持 `persistentUnlimitedBudget` 的持续任务可将某项上限设为整数 `0` 表示不限。省略字段表示采用默认值。时间和 Token 都不限且省略请求次数时，请求次数也不限。设置不限仍会记录用量、执行审批和无进展检测，服务商时限仍然生效。
+
+| `turn/start` 的 `budget` | 运行时间 | Token | 请求次数 |
+|---|---|---|---|
+| 省略 | 2 小时 | 100 万 | 100 |
+| `{"maxSeconds":0,"maxTokens":25000}` | 不限 | 25000 | 100 |
+| `{"maxSeconds":600,"maxTokens":0,"maxRequests":0}` | 600 秒 | 不限 | 不限 |
+| `{"maxSeconds":0,"maxTokens":0}` | 不限 | 不限 | 不限 |
+| `{"maxSeconds":0,"maxTokens":0,"maxRequests":12}` | 不限 | 不限 | 12 |
+
+`turn.budget` 记录实际生效的各项上限，`0` 表示不限。模型调用 `get_time` 时，不限项的上限和剩余额度都返回 `null`，避免被理解成预算已耗尽。
 
 `agent.progress`、会话快照和任务记录的 `turn.persistent` 包含执行阶段、目标、补充要求、进展、失败尝试、验收次数和下一步。检查点随任务记录保存，受任务保留期限约束。手机断开连接时 Host 继续工作。等待阶段 `sleeping` 或 `waiting_event` 带有 `wakeAt`，单次等待最多 24 小时，期间不轮询模型。普通引导可提前唤醒。已认证的事件生产方可在 `turn/steer` 另外传入与 `turn.persistent.event` 相等的 `event` 字段，文本作为工具结果交付，错误名称或非等待阶段返回 `CONFLICT`。事件沿用引导的幂等和次数限制，Host 不会自行订阅外部 CI。
+
+#### 编辑已发送的任务
+
+`capabilities.persistentEditing` 为真时，使用 `turn/update-persistent` 修改同一任务。请求必须携带幂等键和打开编辑器时的 `turn.persistent.revision`，缺省版本按 0 读取。
+
+```json
+{
+  "sessionId": "session-id",
+  "turnId": "turn-id",
+  "changes": {
+    "goal": "核对构建和测试结果",
+    "acceptanceCriteria": ["构建成功", "列出实际运行的测试"],
+    "requiredText": [],
+    "review": true,
+    "budget": { "maxSeconds": 3600, "maxRequests": 50 }
+  },
+  "context": { "requestId": "edit-1", "idempotencyKey": "summary-edit-1", "expectedRevision": 0 }
+}
+```
+
+- 成功响应为 `{"turn": ...}`，版本加一。首次编辑保留 `persistent.original`（首次发送的 `goal`、`options`、`budget`）。此前可直接读取目标、原始选项与 `budgetOverrides`。`criteria` 是当前生效的清单，可能包含自动生成的条件。恢复后仍沿用首次发送的内容。
+- `changes` 至少指定一项，省略的选项保持原值。两个清单整组替换，空数组清空。手动改过的验收清单不再追加自动生成的条件。修改目标后重新规划。`plannerModelId`、`reviewModelId` 可用 `null` 恢复当前模型。可修改 `review`、`adaptiveThinking`，启动后需先暂停才能修改 `textOnly` 和 `nativeReasoning`。
+- `budget` 完整替换预算配置，`null` 恢复默认值。运行中的新上限须高于本轮已用量，计时起点不变。单改预算不唤醒等待。编辑可恢复检查点时预算存入 `resumeBudget`，仅在恢复时使用，显式传入的恢复预算优先。
+- 出队或后续模型调用使用新要求。旧规划与验收结果不能覆盖后续编辑。已执行的操作不会撤回。保存检查点不会触发恢复。版本过期、任务已结束且不可恢复或检查点已被恢复时返回 `CONFLICT`，请读取最新任务再核对。
+
+#### 暂停和恢复
 
 向 `turn/interrupt` 传入 `pause:true` 可暂停运行中的持续任务，释放 Worker，保留后续排队任务。普通中止和取消不提供恢复。Host 异常重启后将未确认任务标成 `uncertain`，不自动回放。请先核对会话与实际操作结果，再在同一空闲会话用新的幂等键、凭据和本轮预算发送以下请求。
 
@@ -784,7 +822,7 @@ ACK 仅推进本连接对应订阅的已投递游标。回放和实时事件共�
   "sessionId": "session-id",
   "input": { "text": "已核对已有结果，请继续完成复查步骤" },
   "persistent": { "enabled": true, "resumeTurnId": "turn-id", "confirmResume": true },
-  "context": { "idempotencyKey": "summary-resume-1" }
+  "context": { "requestId": "req-2", "idempotencyKey": "summary-resume-1" }
 }
 ```
 
@@ -816,6 +854,8 @@ ACK 仅推进本连接对应订阅的已投递游标。回放和实时事件共�
 对含 `inputByteLength` 的审批提交允许决策时，客户端须先展示完整参数供用户审阅，再在 `approval/respond` 中携带原文字节的 SHA-256 小写十六进制 `inputDigest` 及对应的 `context.expectedRevision`。缺少有效摘要时返回 `INVALID_ARGUMENT`。拒绝仍可直接提交。Host 会拒绝无法完整审阅的超限参数，单份审批参数上限为 16 MiB。
 
 结果：`{"resolved":true,"alreadyResolved":false,"effectivePermissionMode":"ask"}`。
+
+`allow-session` 只复用同一会话、同一工具和完全相同参数的授权；切换权限模式或删除会话即失效。目标、验收条件等执行要求变更后，旧审批以 `superseded` 结束，不计作拒绝；只改预算不会撤销审批。编辑结果尚未确认时，不允许再次覆盖或据旧任务授权，但仍可中止。
 
 允许决策先持久化 `approval.resolved`，再唤醒工具或授予会话权限；写入失败不放行。工具审批投影携带 ISO 8601 `expiresAt`，到期自动拒绝，终态事件的 `status` 为 `expired`。收到 `alreadyResolved:true` 的客户端应移除对应卡片。
 
@@ -1057,7 +1097,7 @@ Git 来源只允许公开 HTTPS URL；拒绝私网/回环/链路本地目标和�
 4. Host 必须同时公布 `capabilities`；客户端不能通过 `METHOD_NOT_FOUND` 才推断核心能力。
 5. 旧 v1 Host 不满足本契约；iOS 必须依据子协议或握手失败给出明确升级提示。
 6. Host 记录、Keychain account 与 iOS SQLite 复合键必须包含协议大版本；v1 与 v2 Host 不得共享事件游标、缓存主键或设备令牌。
-7. Host 进程重启后必须更换事件 `epoch`；未完成 turn 先确认/终止旧进程组。能证明已停止且未产生后续输出时标记 `interrupted`，否则标记 `uncertain` 并带 `settledReason:"agent_restarted_unconfirmed"`；不得自动续跑。
+7. 仅当正常停机检查点与已落盘事件尾的 `epoch`、`sequence` 完全相符，且没有遗留活跃 turn 时，Host 才能沿用 `epoch`。否则更换 `epoch` 并要求客户端重新获取快照；未完成 turn 先确认/终止旧进程组。能证明已停止且未产生后续输出时标记 `interrupted`，否则标记 `uncertain` 并带 `settledReason:"agent_restarted_unconfirmed"`；不得自动续跑。
 8. Host 不持久化 provider API key。`create/update/seed` 只校验密钥。需要密钥的服务要求 `turn/start` 同时携带临时 `apiKey` 和 `providerBinding`，缺少密钥返回 `PROVIDER_SECRET_MISSING`。服务端和客户端需配套升级。Host 保留 `initialize.capabilities.providerClientKeys=true`。启动时清理遗留的 `data/providers/secrets/`，日志只记录清理数量。
 9. 幂等 `context.idempotencyKey` 的 digest 对 `apiKey`（含嵌套）脱敏后再哈希；不同密钥、其余参数相同的重试视为同一请求。升级前已写入的旧 digest 不做回写清洗（无法还原），只保证新写入不再含密钥派生值。
 

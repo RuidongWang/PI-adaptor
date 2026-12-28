@@ -608,11 +608,15 @@ function parseModel(raw: unknown): ProviderModel | null {
   const id = modelId(model);
   if (!id) return null;
   const levels = thinkingLevels(model);
+  const contextWindow = modelNumber(model, CONTEXT_FIELDS, 0);
+  const maxTokens = modelNumber(model, MAX_TOKEN_FIELDS, 0);
   return {
     id,
     displayName: displayName(model, id),
-    contextWindow: modelNumber(model, CONTEXT_FIELDS, DEFAULT_CONTEXT_WINDOW),
-    maxTokens: modelNumber(model, MAX_TOKEN_FIELDS, DEFAULT_MAX_TOKENS),
+    contextWindow: contextWindow || DEFAULT_CONTEXT_WINDOW,
+    maxTokens: maxTokens || DEFAULT_MAX_TOKENS,
+    ...(contextWindow === DEFAULT_CONTEXT_WINDOW && { contextWindowMeasured: true }),
+    ...(maxTokens === DEFAULT_MAX_TOKENS && { maxTokensMeasured: true }),
     thinkingLevels: levels,
     defaultThinkingLevel: defaultThinkingLevel(model, levels),
     supportsImages: supportsImages(model)

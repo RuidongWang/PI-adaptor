@@ -4,6 +4,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
 import { checkScenarios, makeTempDirectory } from "./fixtures/scenarios.js";
 import { NativeSessionCatalog, openNativeSessionForWrite } from "../src/pi/session-catalog.js";
+import { sha256 } from "../src/util/id.js";
 
 async function sessionFile(id: string) {
   const root = await makeTempDirectory("pi-adaptor-session-");
@@ -111,7 +112,8 @@ describe("native session catalog", () => {
     const result = await catalog.appendUserMessage(file!, "next", 3);
     const after = await readFile(file!, "utf8");
     expect(after.startsWith(before)).toBe(true);
-    expect(result.fingerprintBefore).not.toBe(result.fingerprintAfter);
+    expect(result.fingerprintBefore).toBe(sha256(before));
+    expect(result.fingerprintAfter).toBe(sha256(after));
 
     await catalog.appendSessionInfo(file!, "Renamed");
     expect((await catalog.scan())[0]?.title).toBe("Renamed");

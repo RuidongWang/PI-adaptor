@@ -10,6 +10,7 @@ import { ExtensionRegistry, parseExtensionsConfig } from "../src/extensions/regi
 import type { ExtensionSnapshot } from "../src/extensions/types.js";
 import { ensureHostDirectories, parseHostConfig } from "../src/config.js";
 import { NativeSessionCatalog } from "../src/pi/session-catalog.js";
+import { observeMessageCommits } from "../src/pi/message-commit.js";
 import { HostService } from "../src/server/host-service.js";
 import { WorkerAgentDriver } from "../src/agent/worker-driver.js";
 
@@ -62,17 +63,39 @@ export default pi => {
 }
 
 describe("extensions driver", () => {
+  it("pairs SDK completions with verified entries regardless of callback order", () => {
+    const manager = SessionManager.inMemory();
+    const failed = vi.fn();
+    const commits = observeMessageCommits(manager, failed);
+    const notify = vi.fn();
+    const user = { role: "user" as const, content: "first", timestamp: 1 };
+    commits.message(user, notify);
+    expect(notify).not.toHaveBeenCalled();
+    const userId = manager.appendMessage(user);
+    const tool = { role: "toolResult" as const, toolName: "sample", toolCallId: "call", content: [], isError: false, timestamp: 2 };
+    const toolId = manager.appendMessage(tool);
+    commits.tool(tool.toolCallId, notify);
+    commits.message(tool, notify);
+    expect(notify.mock.calls).toEqual([[userId], [toolId], [toolId]]);
+    expect(failed).not.toHaveBeenCalled();
+  });
+
   it("publishes completion only for verified native entries on worker and SDK paths", async () => {
     await checkScenarios(workerWrites, verifiedSDKMessage, lostNativeEntry);
   });
 
   async function workerWrites() {
     const fixture = await driverFixture();
+    const workerEntry = join(fixture.root, "entry.ts");
+    const pidFile = join(fixture.root, "agent-pid");
+    await writeFile(workerEntry, (await readFile(workerEntry, "utf8")) +
+      '\nimport {writeFileSync} from "node:fs"; writeFileSync(' + JSON.stringify(pidFile) + ', String(process.pid));');
     const catalog = new NativeSessionCatalog([fixture.request.sessionDir]);
     fixture.request.sessionFile = await catalog.createFile(fixture.root, fixture.request.sessionDir, fixture.request.sessionId);
     const approve = vi.fn(async () => false);
     await new WorkerAgentDriver(fixture.agentDir).start({ ...fixture.request, requestApproval: approve }).wait();
     expect(approve).toHaveBeenCalled();
+    expect(await readFile(pidFile, "utf8")).not.toBe(String(process.pid));
     expect(await readFile(fixture.marker, "utf8")).not.toContain("execute");
     expect(fixture.events.at(-1)?.kind).toBe("turn.completed");
     expect(await catalog.history(fixture.request.sessionFile)).not.toHaveLength(0);

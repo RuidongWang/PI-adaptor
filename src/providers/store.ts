@@ -1,4 +1,6 @@
 import { join } from "node:path";
+import { Compile } from "typebox/compile";
+import { definitions } from "../contract.generated.js";
 import { HostError } from "../errors.js";
 import { CachedJsonDocument } from "../util/cached-json-document.js";
 import { purgeSecretDirectory } from "../security/secrets.js";
@@ -14,6 +16,8 @@ export type ProviderModel = {
   thinkingLevels: string[];
   defaultThinkingLevel: string | null;
   supportsImages: boolean;
+  contextWindowMeasured?: boolean;
+  maxTokensMeasured?: boolean;
 };
 
 export type ProviderInput = {
@@ -26,6 +30,18 @@ export type ProviderInput = {
   apiKey?: string;
   models: ProviderModel[];
 };
+
+const validators = {
+  create: Compile({ $defs: definitions, ...definitions.providerCreateInput }),
+  update: Compile({ $defs: definitions, ...definitions.providerUpdateInput })
+};
+
+function checkedInput(operation: keyof typeof validators, raw: unknown): ProviderInput {
+  // Own the validated snapshot before queuing the write or awaiting DNS.
+  const input = structuredClone(raw);
+  if (!validators[operation].Check(input)) throw new HostError("INVALID_ARGUMENT", "invalid provider or model fields");
+  return input as ProviderInput;
+}
 
 type ProviderRecord = ProviderInput & {
   id: string;
@@ -85,7 +101,8 @@ export class ProviderStore {
     return (await this.load()).providers.map((record) => this.view(record));
   }
 
-  async create(input: ProviderInput, now = new Date()) {
+  async create(raw: unknown, now = new Date()) {
+    const input = checkedInput("create", raw);
     return this.writes.run(async () => {
       await assertProviderEndpoint(input.baseUrl, this.endpointPolicy);
       if (input.authKind === "api_key" && !input.apiKey) {
@@ -112,7 +129,8 @@ export class ProviderStore {
     });
   }
 
-  async update(id: string, input: ProviderInput, now = new Date()) {
+  async update(id: string, raw: unknown, now = new Date()) {
+    const input = checkedInput("update", raw);
     return this.writes.run(async () => {
       await assertProviderEndpoint(input.baseUrl, this.endpointPolicy);
       const data = await this.load();
@@ -124,7 +142,9 @@ export class ProviderStore {
       if (input.authKind === "none" && input.apiKey) {
         throw new HostError("INVALID_ARGUMENT", "apiKey is forbidden for none provider");
       }
-      Object.assign(record, input, { apiKey: undefined, updatedAt: now.toISOString() });
+      const { name, vendorKey, type, protocol, baseUrl, authKind, models } = input;
+      Object.assign(record, { name, vendorKey, type, protocol, baseUrl, authKind, models,
+        apiKey: undefined, updatedAt: now.toISOString() });
       await this.save(data);
       return this.view(record);
     });

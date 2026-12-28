@@ -556,6 +556,8 @@
           "type": "integer",
           "minimum": 1
         },
+        "contextWindowMeasured": { "type": "boolean" },
+        "maxTokensMeasured": { "type": "boolean" },
         "thinkingLevels": {
           "type": "array",
           "items": {
@@ -1065,6 +1067,20 @@
     "persistentState": {
       "type": "object",
       "properties": {
+        "revision": { "type": "integer", "minimum": 0 },
+        "taskRevision": { "type": "integer", "minimum": 0 },
+        "original": {
+          "type": "object", "additionalProperties": false, "required": ["goal", "options", "budget"],
+          "properties": {
+            "goal": { "type": "string", "minLength": 1, "maxLength": 16384 },
+            "options": { "$ref": "#/$defs/persistentOptions" },
+            "budget": { "$ref": "#/$defs/persistentBudgetOverrides" }
+          }
+        },
+        "budgetOverrides": { "$ref": "#/$defs/persistentBudgetOverrides" },
+        "resumeBudget": { "$ref": "#/$defs/persistentBudgetOverrides" },
+        "criteriaEdited": { "type": "boolean" },
+        "needsPlan": { "type": "boolean" },
         "options": { "$ref": "#/$defs/persistentOptions" },
         "goal": { "type": "string", "minLength": 1, "maxLength": 16384 },
         "phase": {
@@ -1093,6 +1109,20 @@
         "reasoningDeadline": { "$ref": "#/$defs/timestamp" }
       },
       "required": [ "options", "goal", "phase", "constraints", "criteria", "completed", "remaining", "failedApproaches", "evidence", "nextAction", "verification", "checks", "continuations", "replans", "stalled", "lastProgressAt" ],
+      "additionalProperties": false
+    },
+    "persistentBudget": {
+      "$ref": "#/$defs/persistentBudgetOverrides",
+      "type": "object", "minProperties": 1
+    },
+    "persistentBudgetOverrides": {
+      "type": "object",
+      "description": "Omit a limit for its default, or set it to zero for unlimited. Only on persistent turns.",
+      "properties": {
+        "maxRequests": { "type": "integer", "minimum": 0, "maximum": 1000 },
+        "maxTokens": { "type": "integer", "minimum": 0, "maximum": 100000000 },
+        "maxSeconds": { "type": "integer", "minimum": 0, "maximum": 86400 }
+      },
       "additionalProperties": false
     },
     "turnBudget": {
@@ -1149,9 +1179,11 @@
     },
     "turn": {
       "type": "object",
+      "if": { "properties": { "persistent": true }, "required": ["persistent"] },
+      "else": { "properties": { "budget": { "$ref": "#/$defs/turnBudget" } } },
       "properties": {
         "startedAt": { "$ref": "#/$defs/timestamp" },
-        "budget": { "$ref": "#/$defs/turnBudget" },
+        "budget": { "$ref": "#/$defs/persistentBudget" },
         "progress": { "$ref": "#/$defs/turnProgress" },
         "persistent": { "$ref": "#/$defs/persistentState" },
         "compact": { "type": "boolean" },
@@ -2321,7 +2353,7 @@
               "const": "session"
             },
             "kind": {
-              "const": "turn.interrupted"
+              "enum": ["turn.interrupted", "turn.canceled"]
             },
             "sessionId": {
               "type": "string"
@@ -3011,7 +3043,9 @@
         "RATE_LIMITED",
         "INTERNAL",
         "PAIRING_FAILED",
-        "PAIRING_TOKEN_EXPIRED"
+        "PAIRING_TOKEN_EXPIRED",
+        "CAPABILITY_UNAVAILABLE",
+        "QUEUE_FULL"
       ]
     },
     "params_initialize": {
@@ -3042,7 +3076,6 @@
         }
       },
       "required": [
-        "client",
         "protocolVersion"
       ],
       "additionalProperties": false
@@ -3171,6 +3204,9 @@
             },
             "turnProgress": { "type": "boolean" },
             "persistentMode": { "type": "boolean" },
+            "persistentEditing": { "type": "boolean" },
+            "persistentAutoPlan": { "type": "boolean" },
+            "persistentUnlimitedBudget": { "type": "boolean" },
             "taskHistory": { "type": "boolean" },
             "tokenUsage": { "type": "boolean" },
             "taskReports": { "type": "boolean" },
@@ -3178,6 +3214,9 @@
             "turnBudget": { "type": "boolean" },
             "manualCompaction": { "type": "boolean" },
             "projectFiles": { "type": "boolean" },
+            "directTransport": { "type": "boolean" },
+            "providerDiscovery": { "type": "boolean" },
+            "providerClientKeys": { "type": "boolean" },
             "promptEnhancement": {
               "type": "boolean"
             }
@@ -3227,12 +3266,10 @@
           "maxLength": 200
         },
         "context": {
-          "$ref": "#/$defs/writeContext"
+          "$ref": "#/$defs/context"
         }
       },
-      "required": [
-        "context"
-      ],
+      "required": [],
       "additionalProperties": false
     },
     "result_pair": {
@@ -3262,7 +3299,7 @@
           "$ref": "#/$defs/id"
         },
         "context": {
-          "$ref": "#/$defs/writeContext"
+          "$ref": "#/$defs/context"
         }
       },
       "required": [
@@ -3526,8 +3563,7 @@
         }
       },
       "required": [
-        "path",
-        "context"
+        "path"
       ],
       "additionalProperties": false
     },
@@ -3753,6 +3789,15 @@
       "properties": {
         "sessionId": {
           "$ref": "#/$defs/id"
+        },
+        "includeSnapshot": {
+          "type": "boolean"
+        },
+        "role": {
+          "$ref": "#/$defs/id"
+        },
+        "after": {
+          "$ref": "#/$defs/cursor"
         }
       },
       "required": [
@@ -3893,8 +3938,7 @@
         }
       },
       "required": [
-        "sessionId",
-        "context"
+        "sessionId"
       ],
       "additionalProperties": false
     },
@@ -3910,6 +3954,23 @@
       ],
       "additionalProperties": false
     },
+    "params_sessionSuggestTitle": {
+      "type": "object", "required": ["sessionId", "instruction"], "additionalProperties": false,
+      "properties": {
+        "sessionId": { "$ref": "#/$defs/id" },
+        "instruction": { "type": "string", "minLength": 1 },
+        "providerId": { "$ref": "#/$defs/id" },
+        "modelId": { "$ref": "#/$defs/id" },
+        "thinkingLevel": { "$ref": "#/$defs/thinkingLevel" },
+        "apiKey": { "$ref": "#/$defs/params_turnStart/properties/apiKey" },
+        "providerBinding": { "$ref": "#/$defs/params_turnStart/properties/providerBinding" },
+        "context": { "$ref": "#/$defs/context" }
+      }
+    },
+    "result_sessionSuggestTitle": {
+      "type": "object", "required": ["title"], "additionalProperties": false,
+      "properties": { "title": { "type": "string" } }
+    },
     "params_sessionRename": {
       "type": "object",
       "properties": {
@@ -3920,7 +3981,7 @@
           "type": "string"
         },
         "context": {
-          "$ref": "#/$defs/writeContext"
+          "$ref": "#/$defs/context"
         }
       },
       "required": [
@@ -4119,6 +4180,9 @@
         "sequence": {
           "type": "integer",
           "minimum": 0
+        },
+        "epoch": {
+          "$ref": "#/$defs/id"
         }
       },
       "required": [
@@ -4189,9 +4253,11 @@
     },
     "params_turnStart": {
       "type": "object",
+      "if": { "properties": { "persistent": true }, "required": ["persistent"] },
+      "else": { "properties": { "budget": { "$ref": "#/$defs/turnBudget" } } },
       "properties": {
         "persistent": { "$ref": "#/$defs/persistentStart" },
-        "budget": { "$ref": "#/$defs/turnBudget" },
+        "budget": { "$ref": "#/$defs/persistentBudget" },
         "sessionId": {
           "$ref": "#/$defs/id"
         },
@@ -4252,8 +4318,7 @@
       },
       "required": [
         "sessionId",
-        "input",
-        "context"
+        "input"
       ],
       "additionalProperties": false
     },
@@ -4269,6 +4334,28 @@
       ],
       "additionalProperties": false
     },
+    "params_turnUpdatePersistent": {
+      "type": "object", "required": ["sessionId", "turnId", "changes", "context"], "additionalProperties": false,
+      "properties": {
+        "sessionId": { "$ref": "#/$defs/id" },
+        "turnId": { "$ref": "#/$defs/id" },
+        "context": { "$ref": "#/$defs/revisionContext" },
+        "changes": {
+          "type": "object", "minProperties": 1, "additionalProperties": false,
+          "properties": {
+            "goal": { "type": "string", "minLength": 1, "maxLength": 16384, "pattern": "\\S" },
+            "acceptanceCriteria": { "$ref": "#/$defs/persistentLines" },
+            "requiredText": { "$ref": "#/$defs/persistentLines" },
+            "plannerModelId": { "type": ["string", "null"], "minLength": 1, "maxLength": 256 },
+            "reviewModelId": { "type": ["string", "null"], "minLength": 1, "maxLength": 256 },
+            "review": { "type": "boolean" }, "adaptiveThinking": { "type": "boolean" },
+            "textOnly": { "type": "boolean" }, "nativeReasoning": { "type": "boolean" },
+            "budget": { "oneOf": [{ "$ref": "#/$defs/persistentBudget" }, { "type": "null" }] }
+          }
+        }
+      }
+    },
+    "result_turnUpdatePersistent": { "$ref": "#/$defs/result_turnStart" },
     "params_turnSteer": {
       "type": "object",
       "properties": {
@@ -4495,12 +4582,14 @@
     "params_turnInterrupt": {
       "type": "object",
       "properties": {
-        "pause": { "type": "boolean" },
+        "pause": {
+          "type": "boolean"
+        },
         "turnId": {
           "$ref": "#/$defs/id"
         },
         "context": {
-          "$ref": "#/$defs/writeContext"
+          "$ref": "#/$defs/context"
         }
       },
       "required": [
@@ -4528,7 +4617,7 @@
           "$ref": "#/$defs/id"
         },
         "context": {
-          "$ref": "#/$defs/writeContext"
+          "$ref": "#/$defs/context"
         }
       },
       "required": [
@@ -4794,15 +4883,65 @@
     },
     "params_providerDiscover": {
       "type": "object",
-      "properties": {
-        "providerId": {
-          "$ref": "#/$defs/id"
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "providerId": {
+              "$ref": "#/$defs/id"
+            },
+            "context": {
+              "type": "object",
+              "properties": {
+                "requestId": {
+                  "$ref": "#/$defs/id"
+                }
+              },
+              "required": [
+                "requestId"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "providerId"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "baseUrl": {
+              "type": "string",
+              "minLength": 1
+            },
+            "apiKey": {
+              "$ref": "#/$defs/params_turnStart/properties/apiKey"
+            },
+            "protocol": {
+              "type": "string",
+              "minLength": 1
+            },
+            "context": {
+              "type": "object",
+              "properties": {
+                "requestId": {
+                  "$ref": "#/$defs/id"
+                }
+              },
+              "required": [
+                "requestId"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "baseUrl",
+            "apiKey"
+          ],
+          "additionalProperties": false
         }
-      },
-      "required": [
-        "providerId"
-      ],
-      "additionalProperties": false
+      ]
     },
     "result_providerDiscover": {
       "type": "object",
@@ -5103,6 +5242,9 @@
         "length": {
           "type": "integer",
           "minimum": 1
+        },
+        "context": {
+          "$ref": "#/$defs/context"
         }
       },
       "required": [
@@ -6391,6 +6533,14 @@
           "type": "object", "required": ["jsonrpc", "id", "method", "params"], "additionalProperties": false,
           "properties": {
             "jsonrpc": { "$ref": "#/$defs/jsonRpc" }, "id": { "$ref": "#/$defs/requestId" },
+            "method": { "const": "turn/update-persistent" },
+            "params": { "$ref": "#/$defs/params_turnUpdatePersistent" }
+          }
+        },
+        {
+          "type": "object", "required": ["jsonrpc", "id", "method", "params"], "additionalProperties": false,
+          "properties": {
+            "jsonrpc": { "$ref": "#/$defs/jsonRpc" }, "id": { "$ref": "#/$defs/requestId" },
             "method": { "const": "session/compact" }, "params": { "$ref": "#/$defs/params_sessionCompact" }
           }
         },
@@ -6437,6 +6587,11 @@
           "type": "object", "required": ["jsonrpc", "id", "method", "params"], "additionalProperties": false,
           "properties": { "jsonrpc": { "$ref": "#/$defs/jsonRpc" }, "id": { "$ref": "#/$defs/requestId" },
             "method": { "const": "usage/tokens" }, "params": { "$ref": "#/$defs/params_usageTokens" } }
+        },
+        {
+          "type": "object", "required": ["jsonrpc", "id", "method", "params"], "additionalProperties": false,
+          "properties": { "jsonrpc": { "$ref": "#/$defs/jsonRpc" }, "id": { "$ref": "#/$defs/requestId" },
+            "method": { "const": "session/suggest-title" }, "params": { "$ref": "#/$defs/params_sessionSuggestTitle" } }
         }
       ]
     },
@@ -6608,6 +6763,9 @@
               "$ref": "#/$defs/result_attachmentRead"
             },
             {
+              "$ref": "#/$defs/result_turnUpdatePersistent"
+            },
+            {
               "$ref": "#/$defs/result_turnSteer"
             },
             {
@@ -6621,7 +6779,8 @@
             { "$ref": "#/$defs/result_turnReport" },
             { "$ref": "#/$defs/result_taskNotifications" },
             { "$ref": "#/$defs/result_taskResolve" },
-            { "$ref": "#/$defs/result_usageTokens" }
+            { "$ref": "#/$defs/result_usageTokens" },
+            { "$ref": "#/$defs/result_sessionSuggestTitle" }
           ]
         }
       }

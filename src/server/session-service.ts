@@ -1,6 +1,6 @@
 import { constants } from "node:fs";
 import { access, readdir, realpath, stat } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import { HostError } from "../errors.js";
 import type { EventJournal, HostEvent } from "../events/journal.js";
 import type { ExtensionSnapshotStore } from "../extensions/snapshot-store.js";
@@ -19,7 +19,9 @@ import {
   historyPage
 } from "./history-projector.js";
 import { IdempotencyStore, requestDigest } from "./idempotency.js";
+import { permitted } from "./project-files.js";
 import { obj, str } from "./request-params.js";
+import type { SessionAccess } from "./session-access.js";
 import { transientApiKey, type TurnCoordinator } from "./turn-coordinator.js";
 
 /** 标题只保留一行：去引号/句末标点，压缩空白，限长。 */
@@ -50,6 +52,9 @@ function validateModes(params: Record<string, unknown>): void {
 }
 
 export type SessionServiceDeps = {
+  projectRoot: string;
+  sessions: SessionAccess;
+  privateRoots: string[];
   meta: MetaStore;
   catalog: NativeSessionCatalog;
   journal: EventJournal;
@@ -83,11 +88,12 @@ export class SessionService {
   constructor(private readonly deps: SessionServiceDeps) {}
 
   async browseProject(path?: string) {
-    const target = await this.projectDirectory(path ?? process.env.HOME ?? "/");
+    const target = await this.projectDirectory(path ?? this.deps.projectRoot);
     const entries = await readdir(target, { withFileTypes: true });
     return {
       path: target,
-      entries: entries.map((entry) => ({
+      entries: entries.filter(entry => !entry.isSymbolicLink() && permitted(entry.name) &&
+        !this.deps.privateRoots.includes(join(target, entry.name))).map((entry) => ({
         name: entry.name,
         path: join(target, entry.name),
         kind: entry.isDirectory() ? "directory" : "file",
@@ -97,13 +103,24 @@ export class SessionService {
   }
 
   async projectDirectory(path: string): Promise<string> {
-    const target = resolve(path);
+    const requested = resolve(path);
+    const allowed = (root: string, candidate: string) => {
+      const suffix = relative(root, candidate);
+      return !suffix || suffix.split(sep).every(permitted);
+    };
+    if (!allowed(this.deps.projectRoot, requested)) throw new HostError("FORBIDDEN", "outside project root");
     try {
+      const [root, target] = await Promise.all([realpath(this.deps.projectRoot), realpath(requested)]);
+      if (!allowed(root, target) || this.deps.privateRoots.some(base => {
+        const suffix = relative(this.deps.projectRoot, base);
+        const canonical = resolve(root, suffix);
+        return target === canonical || target.startsWith(canonical + sep);
+      })) throw new HostError("FORBIDDEN", "outside project root");
       if (!(await stat(target)).isDirectory()) {
         throw new HostError("INVALID_ARGUMENT", "project path is not a directory", { field: "path" });
       }
       await access(target, constants.R_OK | constants.X_OK);
-      return target;
+      return resolve(this.deps.projectRoot, relative(root, target));
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "ENOENT" || code === "ENOTDIR") {
@@ -160,12 +177,7 @@ export class SessionService {
     await this.deps.meta.finishProjectDeletion(projectId);
   }
 
-  async requireSession(sessionId: string): Promise<SessionMeta> {
-    const session = await this.deps.meta.getSession(sessionId);
-    if (!session || session.deletedAt) throw new HostError("NOT_FOUND", "session not found");
-    if (session.nativePathConflict) throw new HostError("CONFLICT", "native session identity is ambiguous");
-    return session;
-  }
+
 
   summarize(session: SessionMeta) {
     const { previousNativePaths: _paths, nativePathConflict, creationEventPending: _creation, branchEventPending: _pending, ...summary } = session;
@@ -370,7 +382,7 @@ export class SessionService {
   }
 
   private async attachSessionSnapshot(sessionId: string) {
-    let session = await this.requireSession(sessionId);
+    let session = await this.deps.sessions.require(sessionId);
     let native = session.nativePath ? await this.deps.catalog.historyForAttach(session.nativePath, sessionId) : undefined;
     if (
       session.nativePath &&
@@ -387,14 +399,13 @@ export class SessionService {
       (native.readOnlyReason || !this.deps.turns.activeTurnIdFor(sessionId)) &&
       native.readOnlyReason !== (session.readOnlyReason ?? null)
     ) {
-      session = await this.updateSessionWriteState(session, native.readOnlyReason);
+      session = await this.deps.sessions.updateWriteState(session, native.readOnlyReason);
     }
     const cursor = this.deps.journal.currentCursor();
     const history = native?.entries ?? [];
     const pendingApprovals = this.deps.turns.pendingApprovalSnapshots(sessionId);
     const summary = this.summarize(session);
-    const activeTurn = summary.activeTurnId ? this.deps.turns.turns.get(summary.activeTurnId) ?? null : null;
-    const activeItems = activeTurn ? this.deps.turns.activeItemPreviews(activeTurn.id) : [];
+    const active = this.deps.turns.activeSnapshot(summary.activeTurnId);
     const queuedTurns = this.deps.turns.queuedTurnSnapshots(sessionId);
     const result = {
       session: summary,
@@ -403,8 +414,8 @@ export class SessionService {
         revision: session.revision,
         cursor,
         items: [] as Record<string, unknown>[],
-        activeItems,
-        activeTurn: activeTurn ? this.deps.turns.publicTurn(activeTurn) : null,
+        activeItems: active.items,
+        activeTurn: active.turn,
         lastTurn: this.deps.turns.lastTurn(sessionId),
         queuedTurns,
         pendingApprovals,
@@ -438,7 +449,7 @@ export class SessionService {
         throw new HostError("INVALID_ARGUMENT", "textRange.offset must be a nonnegative integer");
       }
       return this.deps.sessionLocks.run(sessionId, async () => {
-        const session = await this.requireSession(sessionId);
+        const session = await this.deps.sessions.require(sessionId);
         if (!session.nativePath) throw new HostError("NOT_FOUND", "history item no longer exists");
         const textChunk = await this.deps.catalog.historyTextChunk(
           session.nativePath,
@@ -456,7 +467,7 @@ export class SessionService {
     }
     const beforeItemId = params.beforeItemId === undefined ? undefined : str(params.beforeItemId, "beforeItemId");
     return this.deps.sessionLocks.run(sessionId, async () => {
-      const session = await this.requireSession(sessionId);
+      const session = await this.deps.sessions.require(sessionId);
       const history = session.nativePath ? await this.deps.catalog.history(session.nativePath, sessionId) : [];
       const result = { items: [] as Record<string, unknown>[], hasMore: false, revision: session.revision };
       const page = await historyPage(
@@ -499,7 +510,7 @@ export class SessionService {
     const sessionId = str(params.sessionId, "sessionId");
     const rawInstruction = str(params.instruction, "instruction");
     const instruction = rawInstruction.slice(0, 4_000);
-    const session = await this.requireSession(sessionId);
+    const session = await this.deps.sessions.require(sessionId);
     const providerId =
       typeof params.providerId === "string" && params.providerId ? params.providerId : session.providerId;
     const modelId = typeof params.modelId === "string" && params.modelId ? params.modelId : session.modelId;
@@ -572,7 +583,7 @@ export class SessionService {
     }
     this.enhancingSessions.add(sessionId);
     try {
-      const session = await this.requireSession(sessionId);
+      const session = await this.deps.sessions.require(sessionId);
       if (session.providerId !== providerId || session.modelId !== modelId) {
         throw new HostError("CONFLICT", "session model changed; reopen the model settings before retrying");
       }
@@ -629,7 +640,7 @@ export class SessionService {
         await this.deps.catalog.appendSessionInfo(session.nativePath, title, session.id);
       } catch (error) {
         if (error instanceof HostError && error.code === "SESSION_READ_ONLY") {
-          await this.updateSessionWriteState(session, error.message);
+          await this.deps.sessions.updateWriteState(session, error.message);
         }
         throw error;
       }
@@ -647,19 +658,15 @@ export class SessionService {
     beforeSave?: (session: SessionMeta) => Promise<void>
   ): Promise<SessionMeta> {
     return this.deps.sessionLocks.run(sessionId, async () => {
-      if (beforeSave) await beforeSave(await this.requireSession(sessionId));
+      if (beforeSave) await beforeSave(await this.deps.sessions.require(sessionId));
       const updated = await this.deps.meta.updateSession(sessionId, changes, { incrementRevision: true });
+      if (changes.permissionMode !== undefined) this.deps.turns.clearToolGrants(sessionId);
       await this.deps.emit("host", "session.changed", { session: updated }, { sessionId });
       return updated;
     });
   }
 
-  async updateSessionWriteState(session: SessionMeta, reason: string | null): Promise<SessionMeta> {
-    if ((session.readOnlyReason ?? null) === reason) return session;
-    const updated = await this.deps.meta.updateSession(session.id, { readOnlyReason: reason }, { incrementRevision: true });
-    await this.deps.emit("host", "session.changed", { session: updated }, { sessionId: session.id });
-    return updated;
-  }
+
 
   async branchSession(params: Record<string, unknown>, childId?: string, recoverOnly = false) {
     const sessionId = str(params.sessionId, "sessionId");
@@ -670,7 +677,7 @@ export class SessionService {
     const existing = childId ? await this.deps.meta.getSession(childId) : null;
     if (existing?.deletedAt) throw new HostError("CONFLICT", "the created branch was deleted");
     if (existing && (existing.branchEventPending !== undefined || existing.creationEventPending !== undefined)) return this.notifyCreation(existing);
-    const session = await this.requireSession(sessionId);
+    const session = await this.deps.sessions.require(sessionId);
     if (!session.nativePath) throw new HostError("NOT_FOUND", "session has no native file");
     const title = typeof params.title === "string" ? params.title : `${session.title} branch`;
     if (session.projectId) await this.deps.meta.getProject(session.projectId);

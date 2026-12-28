@@ -29,7 +29,9 @@ export type Subscription = {
 };
 
 export class EventJournal {
-  readonly epoch = uuid();
+  private currentEpoch = uuid();
+  get epoch(): string { return this.currentEpoch; }
+  private replayFloor = 0;
   private readonly path: string;
   private events: HostEvent[] = [];
   private sequence = 0;
@@ -86,11 +88,16 @@ export class EventJournal {
     this.bytesWritten = 0;
   }
 
-  async load(pendingTransitions: ReadonlySet<string> = new Set()): Promise<void> {
+  async load(pendingTransitions: ReadonlySet<string> = new Set(), cleanExit?: Cursor | null): Promise<void> {
     await mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
     this.events = [];
     this.bytesWritten = 0;
     this.sequence = 0;
+    this.replayFloor = 0;
+    let tailEpoch: string | undefined;
+    let damaged = false;
+    const epochPath = this.path + ".epoch.json";
+    let reset = await readJsonFile<{ epoch: string; replaces?: string } | null>(epochPath, null);
     this.droppedHostSequence = 0;
     this.droppedSessionSequence.clear();
     this.unconfirmedTransitions.clear();
@@ -108,7 +115,12 @@ export class EventJournal {
         const info = await stat(file);
         if (file === this.path) {
           this.bytesWritten = info.size;
-          if (info.size) await this.repairTail();
+          if (info.size) await this.repairTail(async (priorEpoch) => {
+            // Commit the epoch break before discarding bytes. Even if we crash
+            // before another append, a later load cannot revive the old cursor.
+            reset = { epoch: uuid(), replaces: priorEpoch ?? tailEpoch ?? "" };
+            await writeJsonFileAtomic(epochPath, reset);
+          });
         }
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
@@ -120,23 +132,45 @@ export class EventJournal {
           if (!line.trim()) continue;
           try {
             const event = JSON.parse(line) as HostEvent;
-            if (!Number.isSafeInteger(event?.sequence) || !event.payload || typeof event.payload !== "object") continue;
+            if (!Number.isSafeInteger(event?.sequence) || event.sequence! <= 0 || !event.payload || typeof event.payload !== "object") {
+              damaged = true;
+              continue;
+            }
+            // A rotated prefix has unknown scope. Never promise replay across
+            // a gap, an older epoch, or a damaged tail (including duplicate IDs).
+            if (event.sequence !== this.sequence + 1 || (tailEpoch && event.epoch !== tailEpoch)) {
+              if (event.sequence! <= this.sequence) damaged = true;
+              this.replayFloor = Math.max(this.replayFloor, this.sequence, event.sequence! - 1);
+            }
+            tailEpoch = typeof event.epoch === "string" && event.epoch ? event.epoch : undefined;
             this.events.push(event);
             this.sequence = Math.max(this.sequence, event.sequence ?? 0);
             const id = this.transitionKey(event);
             if (id && pendingTransitions.has(id)) this.unconfirmedTransitions.add(id);
             if (this.events.length > this.maxEvents) this.trim();
-          } catch { continue; }
+          } catch { damaged = true; }
         }
       } finally {
         reader.close();
       }
     }
+    if (!tailEpoch && !reset) {
+      reset = { epoch: uuid() };
+      await writeJsonFileAtomic(epochPath, reset);
+    }
+    this.currentEpoch = damaged ? uuid() : (tailEpoch && tailEpoch !== reset?.replaces ? tailEpoch : reset!.epoch);
+    if (damaged) this.replayFloor = this.sequence;
+    // The host consumes its clean-shutdown proof before admitting requests.
+    // A crash can lose volatile approvals even with a syntactically valid tail.
+    if (cleanExit !== undefined && (damaged || !cleanExit || cleanExit.epoch !== this.epoch || cleanExit.sequence !== this.sequence)) {
+      this.currentEpoch = uuid();
+      await writeJsonFileAtomic(epochPath, { epoch: this.epoch, replaces: tailEpoch });
+    }
     this.trim();
   }
 
   private transitionKey(event: Pick<HostEvent, "kind" | "turnId" | "sessionId">): string | undefined {
-    if (["turn.completed", "turn.failed", "turn.interrupted"].includes(event.kind)) return event.turnId;
+    if (["turn.completed", "turn.failed", "turn.interrupted", "turn.canceled"].includes(event.kind)) return event.turnId;
     if (event.kind === "session.created" && event.sessionId) return `branch:${event.sessionId}`;
     if (event.kind === "session.deleted" && event.sessionId) return `deleted:${event.sessionId}`;
     return undefined;
@@ -144,7 +178,7 @@ export class EventJournal {
 
   confirmTransition(id: string): void { this.unconfirmedTransitions.delete(id); }
 
-  private async repairTail(): Promise<void> {
+  private async repairTail(onTruncation: (priorEpoch: string | undefined) => Promise<void>): Promise<void> {
     const handle = await open(this.path, "r+");
     try {
       const last = Buffer.alloc(1);
@@ -158,6 +192,13 @@ export class EventJournal {
         await handle.write(Buffer.from("\n"), 0, 1, this.bytesWritten);
         this.bytesWritten++;
       } else {
+        let priorEpoch: string | undefined;
+        if (start > 1) {
+          const from = bytes.lastIndexOf(10, start - 2) + 1;
+          try { priorEpoch = JSON.parse(bytes.toString("utf8", from, start - 1))?.epoch; }
+          catch { /* load marks corrupt interior records as damaged */ }
+        }
+        await onTruncation(priorEpoch);
         await handle.truncate(start);
         this.bytesWritten = start;
       }
@@ -217,7 +258,7 @@ export class EventJournal {
         await this.rotate();
       }
       const transition = this.transitionKey(event);
-      const durable = !!transition || ["approval.resolved", "session.deleted", "turn.completed", "turn.failed", "turn.interrupted"].includes(kind);
+      const durable = !!transition || ["approval.resolved", "session.deleted", "turn.completed", "turn.failed", "turn.interrupted", "turn.canceled"].includes(kind);
       try {
         await appendFile(this.path, line, { mode: 0o600, flush: durable });
         if (durable) await syncDirectory(dirname(this.path));
@@ -238,7 +279,7 @@ export class EventJournal {
   replay(scope: "host" | "session", sessionId: string | undefined, after: Cursor | null): HostEvent[] {
     if (after == null) return [];
     if (after.epoch !== this.epoch) throw new HostError("CURSOR_EXPIRED", "event epoch changed");
-    if (!Number.isSafeInteger(after.sequence) || after.sequence < 0 || after.sequence > this.sequence) {
+    if (!Number.isSafeInteger(after.sequence) || after.sequence < this.replayFloor || after.sequence > this.sequence) {
       throw new HostError("CURSOR_EXPIRED", "event cursor is outside the journal range");
     }
     // A cursor below the retention watermark means events that satisfy this
@@ -259,7 +300,19 @@ export class EventJournal {
     if (start < 0) return [];
     return this.events.slice(start).filter(
       (event) => event.scope === scope && (scope === "host" || event.sessionId === sessionId)
-    ).map(event => structuredClone(event));
+    ).map(event => structuredClone({ ...event, epoch: this.epoch }));
+  }
+
+  async checkpoint(): Promise<Cursor> {
+    return this.writes.run(async () => {
+      await this.rollbackAppend();
+      if (this.bytesWritten > 0) {
+        const handle = await open(this.path, "r+");
+        try { await handle.sync(); } finally { await handle.close(); }
+        await syncDirectory(dirname(this.path));
+      }
+      return this.currentCursor();
+    });
   }
 
   currentCursor(): Cursor {

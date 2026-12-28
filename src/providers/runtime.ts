@@ -69,7 +69,8 @@ export async function createProviderRuntime(
   providerId: string,
   config: Omit<Parameters<ModelRuntime["registerProvider"]>[1], "apiKey">,
   apiKey: string,
-  allowedHttpProviderOrigins: readonly string[] = []
+  allowedHttpProviderOrigins: readonly string[] = [],
+  compose?: (runtime: ModelRuntime, guarded: ModelRuntime["streamSimple"]) => ModelRuntime["streamSimple"]
 ): Promise<ModelRuntime> {
   const origin = parseEndpoint(config.baseUrl ?? "", { allowedHttpProviderOrigins }).origin;
   const endpoint = { origin, allowedHttpProviderOrigins };
@@ -83,7 +84,8 @@ export async function createProviderRuntime(
   const complete = runtime.complete.bind(runtime);
   const completeSimple = runtime.completeSimple.bind(runtime);
   runtime.stream = (...args) => modelEndpoint.run(endpoint, () => stream(...args));
-  runtime.streamSimple = (...args) => modelEndpoint.run(endpoint, () => streamSimple(...args));
+  const guarded: ModelRuntime["streamSimple"] = (...args) => modelEndpoint.run(endpoint, () => streamSimple(...args));
+  runtime.streamSimple = compose ? compose(runtime, guarded) : guarded;
   runtime.complete = (...args) => modelEndpoint.run(endpoint, () => complete(...args));
   runtime.completeSimple = (...args) => modelEndpoint.run(endpoint, () => completeSimple(...args));
   return runtime;

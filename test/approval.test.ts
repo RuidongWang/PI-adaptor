@@ -1,3 +1,4 @@
+import { inspectTurns } from "./fixtures/turn-inspection.js";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { checkScenarios, onScenarioFinished, variants } from "./fixtures/scenarios.js";
@@ -76,17 +77,17 @@ describe("pending tool approvals", () => {
     try {
       await service.handle("turn/start", { sessionId, input: { text: "fixture" } }, auth);
       await vi.waitFor(() => expect(service.journal.replay("session", sessionId, { epoch: service.journal.epoch, sequence: 0 }).some(event => event.kind === "approval.requested")).toBe(true));
-      const [approvalId] = service["pendingApprovals"].keys();
+      const [approvalId] = inspectTurns(service).pendingApprovals.keys();
       const respond = (decision: string) => service.handle("approval/respond", { approvalId, decision }, auth);
       vi.spyOn(service.journal, "append").mockRejectedValueOnce(new Error("fixture write failure"));
       await expect(respond("allow-session")).rejects.toThrow("fixture write failure");
       expect(decisions).toEqual([]);
-      expect(service["pendingApprovals"].has(approvalId!)).toBe(true);
+      expect(inspectTurns(service).pendingApprovals.has(approvalId!)).toBe(true);
       const results = await Promise.all([respond("deny"), respond("allow-once")]);
       expect(results).toMatchObject([{ alreadyResolved: false }, { alreadyResolved: true }]);
-      await vi.waitFor(() => expect(service["pendingApprovals"].size).toBe(1));
+      await vi.waitFor(() => expect(inspectTurns(service).pendingApprovals.size).toBe(1));
       expect(decisions).toEqual([false]);
-      await service.handle("approval/respond", { approvalId: [...service["pendingApprovals"].keys()][0], decision: "allow-once" }, auth);
+      await service.handle("approval/respond", { approvalId: [...inspectTurns(service).pendingApprovals.keys()][0], decision: "allow-once" }, auth);
       expect(decisions).toEqual([false, true]);
     } finally { vi.restoreAllMocks(); await service.shutdown(); await rm(fixture.root, { recursive: true, force: true }); }
   }
@@ -103,7 +104,7 @@ describe("pending tool approvals", () => {
       expect(Date.parse(approval.expiresAt)).toBe(Date.now() + 86400000);
       await vi.advanceTimersByTimeAsync(86400000);
       vi.useRealTimers();
-      await vi.waitFor(() => expect(service["pendingApprovals"].size).toBe(0));
+      await vi.waitFor(() => expect(inspectTurns(service).pendingApprovals.size).toBe(0));
       const resolutions = service.journal.replay("session", sessionId, after).filter(event => event.kind === "approval.resolved");
       expect(resolutions.map(event => event.payload)).toEqual([{ approvalId: approval.id, status: "expired" }]);
       await expect(service.handle("session/attach", { sessionId }, auth)).resolves.toMatchObject({ snapshot: { pendingApprovals: [] } });
@@ -114,7 +115,7 @@ describe("pending tool approvals", () => {
     const { service, auth, sessionId } = await setup();
     await service.handle("turn/start", { sessionId, input: { text: "run a tool" } }, auth);
     // The approval is created asynchronously after the turn starts.
-    for (let i = 0; i < 50 && service["pendingApprovals"].size === 0; i += 1) {
+    for (let i = 0; i < 50 && inspectTurns(service).pendingApprovals.size === 0; i += 1) {
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
     const attached = (await service.handle("session/attach", { sessionId }, auth)) as {
@@ -140,10 +141,10 @@ describe("pending tool approvals", () => {
       { sessionId, input: { text: "run a tool" } },
       auth
     )) as { turn: { id: string } };
-    for (let i = 0; i < 50 && service["pendingApprovals"].size === 0; i += 1) {
+    for (let i = 0; i < 50 && inspectTurns(service).pendingApprovals.size === 0; i += 1) {
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
-    expect(service["pendingApprovals"].size).toBe(1);
+    expect(inspectTurns(service).pendingApprovals.size).toBe(1);
     await service.handle("turn/interrupt", { turnId: started.turn.id }, auth);
     const attached = (await service.handle("session/attach", { sessionId }, auth)) as {
       snapshot: { pendingApprovals: unknown[] };
@@ -177,11 +178,11 @@ describe("extension integration", () => {
   async function denyExtensionTool() {
     const { service, auth, sessionId } = await setup(new ExtensionToolDriver());
     await service.handle("turn/start", { sessionId, input: { text: "extension" } }, auth);
-    for (let n = 0; n < 50 && service["pendingApprovals"].size === 0; n += 1) await new Promise(resolve => setTimeout(resolve, 10));
+    for (let n = 0; n < 50 && inspectTurns(service).pendingApprovals.size === 0; n += 1) await new Promise(resolve => setTimeout(resolve, 10));
     const attached = await service.handle("session/attach", { sessionId }, auth) as { snapshot: { pendingApprovals: Array<{ id: string; toolName: string }> } };
     expect(attached.snapshot.pendingApprovals[0]?.toolName).toBe("fixture_tool");
     await service.handle("approval/respond", { approvalId: attached.snapshot.pendingApprovals[0]!.id, decision: "deny" }, auth);
-    expect(service["pendingApprovals"].size).toBe(0);
+    expect(inspectTurns(service).pendingApprovals.size).toBe(0);
   }
 
   async function interruptBeforeAbortCleanup() {
@@ -193,10 +194,10 @@ describe("extension integration", () => {
     }
     const { service, auth, sessionId } = await setup(new WaitingAbortDriver());
     const started = await service.handle("turn/start", { sessionId, input: { text: "extension" } }, auth) as { turn: { id: string } };
-    for (let n = 0; n < 50 && service["pendingApprovals"].size === 0; n += 1) await new Promise(resolve => setTimeout(resolve, 10));
+    for (let n = 0; n < 50 && inspectTurns(service).pendingApprovals.size === 0; n += 1) await new Promise(resolve => setTimeout(resolve, 10));
     await service.handle("turn/interrupt", { turnId: started.turn.id }, auth);
-    expect(service["pendingApprovals"].size).toBe(0);
-    expect(service["executingDrivers"].size).toBe(0);
+    expect(inspectTurns(service).pendingApprovals.size).toBe(0);
+    expect(inspectTurns(service).executingDrivers.size).toBe(0);
     const terminal = service.journal.replay("session", sessionId, { epoch: service.journal.epoch, sequence: 0 }).filter(event => ["turn.completed", "turn.failed", "turn.interrupted"].includes(event.kind));
     expect(terminal.map(event => event.kind)).toEqual(["turn.interrupted"]);
   }
@@ -212,13 +213,13 @@ describe("extension integration", () => {
       const provider = await service.providers.create({ name: "Fixture", vendorKey: "fixture", type: "openai_compatible", protocol: "openai_compatible", baseUrl: transport.baseUrl, authKind: "none", models: [{ id: "fixture", displayName: "Fixture", contextWindow: 32768, maxTokens: 1000, thinkingLevels: [], defaultThinkingLevel: null, supportsImages: false }] });
       await service.handle("session/configure", { sessionId, providerId: provider.id, modelId: "fixture", permissionMode: "ask" }, auth);
       await service.handle("turn/start", { sessionId, input: { text: "Write the approved test marker" } }, auth);
-      await vi.waitFor(() => expect(service["pendingApprovals"].size).toBe(1), { timeout: 8_000 });
-      const [approvalId, approval] = [...service["pendingApprovals"].entries()][0]!;
+      await vi.waitFor(() => expect(inspectTurns(service).pendingApprovals.size).toBe(1), { timeout: 8_000 });
+      const [approvalId, approval] = [...inspectTurns(service).pendingApprovals.entries()][0]!;
       expect(approval.toolName).toBe("write");
       const marker = join(fixture.root, "project", markerName);
       await expect(readFile(marker)).rejects.toMatchObject({ code: "ENOENT" });
       await service.handle("approval/respond", { approvalId, decision: "allow-once" }, auth);
-      await vi.waitFor(() => expect(service["executingDrivers"].size).toBe(0), { timeout: 8_000 });
+      await vi.waitFor(() => expect(inspectTurns(service).executingDrivers.size).toBe(0), { timeout: 8_000 });
       expect(await readFile(marker, "utf8")).toBe("approved");
       expect(transport.requests()).toBe(2);
       await expect(readFile(service.extensionSnapshots.path(sessionId))).rejects.toMatchObject({ code: "ENOENT" });
@@ -238,10 +239,10 @@ describe("extension integration", () => {
       const snapshotPath = service.extensionSnapshots.path(sessionId);
       const retained = await readFile(snapshotPath, "utf8");
       await service.handle("turn/start", { sessionId, input: { text: "Use the tool again" } }, auth);
-      await vi.waitFor(() => expect(service["pendingApprovals"].size).toBe(1), { timeout: 8_000 });
-      const [nextApproval] = service["pendingApprovals"].keys();
+      await vi.waitFor(() => expect(inspectTurns(service).pendingApprovals.size).toBe(1), { timeout: 8_000 });
+      const [nextApproval] = inspectTurns(service).pendingApprovals.keys();
       await service.handle("approval/respond", { approvalId: nextApproval, decision: "deny" }, auth);
-      await vi.waitFor(() => expect(service["executingDrivers"].size).toBe(0), { timeout: 8_000 });
+      await vi.waitFor(() => expect(inspectTurns(service).executingDrivers.size).toBe(0), { timeout: 8_000 });
       expect(await readFile(snapshotPath, "utf8")).toBe(retained);
       await expect(service.handle("session/extensions", { sessionId }, auth)).resolves.toMatchObject({
         latestAttempt: { id: "retained-snapshot" }, previousCompleted: null
@@ -266,12 +267,12 @@ describe("extension integration", () => {
       const provider = await service.providers.create({ name: "Fixture", vendorKey: "fixture", type: "openai_compatible", protocol: "openai_compatible", baseUrl: transport.baseUrl, authKind: "none", models: [{ id: "fixture", displayName: "Fixture", contextWindow: 32768, maxTokens: 1000, thinkingLevels: [], defaultThinkingLevel: null, supportsImages: false }] });
       await service.handle("session/configure", { sessionId, providerId: provider.id, modelId: "fixture", permissionMode: "ask" }, auth);
       const started = await service.handle("turn/start", { sessionId, input: { text: "call fixture_tool" } }, auth) as { turn: { id: string } };
-      await vi.waitFor(() => expect(service["pendingApprovals"].size).toBe(1));
-      const approval = [...service["pendingApprovals"].entries()][0]!;
+      await vi.waitFor(() => expect(inspectTurns(service).pendingApprovals.size).toBe(1));
+      const approval = [...inspectTurns(service).pendingApprovals.entries()][0]!;
       expect(approval[1].toolName).toBe("fixture_tool");
       if (decision === "cancel") await service.handle("turn/interrupt", { turnId: started.turn.id }, auth);
       else await service.handle("approval/respond", { approvalId: approval[0], decision }, auth);
-      await vi.waitFor(() => expect(service["executingDrivers"].size).toBe(0));
+      await vi.waitFor(() => expect(inspectTurns(service).executingDrivers.size).toBe(0));
       const project = (await service.meta.getSession(sessionId))!.projectPath;
       expect(await readFile(join(project, "extension-lifecycle.log"), "utf8")).toBe("start:false\nshutdown\n");
       if (decision === "allow-once") expect(await readFile(join(project, "extension-executed.marker"), "utf8")).toBe("executed");

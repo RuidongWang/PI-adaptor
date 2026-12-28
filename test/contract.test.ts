@@ -2,9 +2,10 @@ import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { validateParams } from "../src/server/contract.js";
 
 type FixtureGroups = {
-  requests: Array<{ method: string }>;
+  requests: Array<{ method: string; params?: unknown }>;
   responses: unknown[];
   notifications: unknown[];
   errors: unknown[];
@@ -73,6 +74,26 @@ function compileResponseForMethod(schema: Schema, resultDefinition: string) {
 }
 
 describe("pi-adaptor contract", () => {
+  it("permits unlimited budget fields only on persistent turn requests and records", async () => {
+    const schema = JSON.parse(await readFile(schemaURL, "utf8")) as Schema;
+    const ajv = new Ajv2020({ strict: true, allErrors: true });
+    addFormats(ajv);
+    const compile = (name: string) => ajv.compile({ $schema: schema.$schema, $defs: schema.$defs, $ref: "#/$defs/" + name });
+    const validateStart = compile("params_turnStart");
+    const validateTurn = compile("turn");
+    const budget = { maxSeconds: 0, maxTokens: 0, maxRequests: 0 };
+    const params = { sessionId: "s", input: { text: "Review" }, context: { requestId: "r", idempotencyKey: "start" }, budget };
+    expect(validateStart(params)).toBe(false);
+    expect(validateStart({ ...params, persistent: { enabled: true } })).toBe(true);
+    expect(validateStart({ ...params, persistent: { enabled: true }, budget: { maxTokens: -1 } })).toBe(false);
+    const createdAt = new Date().toISOString();
+    const turn = { id: "t", sessionId: "s", status: "running", createdAt, settledAt: null, settledReason: null, budget };
+    expect(validateTurn(turn)).toBe(false);
+    expect(validateTurn({ ...turn, persistent: { options: { enabled: true }, phase: "planning", goal: "Review",
+      constraints: [], criteria: [], completed: [], remaining: [], failedApproaches: [], evidence: [], nextAction: "",
+      verification: "unconfirmed", checks: 0, continuations: 0, replans: 0, stalled: 0, lastProgressAt: createdAt } })).toBe(true);
+  });
+
   it("covers each method exactly once with validated golden fixtures", async () => {
     const schema = JSON.parse(await readFile(fileURLToPath(schemaURL), "utf8")) as Schema;
     const golden = JSON.parse(
@@ -99,6 +120,9 @@ describe("pi-adaptor contract", () => {
     const entries = schema.$defs.request.oneOf;
     const schemaMethods = entries.map((entry) => entry.properties.method.const);
     const goldenMethods = golden.requests.map((request) => request.method);
+    for (const request of golden.requests) {
+      expect(() => validateParams(request.method, request.params), request.method).not.toThrow();
+    }
 
     // Duplicate or missing methods must fail: equal totals alone cannot catch them.
     expect.soft(new Set(schemaMethods).size).toBe(schemaMethods.length);

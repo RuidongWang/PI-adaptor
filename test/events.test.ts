@@ -57,9 +57,14 @@ describe("event journal", () => {
     await writeFile(path, line(2));
     await journal.load();
     await journal.append("host", "test", {});
+    const prior = journal.currentCursor();
     await appendFile(path, '{"sequence":');
     await journal.load();
+    const repaired = journal.currentCursor();
+    expect(repaired.epoch).not.toBe(prior.epoch);
     await journal.load();
+    expect(journal.currentCursor()).toEqual(repaired);
+    expect(() => journal.replay("host", undefined, prior)).toThrowError(expect.objectContaining({ code: "CURSOR_EXPIRED" }));
     expect(journal.replay("host", undefined, { epoch: journal.epoch, sequence: 0 }).map(event => event.sequence)).toEqual([1, 2, 3]);
   }
 
@@ -95,6 +100,21 @@ describe("event journal", () => {
     restarted.confirmTransition("pending");
     expect(restarted.hasTransition("turn.failed", "session", "pending")).toBe(false);
   }
+
+  it("resumes the committed epoch on restart without silently crossing a missing sequence", async () => {
+    const { root, path, journal } = await openJournal("pi-event-resume-");
+    await journal.append("host", "one", {});
+    const cursor = journal.currentCursor();
+    await journal.append("host", "two", {});
+    const last = await journal.append("host", "three", {});
+    const reopened = new EventJournal(root);
+    await reopened.load();
+    expect(reopened.replay("host", undefined, cursor).map(event => event.kind)).toEqual(["two", "three"]);
+    await writeFile(path, JSON.stringify(last) + "\n");
+    await reopened.load();
+    expect(() => reopened.replay("host", undefined, cursor)).toThrow();
+    expect(reopened.replay("host", undefined, { ...cursor, sequence: 2 })).toEqual([last]);
+  });
 
   async function concurrentAppends() {
     const { path, journal } = await openJournal("pi-adaptor-events-race-");

@@ -12,12 +12,13 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import { PersistentEngine } from "../persistent/engine.js";
-import type { PersistentState } from "../persistent/state.js";
+import type { PersistentState, PersistentUpdate } from "../persistent/state.js";
 import { HostError } from "../errors.js";
 import { providerApi } from "../providers/protocol.js";
 import { createProviderRuntime, publicAssistantMessage } from "../providers/runtime.js";
 import { messageText, openNativeSessionForWrite } from "../pi/session-catalog.js";
 import { compactionItemFromEntry } from "../pi/session-item-projection.js";
+import { observeMessageCommits } from "../pi/message-commit.js";
 import { uuid } from "../util/id.js";
 import { TurnMonitor, type TurnBudget } from "./turn-progress.js";
 import type { ExtensionRegistry } from "../extensions/registry.js";
@@ -72,7 +73,7 @@ export type AgentTurnRequest = {
   thinkingLevel?: string | undefined;
   text: string;
   images: ImageContent[];
-  requestApproval?: ((toolName: string, input: unknown) => Promise<boolean>) | undefined;
+  requestApproval?: ((toolName: string, input: unknown, taskRevision?: number) => Promise<boolean>) | undefined;
   onSessionReadOnly?(reason: string): Promise<void>;
   extensions?: { registry: Pick<ExtensionRegistry, "prepare" | "configRevision">; hostId: string; publish(snapshot: ExtensionSnapshot): Promise<void> };
   onEvent(event: AgentEvent): void;
@@ -83,6 +84,7 @@ export type AgentTurnHandle = {
   abort(): Promise<void>;
   wait(): Promise<void>;
   steer?(text: string, event?: string): Promise<boolean>;
+  updatePersistent?(update: PersistentUpdate): Promise<boolean>;
 };
 
 export interface AgentDriver {
@@ -209,7 +211,7 @@ export class PiAgentDriver implements AgentDriver {
       request.onEvent({ kind: "agent.progress", payload: { progress } });
     }, request.implicitTokenLimit);
     const checkpoint = () => request.onEvent({ kind: "agent.progress", payload: {
-      progress: monitor.snapshot(), persistent: structuredClone(request.persistent)
+      progress: monitor.snapshot(), persistent: structuredClone(request.persistent), budget: { ...request.budget }
     } });
     let failure: unknown;
     let publishChain = Promise.resolve();
@@ -237,7 +239,8 @@ export class PiAgentDriver implements AgentDriver {
           throw new HostError("PROVIDER_SECRET_MISSING", "provider secret is missing");
         }
         const api = providerApi(request.provider.protocol);
-        const runtime = await createProviderRuntime(request.provider.id, {
+        const { provider, modelId } = request;
+        const runtime = await createProviderRuntime(provider.id, {
           name: request.provider.name,
           baseUrl: request.provider.baseUrl,
           api,
@@ -251,15 +254,16 @@ export class PiAgentDriver implements AgentDriver {
             maxTokens: model.maxTokens,
             reasoning: model.thinkingLevels.length > 0
           }))
-        }, request.provider.apiKey ?? "none", request.allowedHttpProviderOrigins);
-        const model = runtime.getModel(request.provider.id, request.modelId);
+        }, provider.apiKey ?? "none", request.allowedHttpProviderOrigins, (registry, guarded) => {
+          const metered = monitor.metered(guarded);
+          if (!request.persistent) return metered;
+          persistent = new PersistentEngine(request.persistent, registry, provider.id, modelId,
+            provider.models.find(candidate => candidate.id === modelId)?.thinkingLevels ?? [],
+            monitor, request.budget ?? {}, checkpoint, metered);
+          return persistent.executionStream();
+        });
+        const model = runtime.getModel(provider.id, modelId);
         if (!model) throw new HostError("PROVIDER_NOT_CONFIGURED", "model is not configured");
-        monitor.observe(runtime);
-        if (request.persistent) {
-          persistent = new PersistentEngine(request.persistent, runtime, request.provider.id, request.modelId,
-            request.provider.models.find(candidate => candidate.id === request.modelId)?.thinkingLevels ?? [],
-            monitor, request.budget ?? {}, checkpoint);
-        }
         const settings = SettingsManager.inMemory({
           cacheWarming: "off",
           defaultProvider: request.provider.id,
@@ -296,12 +300,12 @@ export class PiAgentDriver implements AgentDriver {
             if (aborted || monitor.stopped || request.compact || persistent?.isBlocked) return false;
             let approved = false;
             try {
-              approved = await request.requestApproval?.(name, input) === true;
+              approved = await request.requestApproval?.(name, input, persistent?.taskRevision) === true;
               return approved;
             } finally {
-              if (!approved && !aborted) persistent?.denied(name);
+              if (!approved && !aborted && !persistent?.pendingEdit) persistent?.denied(name);
             }
-          }, () => { approvalStarted = true; }), ...(persistent ? [persistent.extension()] : [])]
+          }, () => { approvalStarted = true; }, () => persistent?.pendingEdit ?? false), ...(persistent ? [persistent.extension()] : [])]
         });
         cleanupUnbound = async () => {
           const result = loader.getExtensions();
@@ -336,29 +340,7 @@ export class PiAgentDriver implements AgentDriver {
         const manager = request.sessionFile
           ? await openNativeSessionForWrite(request.sessionFile, request.sessionId)
           : SessionManager.create(request.cwd, request.sessionDir, { id: request.sessionId });
-        const completedMessages = new WeakMap<object, (entryId: string) => void>();
-        const completedTools = new Map<string, AgentEvent>();
-        const appendMessage = manager.appendMessage.bind(manager);
-        manager.appendMessage = (message) => {
-          let entryId: string;
-          try {
-            entryId = appendMessage(message.role === "assistant" ? publicAssistantMessage(message) : message);
-          } catch (error) {
-            failure = error;
-            throw error;
-          }
-          if (message.role === "toolResult") {
-            const tool = completedTools.get(message.toolCallId);
-            completedTools.delete(message.toolCallId);
-            if (tool) request.onEvent({ ...tool, payload: { ...tool.payload, historyItemId: entryId } });
-          }
-          // The SDK calls its listeners before appendMessage. Publish a completed
-          // item only after the native write has passed verification.
-          const completed = completedMessages.get(message);
-          completedMessages.delete(message);
-          completed?.(entryId);
-          return entryId;
-        };
+        const commits = observeMessageCommits(manager, error => { failure ??= error; });
         const created = await createAgentSession({
           cwd: request.cwd,
           agentDir: this.agentDir,
@@ -460,7 +442,7 @@ export class PiAgentDriver implements AgentDriver {
               }
             });
             if (role === "user" || role === "assistant" || role === "toolResult") {
-              completedMessages.set(original, complete);
+              commits.message(original, complete);
             } else {
               complete();
             }
@@ -483,15 +465,15 @@ export class PiAgentDriver implements AgentDriver {
           } else if (type === "tool_execution_end") {
             const itemId = event.toolCallId;
             toolOutput.forget(itemId);
-            completedTools.set(itemId, {
+            commits.tool(itemId, historyItemId => request.onEvent({
               kind: "tool.completed",
               payload: {
-                itemId,
+                itemId, historyItemId,
                 status: event.isError ? "failed" : "completed",
                 ...(event.durationMs === undefined ? {} : { durationMs: event.durationMs }),
                 result: event.result ?? {}
               }
-            });
+            }));
           } else if (type === "entry_appended") {
             if (event.entry.type === "compaction") publishCompaction(event.entry);
           } else if (type === "compaction_end") {
@@ -566,6 +548,11 @@ export class PiAgentDriver implements AgentDriver {
         await waitPromise;
       },
       wait: () => waitPromise,
+      async updatePersistent(update) {
+        if (aborted || extensionStage === "cleanup" || !persistent ||
+          [update.options.plannerModelId, update.options.reviewModelId].some(id => id && !request.provider?.models.some(model => model.id === id))) return false;
+        return persistent.update(update);
+      },
       async steer(text, event) {
         if (request.compact || monitor.stopped || aborted || extensionStage !== "runtime" || !session?.isStreaming) return false;
         if (persistent?.isBlocked) return false;

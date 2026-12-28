@@ -28,7 +28,12 @@ async function snapshot(root: string): Promise<Snapshot | undefined> {
       const { stdout } = await git("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
         "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."], {
         cwd: directory.replace(/^\/proc\/self\/fd\//, `/proc/${process.pid}/fd/`), timeout: 2000, maxBuffer: 1024 * 1024,
-        env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" }
+        env: {
+          PATH: process.env.PATH,
+          // The macOS git shim must resolve the same toolchain as the host.
+          ...(process.platform === "darwin" && process.env.DEVELOPER_DIR ? { DEVELOPER_DIR: process.env.DEVELOPER_DIR } : {}),
+          GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0"
+        }
       });
       const files = new Map<string, string>();
       const ignored = new Set<string>();

@@ -1,8 +1,7 @@
+import type { DatabaseSync } from "node:sqlite";
 import { terminalState, type PersistentState } from "../persistent/state.js";
-import { join } from "node:path";
 import type { TurnBudget, TurnProgress } from "../agent/turn-progress.js";
-import { CachedJsonDocument } from "../util/cached-json-document.js";
-import { SerialQueue } from "../util/serial-queue.js";
+import { HostState, recordCheckpoint, transaction, type RequestProof } from "./host-state.js";
 
 /** A turn as the contract exposes it (no live handle), persisted across restarts. */
 export type TurnRecord = {
@@ -24,8 +23,16 @@ export type TurnRecord = {
 
 type TurnFile = { version: 1; turns: TurnRecord[] };
 
-const EMPTY: TurnFile = { version: 1, turns: [] };
 export const MAX_TERMINAL_TURNS = 1000;
+
+export type TerminalStatus = "completed" | "failed" | "interrupted" | "canceled";
+
+export function terminalEvent(status: string): string | undefined {
+  switch (status) {
+    case "completed": case "failed": case "interrupted": case "canceled": return `turn.${status}`;
+    default: return undefined;
+  }
+}
 
 /** Statuses that mean "the host still owns a running execution". */
 export const ACTIVE_TURN_STATUSES = new Set([
@@ -44,76 +51,69 @@ export const ACTIVE_TURN_STATUSES = new Set([
  * always downgrades active records to `uncertain`.
  */
 export class TurnStore {
-  private readonly writes = new SerialQueue();
-  private readonly document: CachedJsonDocument<TurnFile>;
+  private readonly state: HostState;
+  constructor(dataDir: string) { this.state = new HostState(dataDir); }
 
-  constructor(dataDir: string) {
-    this.document = new CachedJsonDocument(
-      join(dataDir, "meta", "turns.json"),
-      () => structuredClone(EMPTY),
-      1,
-      "unsupported turn store"
-    );
-  }
-
-  private load(): Promise<TurnFile> {
-    return this.document.load();
-  }
-
-  private async save(value: TurnFile): Promise<string[]> {
-    const evicted = this.pruneTerminalTurns(value);
-    await this.document.save(value);
-    return evicted;
-  }
-
-  private pruneTerminalTurns(value: TurnFile): string[] {
-    const active: TurnRecord[] = [];
-    const terminal: TurnRecord[] = [];
-    for (const turn of value.turns) {
-      if (ACTIVE_TURN_STATUSES.has(turn.status) || turn.eventPending) active.push(turn);
-      else terminal.push(turn);
-    }
-    if (terminal.length <= MAX_TERMINAL_TURNS) return [];
-    terminal.sort((left, right) => {
-      const a = Date.parse(left.settledAt ?? left.createdAt) || 0;
-      const b = Date.parse(right.settledAt ?? right.createdAt) || 0;
-      return a - b;
-    });
-    value.turns = [...active, ...terminal.slice(terminal.length - MAX_TERMINAL_TURNS)];
-    return terminal.slice(0, -MAX_TERMINAL_TURNS).map(turn => turn.id);
-  }
-
-  async all(): Promise<TurnRecord[]> {
-    return this.writes.run(async () => (await this.load()).turns.map((turn) => ({ ...turn })));
-  }
-
-  async upsert(record: TurnRecord): Promise<string[]> {
-    return this.writes.run(async () => {
-      const data = await this.load();
-      const index = data.turns.findIndex((entry) => entry.id === record.id);
-      if (index >= 0) data.turns[index] = { ...data.turns[index], ...record };
-      else data.turns.push(record);
-      return this.save(data);
+  private database() {
+    return this.state.open("turns", (db, legacy) => {
+      if (legacy === undefined) return;
+      const { turns } = legacy as TurnFile;
+      if (!Array.isArray(turns)) throw new Error("invalid legacy turn store");
+      for (const turn of turns) this.write(db, turn, true);
     });
   }
 
-  /**
-   * Downgrade every turn that was still active at last write to `uncertain`.
-   * Returns the reconciled records so the caller can seed its in-memory map.
-   */
+  close(): void { this.state.close(); }
+
+  private write(db: DatabaseSync, turn: TurnRecord, importing = false) {
+    if (!turn.id || !turn.sessionId || !turn.status) throw new Error("invalid turn record");
+    const timestamp = ACTIVE_TURN_STATUSES.has(turn.status) || turn.eventPending ? null : Date.parse(turn.settledAt ?? turn.createdAt) || 0;
+    const insert = "INSERT INTO turns(id,terminal_at,record) VALUES(?,?,?)";
+    db.prepare(importing ? insert : insert + " ON CONFLICT(id) DO UPDATE SET terminal_at=excluded.terminal_at,record=excluded.record")
+      .run(turn.id, timestamp, JSON.stringify(turn));
+  }
+
+  private prune(db: DatabaseSync): string[] {
+    return db.prepare(
+      "DELETE FROM turns WHERE id IN (SELECT id FROM turns WHERE terminal_at IS NOT NULL ORDER BY terminal_at DESC, rowid DESC LIMIT -1 OFFSET ?) RETURNING id"
+    ).all(MAX_TERMINAL_TURNS).map(row => row.id as string);
+  }
+
+  private read(db: DatabaseSync): TurnRecord[] {
+    return db.prepare("SELECT record FROM turns ORDER BY rowid").all().map(row => JSON.parse(row.record as string) as TurnRecord);
+  }
+
+  async all(): Promise<TurnRecord[]> { return this.read(this.database()); }
+
+  async upsert(record: TurnRecord, checkpoint?: { proof: RequestProof; result: unknown }): Promise<string[]> {
+    const db = this.database();
+    return transaction(db, () => {
+      const old = db.prepare("SELECT record FROM turns WHERE id=?").get(record.id);
+      const turn = old ? { ...JSON.parse(old.record as string) as TurnRecord, ...record } : record;
+      this.write(db, turn);
+      if (checkpoint) recordCheckpoint(db, checkpoint.proof, checkpoint.result);
+      return ACTIVE_TURN_STATUSES.has(turn.status) || turn.eventPending ? [] : this.prune(db);
+    });
+  }
+
   async reconcileAfterRestart(now = new Date()): Promise<TurnRecord[]> {
-    return this.writes.run(async () => {
-      this.document.invalidate();
-      const data = await this.load();
-      for (const turn of data.turns) {
-        if (!ACTIVE_TURN_STATUSES.has(turn.status)) continue;
-        turn.status = "uncertain";
-        if (turn.persistent) turn.persistent = terminalState(turn.persistent, "uncertain");
-        turn.settledAt = now.toISOString();
-        turn.settledReason = "agent_restarted_unconfirmed";
+    const db = this.database();
+    return transaction(db, () => {
+      const turns = this.read(db);
+      for (const turn of turns) {
+        // Unconfirmed execution is snapshot-only. Even a stale outbox flag
+        // imported from legacy storage cannot turn it into a completion.
+        if (ACTIVE_TURN_STATUSES.has(turn.status)) {
+          turn.status = "uncertain";
+          if (turn.persistent) turn.persistent = terminalState(turn.persistent, "uncertain");
+          turn.settledAt = now.toISOString();
+          turn.settledReason = "agent_restarted_unconfirmed";
+        } else if (turn.status !== "uncertain" || !turn.eventPending) continue;
+        if (turn.eventPending) turn.eventPending = false;
+        this.write(db, turn);
       }
-      await this.save(data);
-      return data.turns.map((turn) => ({ ...turn }));
+      const removed = new Set(this.prune(db));
+      return turns.filter(turn => !removed.has(turn.id));
     });
   }
 }

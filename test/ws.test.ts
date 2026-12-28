@@ -490,6 +490,9 @@ describe("extension integration", () => {
       const socket = await connect(url, fixture.token); sockets.push(socket);
       const initialized = await rpc(socket, 1, "connection/initialize", { protocolVersion, client: { name: "legacy-fixture", version: "0.0.3", capabilities: {} } });
       expect(initialized.result.capabilities.extensionInventory).toBe(true);
+      const invalid = await rpc(socket, 20, "turn/start", { sessionId: fixture.sessionId, input: { text: "denied" }, unknown: "private-value" });
+      expect(invalid.error).toMatchObject({ code: -32004, data: { code: "INVALID_ARGUMENT" } });
+      expect(JSON.stringify(invalid)).not.toContain("private-value");
       expect((await rpc(socket, 2, "extension/list")).result.entries).toEqual([]);
       const frames: Frame[] = []; socket.on("message", raw => frames.push(JSON.parse(raw.toString()) as Frame));
       const subscribed = await rpc(socket, 3, "events/subscribe", { scope: "session", sessionId: fixture.sessionId });
@@ -498,6 +501,8 @@ describe("extension integration", () => {
       const events = frames.flatMap(frame => frame.params?.event ? [frame.params.event] : []);
       const extension = events.find(event => event.kind === "session.extensions.updated");
       expect(extension.payload).toMatchObject({ phase: "loading", revision: 1 }); expect(extension.payload.snapshot).toBeUndefined();
+      const stale = await rpc(socket, 21, "events/ack", { subscriptionId: subscribed.result.subscriptionId, epoch: "old", sequence: extension.sequence });
+      expect(stale.error).toMatchObject({ code: -32008, data: { code: "CURSOR_EXPIRED" } });
       const ack = await rpc(socket, 5, "events/ack", { subscriptionId: subscribed.result.subscriptionId, epoch: extension.epoch, sequence: extension.sequence });
       expect(ack.error).toBeUndefined();
       socket.close();
@@ -506,6 +511,7 @@ describe("extension integration", () => {
       const replay: Frame[] = []; reconnected.on("message", raw => replay.push(JSON.parse(raw.toString()) as Frame));
       await rpc(reconnected, 7, "events/subscribe", { scope: "session", sessionId: fixture.sessionId, after: { epoch: extension.epoch, sequence: extension.sequence } });
       await vi.waitFor(() => expect(replay.some(frame => frame.params?.event?.kind === "turn.completed")).toBe(true));
+      expect(replay[0]?.id).toBe(7);
       expect(replay.filter(frame => frame.params?.event).every(frame => frame.params.event.sequence > extension.sequence)).toBe(true);
       expect((await rpc(reconnected, 8, "session/extensions", { sessionId: fixture.sessionId })).result.latestAttempt.phase).toBe("ready");
       expect((await rpc(reconnected, 9, "connection/ping")).result.ok).toBe(true);

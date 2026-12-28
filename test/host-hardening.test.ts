@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { appendFile, chmod, mkdir, readFile, readdir, rename, rm, utimes, writeFile } from "node:fs/promises";
+import { receiptText, setReceiptTime } from "./fixtures/host-state.js";
+import { appendFile, chmod, mkdir, readFile, readdir, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { checkScenarios, makeTempDirectory, onScenarioFinished, persistedText, variants } from "./fixtures/scenarios.js";
@@ -8,7 +9,7 @@ import { DeterministicAgentDriver } from "../src/agent/driver.js";
 import { parseHostConfig } from "../src/config.js";
 import { pairOwner, projectFixture } from "./fixtures/host.js";
 import { HostService } from "../src/server/host-service.js";
-import type { TurnStore } from "../src/server/turn-store.js";
+import { TurnStore } from "../src/server/turn-store.js";
 import { EventJournal, type HostEvent } from "../src/events/journal.js";
 import { SkillRegistry } from "../src/skills/registry.js";
 import type { AuthContext } from "../src/server/host-service.js";
@@ -588,9 +589,9 @@ describe("session single-writer admission", () => {
   it("evicts the same terminal turn from memory and disk", async () => {
     const { config, service, auth, sessionId } = await setup(new ControlledDriver());
     await service.shutdown();
-    const path = join(config.dataDir, "meta", "turns.json");
+    const store = new TurnStore(config.dataDir);
     const turns = Array.from({ length: 1000 }, (_, index) => ({ id: String(index), sessionId, status: "completed", createdAt: new Date(index).toISOString(), settledAt: new Date(index).toISOString() }));
-    await writeFile(path, JSON.stringify({ version: 1, turns }));
+    try { for (const record of turns) await store.upsert(record); } finally { store.close(); }
     const driver = new ControlledDriver();
     const restarted = makeService(config, driver);
     await restarted.init();
@@ -599,13 +600,21 @@ describe("session single-writer admission", () => {
     await vi.waitFor(async () => {
       await expect(restarted.handle("turn/get", { turnId: "0" }, auth)).rejects.toMatchObject({ code: "NOT_FOUND" });
     });
-    const disk = JSON.parse(await readFile(path, "utf8")).turns as Array<{ id: string }>;
+    const disk = await restarted["turnStore"].all();
     expect(disk).toHaveLength(1000);
     expect(disk.map(record => record.id)).not.toContain("0");
   });
 
   it("registers only directories that still exist and are accessible", async () => {
     const { root, service, auth } = await setup(new ControlledDriver());
+    await mkdir(join(root, ".ssh"));
+    await symlink(join(root, ".ssh"), join(root, "alias"));
+    const page = await service.handle("project/browse", {}, auth) as { entries: { name: string }[] };
+    expect(page.entries.map(entry => entry.name)).toEqual(["project"]);
+    for (const path of [join(root, ".."), join(root, ".ssh"), join(root, "alias"), join(root, "data")]) {
+      await expect(service.handle("project/browse", { path }, auth)).rejects.toMatchObject({ code: "FORBIDDEN" });
+      await expect(service.handle("project/register", { path }, auth)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    }
     const missing = join(root, "missing");
     const file = join(root, "file");
     await writeFile(file, "test");
@@ -757,9 +766,9 @@ describe("turn terminal idempotency", () => {
     ));
     for (const response of responses) expect(response).toMatchObject({ turn: { status: "canceled" } });
     expect(abort).toHaveBeenCalledTimes(1);
-    const completed = service.journal.replay("session", sessionId, after)
-      .filter(event => event.kind === "turn.completed" && event.turnId === started.turn.id);
-    expect(completed).toHaveLength(1);
+    const terminal = service.journal.replay("session", sessionId, after)
+      .filter(event => event.turnId === started.turn.id && ["turn.completed", "turn.canceled", "turn.interrupted", "turn.failed"].includes(event.kind));
+    expect(terminal.map(event => event.kind)).toEqual(["turn.canceled"]);
   }
 
   async function repeatedInterrupt() {
@@ -817,6 +826,20 @@ describe("turn terminal idempotency", () => {
 });
 
 describe("restart reconciliation", () => {
+  it("reuses only the verified clean-shutdown cursor and consumes it before serving", async () => {
+    const { config, service } = await setup(new ControlledDriver());
+    const cursor = service.journal.currentCursor();
+    await service.shutdown();
+    const restored = makeService(config, new ControlledDriver());
+    await restored.init();
+    expect(restored.journal.currentCursor()).toEqual(cursor);
+    // Simulate another restart without another shutdown, even with an intact tail.
+    const crashed = makeService(config, new ControlledDriver());
+    await crashed.init();
+    expect(crashed.journal.epoch).not.toBe(cursor.epoch);
+    expect(() => crashed.journal.replay("host", undefined, cursor)).toThrowError(expect.objectContaining({ code: "CURSOR_EXPIRED" }));
+  });
+
   it("marks a turn that was running at exit as uncertain", async () => {
     const { config, service, auth, sessionId } = await setup(new ControlledDriver());
     const started = (await service.handle(
@@ -825,14 +848,20 @@ describe("restart reconciliation", () => {
       auth
     )) as { turn: { id: string } };
     await tick();
-    // A fresh service over the same data simulates a process restart.
+    const cursor = service.journal.currentCursor();
+    // A stale legacy outbox flag must not fabricate a successful outcome.
+    const running = (await service["turnStore"].all()).find(turn => turn.id === started.turn.id)!;
+    await service["turnStore"].upsert({ ...running, eventPending: true });
     const restarted = makeService(config, new ControlledDriver());
     await restarted.init();
     const fetched = (await restarted.handle("turn/get", { turnId: started.turn.id }, auth)) as {
       turn: { status: string; settledReason?: string };
     };
+    expect(restarted.journal.epoch).not.toBe(cursor.epoch);
     expect(fetched.turn.status).toBe("uncertain");
     expect(fetched.turn.settledReason).toBe("agent_restarted_unconfirmed");
+    const events = restarted.journal.replay("session", sessionId, { epoch: restarted.journal.epoch, sequence: 0 });
+    expect(events.some(event => event.turnId === started.turn.id && event.kind === "turn.completed")).toBe(false);
   });
 });
 
@@ -959,13 +988,7 @@ describe("idempotency scoping and expiration", () => {
       auth
     );
 
-    // Overwrite the record's createdAt to 48 hours in the past
-    const idempotencyPath = join(config.dataDir, "meta", "idempotency.json");
-    const json = JSON.parse(await readFile(idempotencyPath, "utf8"));
-    for (const rec of json.records) {
-      if (rec.key === "expired-k1") rec.createdAt = oldTime.toISOString();
-    }
-    await writeFile(idempotencyPath, JSON.stringify(json));
+    setReceiptTime(config.dataDir, auth.device.deviceId, "expired-k1", oldTime);
 
     // Retrying with the expired key must raise CONFLICT per contract §3.1
     await expect(
@@ -995,16 +1018,7 @@ describe("idempotency scoping and expiration", () => {
     expect(replay.rotationId).toBe(res.rotationId);
     expect(replay.deviceToken).toBe(res.deviceToken);
 
-    // Verify idempotency.json does NOT contain the plaintext deviceToken
-    const idempotencyPath = join(config.dataDir, "meta", "idempotency.json");
-    let fileContent = "";
-    try {
-      fileContent = await readFile(idempotencyPath, "utf8");
-    } catch (error) {
-      // Only a genuinely absent file is acceptable; permission/I/O errors must
-      // fail the test instead of silently passing the "no token" assertion.
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
+    const fileContent = receiptText(config.dataDir);
     expect(fileContent).not.toContain(res.deviceToken);
   }
 
@@ -1026,13 +1040,7 @@ describe("idempotency scoping and expiration", () => {
     )) as { token: string; expiresAt: string };
     expect(second.token).not.toBe(first.token);
 
-    const idempotencyPath = join(config.dataDir, "meta", "idempotency.json");
-    let fileContent = "";
-    try {
-      fileContent = await readFile(idempotencyPath, "utf8");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
+    const fileContent = receiptText(config.dataDir);
     expect(fileContent).not.toContain(first.token);
     expect(fileContent).not.toContain("ppt2.");
   }
@@ -1170,12 +1178,11 @@ describe("approval revision enforcement", () => {
   }
 
   async function staleRevision() {
-    const { service, auth, sessionId, turn, waitForApproval } = await startApprovalTurn("run");
-    const session = await service.meta.getSession(sessionId);
-    if (!session) throw new Error("Missing approval session");
-    const approvalDecision = service["requestApproval"](session, turn.id, "bash", { command: "ls" });
+    const { service, auth, sessionId, driver, turn, waitForApproval } = await startApprovalTurn("run");
+    const request = driver.requestFor(turn.id)!;
+    const approvalDecision = request.requestApproval!("bash", { command: "ls" });
     const approval = await waitForApproval();
-    expect(approval.revision).toBe(service["approvalRevision"]);
+    expect(approval.revision).toBeGreaterThan(0);
     const respond = (expectedRevision: number) => service.handle("approval/respond", {
       approvalId: approval.id, decision: "allow-once", expectedRevision
     }, auth);
@@ -1185,7 +1192,7 @@ describe("approval revision enforcement", () => {
 
     // Shutdown before the session lock admits the next request must not publish a stale prompt.
     const cursor = service.journal.currentCursor();
-    const queued = service["requestApproval"](session, turn.id, "bash", { command: "ls" });
+    const queued = request.requestApproval!("bash", { command: "ls" });
     await service.shutdown();
     await expect(queued).resolves.toBe(false);
     expect(service.journal.replay("session", sessionId, cursor).some(event => event.kind === "approval.requested")).toBe(false);
@@ -1681,7 +1688,7 @@ describe("transient provider keys", () => {
     )) as { turn: { id: string } };
     expect(replay.turn.id).toBe(first.turn.id);
 
-    const idempotencyText = await readFile(join(config.dataDir, "meta", "idempotency.json"), "utf8");
+    const idempotencyText = receiptText(config.dataDir);
     for (const key of [firstKey, secondKey]) {
       expect(idempotencyText).not.toContain(key);
       expect(idempotencyText).not.toContain(createHash("sha256").update(key).digest("hex"));

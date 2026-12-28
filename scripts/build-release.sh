@@ -80,24 +80,9 @@ make_production_tree() {
     "$destination/node_modules/.pnpm-workspace-state-v1.json"
 }
 
-prune_target_native_dependencies() {
-  target=$1
-  bundle=$2
-  cpu=$(target_cpu "$target")
-  native="$bundle/node_modules/@earendil-works/pi-tui/native"
-  required="$native/linux/prebuilds/linux-$cpu/linux-platform-x11.node"
-
-  [[ -d "$native" ]] || {
-    printf 'target dependency tree is missing pi-tui native files\n' >&2
-    exit 1
-  }
-  rm -rf "$native/darwin" "$native/win32"
-  find "$native/linux/prebuilds" -mindepth 1 -maxdepth 1 -type d \
-    ! -name "linux-$cpu" -exec rm -rf {} +
-  [[ -f "$required" ]] || {
-    printf 'target dependency tree is missing %s\n' "$required" >&2
-    exit 1
-  }
+prune_desktop_helpers() {
+  # pi-tui's optional clipboard/keyboard helpers are not used by this headless daemon.
+  rm -rf "$1/node_modules/@earendil-works/pi-tui/native"
 }
 
 write_manifest() {
@@ -146,7 +131,7 @@ for target in "${TARGETS[@]}"; do
   cp scripts/install.sh "$bundle/scripts/install.sh"
   make_production_tree "$target" "$prod"
   cp -R "$prod/node_modules" "$bundle/node_modules"
-  prune_target_native_dependencies "$target" "$bundle"
+  prune_desktop_helpers "$bundle"
   chmod 755 "$bundle/scripts/install.sh"
 
   # Remove volatile metadata before manifest generation and archive creation.
@@ -165,17 +150,12 @@ for target in "${TARGETS[@]}"; do
     -C "$STAGE" \
     -czf "$archive" \
     "$bundle_name"
-  python3 - "$archive" "$bundle_name" "$target" <<'PY'
+  python3 - "$archive" "$bundle_name" <<'PY'
 import posixpath
 import sys
 import tarfile
 
-archive, bundle, target = sys.argv[1:]
-required = (
-    f"{bundle}/node_modules/@earendil-works/pi-tui/native/"
-    f"linux/prebuilds/linux-{'x64' if target == 'linux-x64' else 'arm64'}/"
-    "linux-platform-x11.node"
-)
+archive, bundle = sys.argv[1:]
 with tarfile.open(archive, "r:gz") as handle:
     members = handle.getmembers()
     names = [member.name.rstrip("/") for member in members]
@@ -187,14 +167,8 @@ with tarfile.open(archive, "r:gz") as handle:
             raise SystemExit(f"unsafe archive path: {member.name}")
         if member.issym() or member.islnk():
             raise SystemExit(f"archive contains a link: {member.name}")
-    if required not in names:
-        raise SystemExit(f"archive is missing target native dependency: {required}")
-    foreign = [
-        name for name in names
-        if "/@earendil-works/pi-tui/native/" in name and name.endswith(".node") and name != required
-    ]
-    if foreign:
-        raise SystemExit(f"archive contains foreign native dependencies: {foreign[:3]}")
+    if any("/@earendil-works/pi-tui/native/" in name for name in names):
+        raise SystemExit("headless archive contains desktop native helpers")
 PY
   (
     cd "$OUT"

@@ -6,7 +6,7 @@ import { EventJournal, type Cursor, type HostEvent } from "../events/journal.js"
 import { ExtensionRegistry } from "../extensions/registry.js";
 import { ExtensionSnapshotStore } from "../extensions/snapshot-store.js";
 import { BlobStore } from "../media/blob-store.js";
-import { MetaStore, type SessionMeta } from "../meta/store.js";
+import { MetaStore } from "../meta/store.js";
 import { NativeSessionCatalog } from "../pi/session-catalog.js";
 import { discoverProviderModels, ProviderDiscoveryError, type ProviderDiscoveryInput, type ProviderDiscoveryOptions } from "../providers/discovery.js";
 import { isSupportedProviderProtocol } from "../providers/protocol.js";
@@ -17,12 +17,14 @@ import { sha256, uuid } from "../util/id.js";
 import { readJsonFile, writeJsonFileAtomic } from "../util/json-file.js";
 import { KeyedMutex } from "../util/keyed-mutex.js";
 import { HISTORY_TEXT_CHUNK_BYTES } from "./history-projector.js";
+import type { RequestProof } from "./host-state.js";
 import { IdempotencyStore, requestDigest } from "./idempotency.js";
 import { obj, str } from "./request-params.js";
 import { previewProjectFile, searchProjectFiles } from "./project-files.js";
 import { fallbackSessionTitle, sanitizeSessionTitle, SessionService } from "./session-service.js";
-import { TurnCoordinator } from "./turn-coordinator.js";
-import { TurnStore } from "./turn-store.js";
+import { SessionAccess } from "./session-access.js";
+import { TurnCoordinator, TurnRegistry } from "./turn-coordinator.js";
+import { ACTIVE_TURN_STATUSES, TurnStore } from "./turn-store.js";
 import { TokenUsage } from "./token-usage.js";
 import { TaskDelivery } from "./task-delivery.js";
 
@@ -43,8 +45,10 @@ const IDEMPOTENT_METHODS = new Set([
   "session/delete",
   "turn/start",
   "turn/steer",
+  "turn/update-persistent",
   "turn/interrupt",
   "turn/cancel",
+  "approval/respond",
   "provider/create",
   "provider/update",
   "provider/delete",
@@ -61,7 +65,7 @@ export type EventSink = (event: HostEvent) => void;
 export const SUBSCRIPTION_BYTE_LIMIT = 2 * 1024 * 1024;
 export const SUBSCRIPTION_EVENT_LIMIT = 512;
 export type ConnectionEffects = {
-  acknowledge?(id: string, sequence: unknown): void;
+  acknowledge?(id: string, sequence: unknown, epoch?: unknown): void;
   rotationConfirmed?(deviceId: string, previousCredentialHash: string): void;
 };
 
@@ -111,6 +115,7 @@ export class HostService {
   readonly extensionSnapshots: ExtensionSnapshotStore;
   hostId: string;
 
+  private ready = false;
   private shuttingDown = false;
   private shutdownPromise: Promise<void> | undefined;
   private readonly inFlight = new Set<Promise<unknown>>();
@@ -125,15 +130,7 @@ export class HostService {
   private readonly sessionService: SessionService;
   private maintenanceTimer: NodeJS.Timeout | undefined;
 
-  // Test-inspection forwarders preserved for existing unit suites.
-  private get executingDrivers() { return this.turnCoordinator.executingDrivers; }
-  private get turns() { return this.turnCoordinator.turns; }
-  private get turnEventChains() { return this.turnCoordinator.turnEventChains; }
-  private get pendingApprovals() { return this.turnCoordinator.pendingApprovals; }
-  private get approvalRevision() { return this.turnCoordinator.approvalRevision; }
-  private requestApproval(session: SessionMeta, turnId: string, toolName: string, input: unknown) {
-    return this.turnCoordinator.requestApproval(session, turnId, toolName, input);
-  }
+  private readonly sessions: SessionAccess;
 
   constructor(
     readonly config: HostConfig,
@@ -152,7 +149,9 @@ export class HostService {
     this.skills = new SkillRegistry(config.dataDir, join(config.agentDir, ".."));
     this.idempotency = new IdempotencyStore(config.dataDir);
     this.turnStore = new TurnStore(config.dataDir);
-    this.delivery = new TaskDelivery(config, this.meta, this.tokens, () => this.turnCoordinator);
+    const registry = new TurnRegistry();
+    this.sessions = new SessionAccess(this.meta, (scope, kind, payload, extra) => this.emit(scope, kind, payload, extra));
+    this.delivery = new TaskDelivery(config, this.meta, this.tokens, registry);
     this.extensions = new ExtensionRegistry(config.extensions);
     this.extensionSnapshots = new ExtensionSnapshotStore(config.dataDir, (sessionId, version) => this.meta.isExtensionDeletionPending(sessionId, version));
     this.hostId = config.hostId || uuid();
@@ -177,11 +176,14 @@ export class HostService {
       isShuttingDown: () => this.shuttingDown,
       trackWork: (work) => this.trackWork(work),
       emit: (scope, kind, payload, extra) => this.emit(scope, kind, payload, extra),
-      requireSession: (sessionId) => this.sessionService.requireSession(sessionId),
-      updateSessionWriteState: (session, reason) => this.sessionService.updateSessionWriteState(session, reason)
+      sessions: this.sessions,
+      registry
     });
 
     this.sessionService = new SessionService({
+      sessions: this.sessions,
+      projectRoot: config.projectRoot,
+      privateRoots: [config.home, config.dataDir, config.agentDir, ...config.sessionRoots],
       meta: this.meta,
       catalog: this.catalog,
       journal: this.journal,
@@ -199,17 +201,20 @@ export class HostService {
   async init(): Promise<{ removedLegacySecrets: number }> {
     await this.extensions.initialize();
     await this.blobs.init();
+    const hostPath = join(this.config.dataDir, "meta", "host.json");
+    const stored = await readJsonFile<{ version: 1; hostId: string; cleanExit?: Cursor } | null>(hostPath, null);
+    if (stored?.version === 1 && stored.hostId) this.hostId = stored.hostId;
+    // Consume the checkpoint before recovery mutates any turn. A second crash
+    // during startup must not make an old replay cursor look safe again.
+    await writeJsonFileAtomic(hostPath, { version: 1, hostId: this.hostId });
     const recovered = await this.turnStore.reconcileAfterRestart();
     this.usage = new TokenUsage(this.config.dataDir);
     this.usage.record(recovered);
     const creations = (await this.meta.listSessions(true)).filter(session => session.creationEventPending ?? session.branchEventPending);
     const deletions = await this.meta.pendingDeletions();
     await this.journal.load(new Set([...recovered.filter(turn => turn.eventPending).map(turn => turn.id),
-      ...creations.map(session => `branch:${session.id}`), ...deletions.map(session => `deleted:${session.id}`)]));
-    const hostPath = join(this.config.dataDir, "meta", "host.json");
-    const stored = await readJsonFile<{ version: 1; hostId: string } | null>(hostPath, null);
-    if (stored?.version === 1 && stored.hostId) this.hostId = stored.hostId;
-    else await writeJsonFileAtomic(hostPath, { version: 1, hostId: this.hostId }, 0o600);
+      ...creations.map(session => `branch:${session.id}`), ...deletions.map(session => `deleted:${session.id}`)]),
+      stored?.hostId === this.hostId ? stored.cleanExit ?? null : null);
     await this.tokens.recoverUnconfirmedRotations();
     this.turnCoordinator.seedRecoveredTurns(recovered);
     for (const session of deletions) this.turnCoordinator.forgetSession(session.id);
@@ -219,6 +224,7 @@ export class HostService {
     await this.sessionService.recoverDeletions();
     await this.extensionSnapshots.recover(new Set((await this.meta.listSessions(true)).map((session) => session.id)));
     const removedLegacySecrets = await this.providers.purgeLegacySecrets();
+    this.ready = true;
     return { removedLegacySecrets };
   }
 
@@ -239,8 +245,16 @@ export class HostService {
       while (this.inFlight.size) await Promise.allSettled([...this.inFlight]);
       await this.delivery.close();
       await this.tokens.waitForWrites();
-      this.idempotency.close();
-      this.usage?.close();
+      try {
+        if (this.ready && !(await this.turnStore.all()).some(turn => ACTIVE_TURN_STATUSES.has(turn.status))) {
+          const cleanExit = await this.journal.checkpoint();
+          await writeJsonFileAtomic(join(this.config.dataDir, "meta", "host.json"), { version: 1, hostId: this.hostId, cleanExit });
+        }
+      } finally {
+        this.idempotency.close();
+        this.turnStore.close();
+        this.usage?.close();
+      }
     })();
     return this.shutdownPromise;
   }
@@ -353,6 +367,9 @@ export class HostService {
         turnProgress: this.driver.supportsTurnControls === true,
         turnBudget: this.driver.supportsTurnControls === true,
         persistentMode: this.driver.supportsPersistent === true,
+        persistentEditing: this.driver.supportsPersistent === true && this.driver.supportsTurnControls === true,
+        persistentAutoPlan: this.driver.supportsPersistent === true,
+        persistentUnlimitedBudget: this.driver.supportsPersistent === true && this.driver.supportsTurnControls === true,
         manualCompaction: this.driver.supportsTurnControls === true,
         projectFiles: true,
         promptEnhancement: true
@@ -401,15 +418,12 @@ export class HostService {
       return this.pair(params, pairingToken);
     }
     if (!auth) throw new HostError("UNAUTHORIZED", "device authentication is required");
-    if (["turn/list", "turn/report", "turn/lookup", "turn/get", "task/notifications", "task/resolve", "usage/tokens"].includes(method) &&
-        auth.device.role !== "owner") throw new HostError("FORBIDDEN");
-    if (method === "turn/steer" || method === "session/enhance-prompt" || method === "session/compact" || method === "session/branch") {
-      if (auth.device.role !== "owner") throw new HostError("FORBIDDEN", "operation requires owner");
-      if (method === "turn/steer" || method === "session/compact") {
-        const key = idempotencyKeyFrom(params);
-        if (!key || key.length > 512) {
-          throw new HostError("INVALID_ARGUMENT", "operation requires a valid idempotency key", { field: "context.idempotencyKey" });
-        }
+    // A credential alone must not confer owner privileges, even on a cached result.
+    if (auth.device.role !== "owner") throw new HostError("FORBIDDEN", "operation requires owner");
+    if (method === "turn/update-persistent" || method === "turn/steer" || method === "session/compact") {
+      const key = idempotencyKeyFrom(params);
+      if (!key || key.length > 512) {
+        throw new HostError("INVALID_ARGUMENT", "operation requires a valid idempotency key", { field: "context.idempotencyKey" });
       }
     }
     if (IDEMPOTENT_METHODS.has(method)) {
@@ -420,16 +434,17 @@ export class HostService {
           const digest = requestDigest(params);
           const id = sha256(JSON.stringify([method, auth.device.deviceId, key, digest]));
           const branch = async (recoverOnly = false) => ({ session: this.sessionService.summarize(await this.sessionService.branchSession(params, id, recoverOnly)) });
-          return this.idempotency.run(key, method, digest, branch, auth.device.deviceId, undefined, () => branch(true));
+          return this.idempotency.run(key, method, digest, () => branch(), auth.device.deviceId, undefined, () => branch(true));
         }
         const recover = method === "session/delete" ? () => this.sessionService.deleteSession(params)
           : method === "project/delete" ? () => this.sessionService.deleteProject(params, true)
           : undefined;
-        return this.idempotency.run(
+        return this.idempotency.run<unknown>(
           key,
           method,
-          requestDigest(params),
-          () => this.dispatch(method, params, auth, effects),
+          requestDigest(method === "turn/update-persistent" || method === "approval/respond"
+            ? { ...params, expectedRevision: params.expectedRevision ?? obj(params.context).expectedRevision } : params),
+          proof => this.dispatch(method, params, auth, effects, proof),
           auth.device.deviceId,
           undefined,
           recover,
@@ -444,7 +459,8 @@ export class HostService {
     method: string,
     params: Record<string, unknown>,
     auth: AuthContext,
-    effects?: ConnectionEffects
+    effects?: ConnectionEffects,
+    proof?: RequestProof
   ): Promise<unknown> {
     switch (method) {
       case "connection/ping":
@@ -485,7 +501,7 @@ export class HostService {
         if (this.fileRequests >= 4) throw new HostError("RATE_LIMITED", "too many project file requests");
         this.fileRequests++;
         try {
-          const session = await this.sessionService.requireSession(str(params.sessionId, "sessionId"));
+          const session = await this.sessions.require(str(params.sessionId, "sessionId"));
           if (!session.projectId) throw new HostError("FORBIDDEN", "a registered project is required");
           const project = await this.meta.getProject(session.projectId);
           if (project.path !== session.projectPath) throw new HostError("CONFLICT", "project directory changed");
@@ -516,7 +532,7 @@ export class HostService {
           typeof params.limit === "number" ? params.limit : 50
         );
       case "session/get":
-        return { session: this.sessionService.summarize(await this.sessionService.requireSession(str(params.sessionId, "sessionId"))) };
+        return { session: this.sessionService.summarize(await this.sessions.require(str(params.sessionId, "sessionId"))) };
       case "session/create":
         return { session: this.sessionService.summarize(await this.sessionService.createSession(params)) };
       case "session/attach":
@@ -543,12 +559,14 @@ export class HostService {
         str(params.subscriptionId, "subscriptionId");
         return { unsubscribed: true };
       case "events/ack":
-        effects?.acknowledge?.(str(params.subscriptionId, "subscriptionId"), params.sequence);
+        effects?.acknowledge?.(str(params.subscriptionId, "subscriptionId"), params.sequence, params.epoch);
         return { acknowledged: true };
       case "turn/start":
-        return this.turnCoordinator.startTurn(params, false, auth.device.deviceId);
+        return this.turnCoordinator.startTurn(params, false, auth.device.deviceId, proof);
       case "session/compact":
-        return this.turnCoordinator.startTurn(params, true, auth.device.deviceId);
+        return this.turnCoordinator.startTurn(params, true, auth.device.deviceId, proof);
+      case "turn/update-persistent":
+        return this.turnCoordinator.updatePersistent(params, proof);
       case "turn/steer":
         return this.turnCoordinator.steerTurn(params);
       case "turn/get":
@@ -584,10 +602,10 @@ export class HostService {
       case "provider/list":
         return { providers: await this.providers.list(), revision: 1 };
       case "provider/create":
-        return { provider: await this.providers.create(obj(params.provider) as never) };
+        return { provider: await this.providers.create(params.provider) };
       case "provider/update":
         return {
-          provider: await this.providers.update(str(params.providerId, "providerId"), obj(params.provider) as never)
+          provider: await this.providers.update(str(params.providerId, "providerId"), params.provider)
         };
       case "provider/delete": {
         const providerId = str(params.providerId, "providerId");
@@ -613,7 +631,7 @@ export class HostService {
         }
         const sessionId = str(params.sessionId, "sessionId");
         return this.sessionLocks.run(sessionId, async () => {
-          await this.sessionService.requireSession(sessionId);
+          await this.sessions.require(sessionId);
           return {
             hostId: this.hostId,
             sessionId,
@@ -833,7 +851,7 @@ export class HostService {
   }
 
   private async createAttachment(params: Record<string, unknown>) {
-    const session = await this.sessionService.requireSession(str(params.sessionId, "sessionId"));
+    const session = await this.sessions.require(str(params.sessionId, "sessionId"));
     const record = await this.blobs.create({
       sessionId: session.id,
       fileName: str(params.fileName, "fileName"),

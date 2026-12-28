@@ -1,6 +1,6 @@
 import { AgentDriver, textFromToolResult, type AgentEvent, type AgentTurnHandle, type AgentTurnRequest } from "../agent/driver.js";
-import { beginPersistent, defaultBudget, parsePersistent, terminalState, type PersistentState } from "../persistent/state.js";
-import { parseTurnBudget, type TurnProgress } from "../agent/turn-progress.js";
+import { applyUpdate, beginPersistent, fitsUsage, parsePersistent, parseUpdate, persistentBudget, terminalState, type PersistentState } from "../persistent/state.js";
+import { parseTurnBudget, type TurnBudget, type TurnProgress } from "../agent/turn-progress.js";
 import type { HostConfig } from "../config.js";
 import { HostError } from "../errors.js";
 import type { HostEvent } from "../events/journal.js";
@@ -24,8 +24,10 @@ import {
   textPreview
 } from "./history-projector.js";
 import { obj, str } from "./request-params.js";
-import { ACTIVE_TURN_STATUSES, TurnStore, type TurnRecord } from "./turn-store.js";
+import { ACTIVE_TURN_STATUSES, terminalEvent, TurnStore, type TerminalStatus, type TurnRecord } from "./turn-store.js";
+import type { RequestProof } from "./host-state.js";
 import type { TaskDelivery } from "./task-delivery.js";
+import type { SessionAccess } from "./session-access.js";
 
 const APPROVAL_INLINE_BYTES = 4 * 1024;
 const MAX_APPROVAL_INPUT_BYTES = 16 * 1024 * 1024;
@@ -56,11 +58,14 @@ export type TurnState = Omit<TurnRecord, "eventPending"> & {
   stopRequested?: boolean;
   handle?: AgentTurnHandle;
   steeringMessages?: number;
+  deadline?: NodeJS.Timeout;
 };
 
 export type PendingApproval = {
   expiresAt: number;
-  retryDenial: () => void;
+  retryDenial: (status: "denied" | "superseded") => void;
+  taskRevision: number;
+  grantKey: string;
   sessionId: string;
   turnId: string;
   toolName: string;
@@ -129,25 +134,35 @@ export type TurnCoordinatorDeps = {
   isShuttingDown: () => boolean;
   trackWork: <T>(work: Promise<T>) => Promise<T>;
   emit: (scope: "host" | "session", kind: string, payload: Record<string, unknown>, extra?: Partial<HostEvent>) => Promise<HostEvent>;
-  requireSession: (sessionId: string) => Promise<SessionMeta>;
-  updateSessionWriteState: (session: SessionMeta, reason: string | null) => Promise<SessionMeta>;
+  sessions: SessionAccess;
+  registry: TurnRegistry;
 };
 
-export class TurnCoordinator {
-  readonly executingDrivers = new Map<string, string>();
-  private readonly admittedTurns = new Map<string, string>();
-  private readonly settlements = new Map<string, { status: string; reason?: string; error?: unknown; settledAt: string; timer: NodeJS.Timeout | undefined }>();
+/** The coordinator owns mutations. Delivery receives only the read-only TurnSource view. */
+export class TurnRegistry {
   readonly turns = new Map<string, TurnState>();
-  readonly turnEventChains = new Map<string, Promise<void>>();
-  readonly liveItems = new Map<string, Map<string, LiveItem>>();
-  readonly queuedStarts = new Map<string, QueuedTurnStart[]>();
   readonly pendingApprovals = new Map<string, PendingApproval>();
+}
+
+export class TurnCoordinator {
+  private readonly executingDrivers = new Map<string, string>();
+  private readonly admittedTurns = new Map<string, string>();
+  private readonly settlements = new Map<string, { status: TerminalStatus; reason?: string; error?: unknown; settledAt: string; timer: NodeJS.Timeout | undefined }>();
+  private readonly turns: TurnRegistry["turns"];
+  private readonly turnEventChains = new Map<string, Promise<void>>();
+  private readonly liveItems = new Map<string, Map<string, LiveItem>>();
+  private readonly queuedStarts = new Map<string, QueuedTurnStart[]>();
+  private readonly pendingApprovals: TurnRegistry["pendingApprovals"];
   private readonly draining = new Set<string>();
+  private readonly editing = new Map<string, { revision: number; proof: RequestProof }>();
   private readonly turnStopLocks = new KeyedMutex();
   private readonly allowedSessionTools = new Map<string, Set<string>>();
-  public approvalRevision = 0;
+  private approvalRevision = 0;
 
-  constructor(private readonly deps: TurnCoordinatorDeps) {}
+  constructor(private readonly deps: TurnCoordinatorDeps) {
+    this.turns = deps.registry.turns;
+    this.pendingApprovals = deps.registry.pendingApprovals;
+  }
 
   seedRecoveredTurns(records: TurnRecord[]): void {
     for (const record of records) {
@@ -157,8 +172,9 @@ export class TurnCoordinator {
 
   async publishPendingTerminal(turn: TurnState, error?: unknown): Promise<void> {
     // The durable pending record is retried after a failed write or a restart.
+    const kind = terminalEvent(turn.status);
+    if (!kind) throw new HostError("INTERNAL", "Cannot emit a terminal event without a confirmed outcome");
     this.deps.recordUsage(turn);
-    const kind = turn.status === "failed" ? "turn.failed" : turn.status === "interrupted" ? "turn.interrupted" : "turn.completed";
     if (!this.deps.hasTransition(kind, turn.sessionId, turn.id)) {
       await this.deps.emit("session", kind, { turn: this.publicTurn(turn), ...(error ? { error } : {}) }, { sessionId: turn.sessionId, turnId: turn.id });
     }
@@ -210,7 +226,12 @@ export class TurnCoordinator {
     this.queuedStarts.delete(sessionId);
   }
 
-  publicTurn(turn: TurnState): Record<string, unknown> {
+  activeSnapshot(turnId: string | null) {
+    const turn = turnId ? this.turns.get(turnId) : undefined;
+    return { turn: turn ? this.publicTurn(turn) : null, items: turn ? this.activeItemPreviews(turn.id) : [] };
+  }
+
+  private publicTurn(turn: TurnState): Record<string, unknown> {
     const { submittingDevice, ...record } = this.toRecord(turn);
     return { ...record, settledReason: turn.settledReason ?? null };
   }
@@ -220,7 +241,12 @@ export class TurnCoordinator {
     this.deps.delivery.remove(id);
   }
 
+  clearToolGrants(sessionId: string) {
+    this.allowedSessionTools.delete(sessionId);
+  }
+
   forgetSession(sessionId: string) {
+    this.clearToolGrants(sessionId);
     for (const turn of this.turns.values()) if (turn.sessionId === sessionId) this.forgetTurn(turn.id);
   }
 
@@ -230,7 +256,7 @@ export class TurnCoordinator {
     return turn ? this.publicTurn(turn) : undefined;
   }
 
-  activeItemPreviews(turnId: string) {
+  private activeItemPreviews(turnId: string) {
     const previews = [];
     let bytes = 2;
     for (const item of [...(this.liveItems.get(turnId)?.values() ?? [])].reverse()) {
@@ -300,15 +326,14 @@ export class TurnCoordinator {
     }
   }
 
-  async startTurn(params: Record<string, unknown>, compact = false, submittingDevice?: string) {
+  async startTurn(params: Record<string, unknown>, compact = false, submittingDevice?: string, proof?: RequestProof) {
     if (this.deps.isShuttingDown()) throw new HostError("CAPABILITY_UNAVAILABLE", "host is shutting down");
     const sessionId = str(params.sessionId, "sessionId");
     const start = parsePersistent(params.persistent);
     if (start && compact) throw new HostError("INVALID_ARGUMENT", "Cannot combine compaction with persistent execution");
     if (start && !this.deps.driver.supportsPersistent) throw new HostError("CAPABILITY_UNAVAILABLE", "Persistent mode unavailable");
-    const limits = parseTurnBudget(params.budget);
-    const budget = start ? { ...defaultBudget, ...limits } : limits;
-    if ((compact || budget) && !this.deps.driver.supportsTurnControls) {
+    const requestedLimits = parseTurnBudget(params.budget, !!start);
+    if ((compact || requestedLimits || start) && !this.deps.driver.supportsTurnControls) {
       throw new HostError("CAPABILITY_UNAVAILABLE", "driver does not support turn controls");
     }
     if (compact && (params.input !== undefined || params.admission !== undefined)) {
@@ -325,7 +350,7 @@ export class TurnCoordinator {
     const apiKey = transientApiKey(params);
 
     const plan = await this.deps.sessionLocks.run(sessionId, async () => {
-      const session = await this.deps.requireSession(sessionId);
+      const session = await this.deps.sessions.require(sessionId);
       if (session.mode === "plan") throw new HostError("CAPABILITY_UNAVAILABLE", "Select Agent mode before starting a turn");
       if (session.readOnlyReason) throw new HostError("SESSION_READ_ONLY", session.readOnlyReason);
       const provider = await this.sessionProvider(session);
@@ -342,6 +367,7 @@ export class TurnCoordinator {
       this.assertProviderKey(provider, apiKey, params.providerBinding);
       if (this.deps.isShuttingDown()) throw new HostError("CAPABILITY_UNAVAILABLE", "host is shutting down");
       const previousActivity = this.sessionActivity(sessionId);
+      let limits = requestedLimits;
       let persistent: PersistentState | undefined;
       if (start) {
         const previous = start.resumeTurnId ? this.getTurn(start.resumeTurnId) : undefined;
@@ -354,8 +380,15 @@ export class TurnCoordinator {
           if (this.sessionBusy(sessionId)) throw new HostError("SESSION_BUSY", "Resume requires an idle session");
         }
         persistent = beginPersistent(start, text, previous?.persistent);
+        if (previous?.persistent) {
+          persistent.original ??= { goal: previous.persistent.goal, options: previous.persistent.options, budget: previous.persistent.budgetOverrides ?? previous.budget ?? {} };
+          limits ??= persistent.resumeBudget;
+          delete persistent.resumeBudget;
+        }
+        persistent.budgetOverrides = limits ?? {};
         checkPersistentModels(persistent, provider, session.modelId);
       }
+      const budget = start ? persistentBudget(limits) : limits;
       const checkpoint = persistent ? { persistent, implicitTokenLimit: limits?.maxTokens === undefined } : {};
       if (this.sessionBusy(sessionId)) {
         if (admission === "reject_if_busy") {
@@ -391,7 +424,7 @@ export class TurnCoordinator {
           text,
           attachmentCount: attachments.length,
           run: async () => {
-            const fresh = await this.deps.requireSession(sessionId);
+            const fresh = await this.deps.sessions.require(sessionId);
             if (fresh.mode === "plan") throw new HostError("CAPABILITY_UNAVAILABLE", "Select Agent mode before starting a turn");
             if (fresh.readOnlyReason) throw new HostError("SESSION_READ_ONLY", fresh.readOnlyReason);
             const currentProvider = await this.sessionProvider(fresh);
@@ -401,12 +434,12 @@ export class TurnCoordinator {
               });
             }
             this.assertProviderKey(currentProvider, apiKey, params.providerBinding);
-            await this.launchTurn(fresh, queuedId, text, attachments, currentProvider, apiKey);
+            await this.launchTurn(fresh, queuedId, queued.persistent?.goal ?? text, attachments, currentProvider, apiKey);
           }
         });
         this.queuedStarts.set(sessionId, queue);
         try {
-          await this.persistTurnBeforeStart(queued);
+          await this.persistTurnBeforeStart(queued, proof);
         } catch (error) {
           this.turns.delete(queuedId);
           this.removeQueuedStart(sessionId, queuedId);
@@ -438,13 +471,13 @@ export class TurnCoordinator {
     }
 
     try {
-      const turn = await this.launchTurn(plan.session, plan.turnId, text, attachments, plan.provider, apiKey);
+      const turn = await this.launchTurn(plan.session, plan.turnId, text, attachments, plan.provider, apiKey, proof);
       return { turn: this.publicTurn(turn) };
     } catch (error) {
       if (error instanceof HostError && error.code === "SESSION_READ_ONLY") {
         await this.deps.sessionLocks
           .run(sessionId, async () => {
-            await this.deps.updateSessionWriteState(await this.deps.requireSession(sessionId), error.message);
+            await this.deps.sessions.updateWriteState(await this.deps.sessions.require(sessionId), error.message);
           })
           .catch(() => undefined);
       }
@@ -454,6 +487,79 @@ export class TurnCoordinator {
       void this.drainQueue(sessionId);
       throw error;
     }
+  }
+
+  async updatePersistent(params: Record<string, unknown>, proof?: RequestProof) {
+    const sessionId = str(params.sessionId, "sessionId");
+    const turnId = str(params.turnId, "turnId");
+    const revision = obj(params.context).expectedRevision;
+    if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0) {
+      throw new HostError("INVALID_ARGUMENT", "context.expectedRevision is required");
+    }
+    const changes = obj(params.changes);
+    // Serialize with pause, cancellation, and deadline expiry. Worker checkpoints
+    // themselves use the session lock, so await delivery outside that lock.
+    return this.turnStopLocks.run(turnId, async () => {
+      const { turn, delivery } = await this.deps.sessionLocks.run(sessionId, async () => {
+        const session = await this.deps.sessions.require(sessionId);
+        const turn = this.getTurn(turnId);
+        if (turn.sessionId !== sessionId) throw new HostError("NOT_FOUND", "Task unavailable");
+        if (session.readOnlyReason) throw new HostError("SESSION_READ_ONLY", session.readOnlyReason);
+        const state = turn.persistent;
+        if (!state || this.deps.isShuttingDown() || this.settlements.has(turnId) || this.editing.has(turnId) || (state.revision ?? 0) !== revision) {
+          throw new HostError("CONFLICT", "Task changed or no longer editable");
+        }
+        const running = !turn.settledAt && turn.status !== "queued";
+        if (turn.settledAt && (!["paused", "blocked", "budget_exhausted", "uncertain", "needs_input"].includes(state.phase) ||
+            [...this.turns.values()].some(other => other.persistent?.previousTurnId === turnId))) {
+          throw new HostError("CONFLICT", "Checkpoint is no longer editable");
+        }
+        const update = parseUpdate(state, turn.budget ?? {}, changes, running);
+        checkPersistentModels({ ...state, options: update.options }, await this.sessionProvider(session), session.modelId);
+        if (running) {
+          if (turn.stopRequested || !turn.handle?.updatePersistent) throw new HostError("CONFLICT", "Task is not accepting changes");
+          if (update.budget && !fitsUsage(update.budget, turn.progress, Date.now() - Date.parse(turn.startedAt!), update.budgetOverrides?.maxTokens === undefined)) {
+            throw new HostError("INVALID_ARGUMENT", "New limits must exceed existing usage", { field: "budget" });
+          }
+          // Keep the slot until a durable checkpoint, definitive refusal, or termination.
+          // A missing IPC reply does not prove that the worker rejected this edit.
+          if (proof) this.editing.set(turnId, { revision: update.revision, proof });
+          const handle = turn.handle;
+          return { turn, delivery: Promise.resolve().then(() => handle.updatePersistent!(update)).catch(() => undefined) };
+        }
+        const persistent = structuredClone(state);
+        applyUpdate(persistent, update);
+        const candidate = { ...turn, persistent };
+        const queued = this.queuedStarts.get(sessionId)?.find(entry => entry.turnId === turnId);
+        if (queued) {
+          const total = [...this.queuedStarts.values()].flat().reduce((bytes, entry) =>
+            bytes + Buffer.byteLength(entry === queued ? update.goal : entry.text), 0);
+          if (total > MAX_QUEUED_TEXT_BYTES_TOTAL) throw new HostError("QUEUE_FULL", "Queue text limit reached");
+          if (update.budget) {
+            candidate.budget = update.budget;
+            candidate.implicitTokenLimit = update.budgetOverrides?.maxTokens === undefined;
+          }
+        } else if (!turn.settledAt) throw new HostError("CONFLICT", "Task left the queue");
+        await this.saveTurn(candidate, proof);
+        Object.assign(turn, candidate);
+        if (queued) queued.text = update.goal;
+        await this.deps.emit("session", "agent.progress", { turn: this.publicTurn(turn) }, { sessionId, turnId });
+        return { turn, delivery: undefined };
+      });
+      if (delivery) {
+        const accepted = await delivery;
+        if (accepted === false) {
+          this.editing.delete(turnId);
+          throw new HostError("CONFLICT", "Task ended or the requested settings are no longer available");
+        }
+        // The driver posts the edited checkpoint before acknowledging it.
+        await this.turnEventChains.get(turnId);
+        if (turn.persistent?.revision !== revision + 1 || this.editing.has(turnId)) {
+          throw new HostError("INTERNAL", "Task update unconfirmed. Reload before retrying");
+        }
+      }
+      return { turn: this.publicTurn(turn) };
+    });
   }
 
   async steerTurn(params: Record<string, unknown>) {
@@ -467,7 +573,7 @@ export class TurnCoordinator {
       throw new HostError("INVALID_ARGUMENT", "steering text must be nonempty and at most 16 KiB", { field: "text" });
     }
     const { turn, delivery } = await this.deps.sessionLocks.run(sessionId, async () => {
-      const session = await this.deps.requireSession(sessionId);
+      const session = await this.deps.sessions.require(sessionId);
       const turn = this.getTurn(turnId);
       if (turn.sessionId !== sessionId) throw new HostError("NOT_FOUND", "turn not found in this session");
       if (session.readOnlyReason) throw new HostError("SESSION_READ_ONLY", session.readOnlyReason);
@@ -497,7 +603,7 @@ export class TurnCoordinator {
     return { turnId, accepted: true };
   }
 
-  getTurn(turnId: string): TurnState {
+  private getTurn(turnId: string): TurnState {
     const turn = this.turns.get(turnId);
     if (!turn) throw new HostError("NOT_FOUND", "turn not found");
     return turn;
@@ -529,7 +635,8 @@ export class TurnCoordinator {
     if (deviceRole !== "owner") throw new HostError("FORBIDDEN", "approval requires owner");
     const pending = this.pendingApprovals.get(approvalId);
     if (!pending) return { resolved: true, alreadyResolved: true, effectivePermissionMode: "ask" };
-    return this.deps.sessionLocks.run(pending.sessionId, () => this.respondApprovalLocked(approvalId, pending, params));
+    return this.turnStopLocks.run(pending.turnId, () =>
+      this.deps.sessionLocks.run(pending.sessionId, () => this.respondApprovalLocked(approvalId, pending, params)));
   }
 
   private async respondApprovalLocked(approvalId: string, pending: PendingApproval, params: Record<string, unknown>) {
@@ -540,6 +647,8 @@ export class TurnCoordinator {
     }
     const turn = this.turns.get(pending.turnId);
     if (this.deps.isShuttingDown() || !turn || !ACTIVE_TURN_STATUSES.has(turn.status) || turn.stopRequested) throw new HostError("APPROVAL_STALE", "turn is stopping");
+    if (this.editing.has(turn.id)) throw new HostError("CONFLICT", "Task update unconfirmed. Reload before approving");
+    if (pending.taskRevision !== (turn.persistent?.taskRevision ?? 0)) throw new HostError("APPROVAL_STALE", "task was edited");
     const expectedRevision =
       typeof params.expectedRevision === "number"
         ? params.expectedRevision
@@ -559,12 +668,12 @@ export class TurnCoordinator {
     return { resolved: true, alreadyResolved: false, effectivePermissionMode: "ask" };
   }
 
-  private async finishApproval(approvalId: string, pending: PendingApproval, status: "expired" | "denied" | "allowed", remember = false) {
+  private async finishApproval(approvalId: string, pending: PendingApproval, status: "expired" | "denied" | "allowed" | "superseded", remember = false) {
     await this.deps.emit("session", "approval.resolved", { approvalId, status },
       { sessionId: pending.sessionId, turnId: pending.turnId, revision: pending.revision });
     if (remember) {
       const tools = this.allowedSessionTools.get(pending.sessionId) ?? new Set<string>();
-      tools.add(pending.toolName);
+      tools.add(pending.grantKey);
       this.allowedSessionTools.set(pending.sessionId, tools);
     }
     const before = this.sessionActivity(pending.sessionId);
@@ -581,9 +690,9 @@ export class TurnCoordinator {
     else this.queuedStarts.set(sessionId, remaining);
   }
 
-  private async persistTurnBeforeStart(turn: TurnState): Promise<void> {
+  private async persistTurnBeforeStart(turn: TurnState, proof?: RequestProof): Promise<void> {
     try {
-      await this.saveTurn(turn);
+      await this.saveTurn(turn, proof);
     } catch {
       throw new HostError(
         "CAPABILITY_UNAVAILABLE",
@@ -609,8 +718,23 @@ export class TurnCoordinator {
     };
   }
 
-  private async saveTurn(turn: TurnState): Promise<void> {
-    for (const id of await this.deps.turnStore.upsert(this.toRecord(turn))) this.forgetTurn(id);
+  private async saveTurn(turn: TurnState, proof?: RequestProof): Promise<void> {
+    const checkpoint = proof ? { proof, result: { turn: this.publicTurn(turn) } } : undefined;
+    for (const id of await this.deps.turnStore.upsert(this.toRecord(turn), checkpoint)) this.forgetTurn(id);
+  }
+
+  private scheduleDeadline(turn: TurnState) {
+    clearTimeout(turn.deadline);
+    delete turn.deadline;
+    if (!turn.budget?.maxSeconds || !turn.startedAt) return;
+    const remaining = Date.parse(turn.startedAt) + turn.budget.maxSeconds * 1000 - Date.now();
+    const timer = setTimeout(() => {
+      void this.deps.trackWork(this.turnStopLocks.run(turn.id, async () => {
+        if (turn.deadline === timer) await this.stopTurnOnce(turn.id, "failed");
+      })).catch(() => console.warn("Unable to settle expired turn"));
+    }, Math.max(0, remaining));
+    turn.deadline = timer;
+    timer.unref();
   }
 
   private async launchTurn(
@@ -619,7 +743,8 @@ export class TurnCoordinator {
     text: string,
     attachmentIds: string[],
     provider: TurnProvider | undefined,
-    apiKey?: string
+    apiKey?: string,
+    proof?: RequestProof
   ): Promise<TurnState> {
     const turn = this.getTurn(turnId);
     if (turn.stopRequested || !ACTIVE_TURN_STATUSES.has(turn.status)) return turn;
@@ -632,9 +757,9 @@ export class TurnCoordinator {
     }
     const nativePath = await this.deps.sessionLocks.run(session.id, async () => {
       if (turn.stopRequested || !ACTIVE_TURN_STATUSES.has(turn.status)) return;
-      await this.persistTurnBeforeStart(turn);
+      await this.persistTurnBeforeStart(turn, proof);
       if (turn.stopRequested) return;
-      let path = (await this.deps.requireSession(session.id)).nativePath;
+      let path = (await this.deps.sessions.require(session.id)).nativePath;
       if (!path) {
         const matches = (await this.deps.catalog.scan()).filter(item => item.id === session.id);
         path = await this.deps.catalog.uniquePath(session.id, matches) ??
@@ -656,7 +781,7 @@ export class TurnCoordinator {
       sessionDir: this.deps.config.sessionRoots[0]!,
       sessionFile: nativePath,
       ...(turn.persistent ? { persistent: structuredClone(turn.persistent), implicitTokenLimit: !!turn.implicitTokenLimit } : {}),
-      ...(turn.budget ? { budget: turn.budget } : {}),
+      ...(turn.budget ? { budget: { ...turn.budget } } : {}),
       ...(turn.compact ? { compact: true } : {}),
       allowedHttpProviderOrigins: this.deps.config.allowedHttpProviderOrigins,
       ...(skills ? { skills } : {}),
@@ -678,15 +803,14 @@ export class TurnCoordinator {
       onSessionReadOnly: async (reason) => {
         await this.deps.sessionLocks
           .run(session.id, async () => {
-            await this.deps.updateSessionWriteState(await this.deps.requireSession(session.id), reason);
+            await this.deps.sessions.updateWriteState(await this.deps.sessions.require(session.id), reason);
           })
           .catch(() => undefined);
       },
-      requestApproval: async (toolName: string, toolInput: unknown) => {
-        const currentSession = await this.deps.requireSession(session.id);
-        if (this.deps.isShuttingDown() || turn.stopRequested || !ACTIVE_TURN_STATUSES.has(turn.status)) return false;
-        if (currentSession.permissionMode === "auto") return true;
-        return this.requestApproval(currentSession, turnId, toolName, toolInput);
+      requestApproval: async (toolName: string, toolInput: unknown, taskRevision?: number) => {
+        const revision = taskRevision ?? turn.persistent?.taskRevision ?? 0;
+        if (this.editing.has(turnId) || revision !== (turn.persistent?.taskRevision ?? 0)) await this.turnEventChains.get(turnId);
+        return this.requestApproval(session, turnId, toolName, toolInput, revision);
       },
       onEvent: (event) => {
         if (exited || this.executingDrivers.get(session.id) !== turnId) return;
@@ -725,11 +849,7 @@ export class TurnCoordinator {
       throw error;
     }
     turn.handle = handle;
-    const deadline = turn.budget?.maxSeconds ? setTimeout(() => {
-      void this.deps.trackWork(this.turnStopLocks.run(turnId, () => this.stopTurnOnce(turnId, "failed")))
-        .catch(() => console.warn("Unable to settle expired turn"));
-    }, turn.budget.maxSeconds * 1000) : undefined;
-    deadline?.unref();
+    this.scheduleDeadline(turn);
     const settled = this.deps.trackWork(
       handle
         .wait()
@@ -738,7 +858,8 @@ export class TurnCoordinator {
           () => true
         )
         .then(async (failed) => {
-          clearTimeout(deadline);
+          clearTimeout(turn.deadline);
+          delete turn.deadline;
           exited = true;
           await (this.turnEventChains.get(turn.id) ?? Promise.resolve());
           this.turnEventChains.delete(turn.id);
@@ -751,6 +872,8 @@ export class TurnCoordinator {
           }
         })
         .finally(() => {
+          clearTimeout(turn.deadline);
+          delete turn.deadline;
           delete turn.handle;
           if (this.executingDrivers.get(session.id) === turn.id) this.executingDrivers.delete(session.id);
           if (!turn.stopRequested) void this.drainQueue(session.id);
@@ -763,7 +886,7 @@ export class TurnCoordinator {
 
   private async settleTurn(
     turnId: string,
-    status: string,
+    status: TerminalStatus,
     settledReason?: string,
     fromDriver = false,
     error?: unknown
@@ -792,6 +915,7 @@ export class TurnCoordinator {
       clearTimeout(pending.timer);
       this.settlements.delete(turnId);
       const before = this.sessionActivity(turn.sessionId);
+      this.editing.delete(turnId);
       Object.assign(turn, this.toRecord(candidate));
       this.deps.delivery.settled(turn);
       this.removeQueuedStart(turn.sessionId, turnId);
@@ -874,15 +998,15 @@ export class TurnCoordinator {
     void this.drainQueue(sessionId);
   }
 
-  async requestApproval(
+  private async requestApproval(
     session: SessionMeta,
     turnId: string,
     toolName: string,
-    input: unknown
+    input: unknown,
+    taskRevision = 0
   ): Promise<boolean> {
     const turn = this.turns.get(turnId);
     if (this.deps.isShuttingDown() || !turn || turn.stopRequested || !ACTIVE_TURN_STATUSES.has(turn.status)) return false;
-    if (this.allowedSessionTools.get(session.id)?.has(toolName)) return true;
     const encoded = Buffer.from(JSON.stringify(input) ?? "null", "utf8");
     if (encoded.length > MAX_APPROVAL_INPUT_BYTES) return false;
     const approvalId = uuid();
@@ -890,7 +1014,7 @@ export class TurnCoordinator {
     const fullInput = encoded.length > APPROVAL_INLINE_BYTES ? encoded : undefined;
     return new Promise<boolean>((resolve) => {
       const lifetime = 24 * 60 * 60 * 1000;
-      const deny = (status: "expired" | "denied") => {
+      const deny = (status: "expired" | "denied" | "superseded") => {
         void this.deps.trackWork(this.deps.sessionLocks.run(session.id, async () => {
           if (this.pendingApprovals.get(approvalId) === pending) await this.finishApproval(approvalId, pending, status);
         })).catch(() => {
@@ -904,10 +1028,12 @@ export class TurnCoordinator {
       };
       let timer = setTimeout(() => deny("expired"), lifetime);
       const pending: PendingApproval = {
-        retryDenial: () => {
+        taskRevision,
+        grantKey: JSON.stringify([toolName, sha256(encoded)]),
+        retryDenial: status => {
           clearTimeout(timer);
           resolve(false);
-          timer = setTimeout(() => deny("denied"), 1000);
+          timer = setTimeout(() => deny(status), 1000);
           timer.unref();
         },
         expiresAt: Date.now() + lifetime,
@@ -925,11 +1051,17 @@ export class TurnCoordinator {
       void this.deps.trackWork(this.deps.sessionLocks.run(session.id, async () => {
         const active = [...this.pendingApprovals.values()];
         if (this.deps.isShuttingDown() || turn.stopRequested || !ACTIVE_TURN_STATUSES.has(turn.status)
+            || this.editing.has(turnId) || taskRevision !== (turn.persistent?.taskRevision ?? 0)
             || Date.now() >= pending.expiresAt
             || active.filter(entry => entry.sessionId === session.id).length >= MAX_PENDING_SESSION_APPROVALS
             || (fullInput && active.reduce((bytes, entry) => bytes + (entry.fullInput?.length ?? 0), 0)
                 + fullInput.length > MAX_PENDING_APPROVAL_BYTES)) {
           pending.resolve(false);
+          return;
+        }
+        const current = await this.deps.sessions.require(session.id);
+        if (current.permissionMode === "auto" || this.allowedSessionTools.get(session.id)?.has(pending.grantKey)) {
+          pending.resolve(true);
           return;
         }
         const before = this.sessionActivity(session.id);
@@ -961,12 +1093,12 @@ export class TurnCoordinator {
     };
   }
 
-  private async settleApprovalsForTurn(turnId: string): Promise<void> {
+  private async settleApprovalsForTurn(turnId: string, status: "denied" | "superseded" = "denied"): Promise<void> {
     for (const [approvalId, pending] of [...this.pendingApprovals.entries()]) {
       if (pending.turnId !== turnId) continue;
-      try { await this.finishApproval(approvalId, pending, "denied"); }
+      try { await this.finishApproval(approvalId, pending, status); }
       catch (error) {
-        pending.retryDenial();
+        pending.retryDenial(status);
         console.error("approval cancellation event failed:", error);
       }
     }
@@ -977,7 +1109,7 @@ export class TurnCoordinator {
     const previous = this.turnEventChains.get(turnId) ?? Promise.resolve();
     const next = previous.then(() =>
       this.deps.sessionLocks.run(sessionId, async () => {
-        await this.deps.requireSession(sessionId);
+        await this.deps.sessions.require(sessionId);
         const turn = this.turns.get(turnId);
         if (
           !turn ||
@@ -1009,8 +1141,17 @@ export class TurnCoordinator {
             // Task queries can read this object without taking the session lock.
             // Publish a checkpoint only once its journal entry is durable.
             const persistent = payload.persistent as PersistentState;
-            await this.saveTurn({ ...turn, progress, persistent });
+            const budget = (payload.budget as TurnBudget | undefined) ?? turn.budget;
+            const edit = this.editing.get(turnId);
+            const proof = edit && edit.revision === persistent.revision ? edit.proof : undefined;
+            await this.saveTurn({ ...turn, progress, persistent, ...(budget ? { budget } : {}) }, proof);
+            if (proof) this.editing.delete(turnId);
+            const reschedule = turn.budget?.maxSeconds !== budget?.maxSeconds;
+            if (budget) turn.budget = budget;
+            if (reschedule && !turn.stopRequested) this.scheduleDeadline(turn);
+            const edited = persistent.taskRevision !== turn.persistent.taskRevision;
             turn.persistent = persistent;
+            if (edited) await this.settleApprovalsForTurn(turnId, "superseded");
           }
           turn.progress = progress;
         }

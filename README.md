@@ -40,7 +40,7 @@ are adopted incrementally.
 The main listener binds to `127.0.0.1`. Reach it through the SSH `direct-tcpip`
 tunnel; do not expose that port publicly. Optional direct WSS has a separate TLS listener.
 
-PI-adaptor 0.1.8 advertises optional RACP capabilities including
+PI-adaptor 0.3.0 advertises optional RACP capabilities including
 `sessionPagination` for bounded snapshots, `sessionActivity` for live list state, `turnSteering` for text
 that reaches an existing Pi turn (separate from the follow-up queue), and
 `promptEnhancement` for a draft-only completion with the bound model and no
@@ -53,33 +53,49 @@ worker, transient credentials, single-writer admission, cancellation and replay
 path. File references insert paths only; authenticated text previews are bounded
 and never added to the model context or event journal by the preview RPC.
 
+The production agent runs in a child process, with an allowlisted environment
+and private IPC for each turn. Aborts allow five seconds for cooperative cleanup
+before a forced stop. **This is not an OS sandbox**: the process shares its
+service account's filesystem permissions. Use a dedicated service account,
+review extensions and require approvals for tools on untrusted projects.
+
 ### Persistent turns
 
-PI-IOS 0.2.2 can opt into `persistentMode` for one turn at a time. The Host checks the final answer, requests corrections in the same session and records checkpoints. Planning and review can use other models from the same provider. The default limits are two hours, 100 model requests and one million reported tokens across all stages. Tool approvals still apply.
+PI-IOS 0.2.2 introduced the per-turn `persistentMode` switch. With `persistentAutoPlan`, the Host asks the current model to derive steps and acceptance criteria from the request. It reviews results in a separate context, continues in the same session when work remains and saves checkpoints. Two stalled retries trigger replanning when available. A third stops the turn. Planning and review can use other models from the same provider.
+
+The defaults are two hours, one million reported tokens and 100 requests across all stages. On a Host advertising `persistentUnlimitedBudget`, use zero for an unlimited persistent limit. With both time and tokens unlimited, the request limit also defaults to unlimited. You can still set an explicit request cap. Usage tracking, approval rules, stalled-work detection and provider limits still apply.
+
+PI-adaptor 0.3.0 advertises `persistentEditing` to PI-IOS 0.3.0 and accepts `turn/update-persistent` for queued, running and resumable tasks. The client can compare the first submission with the current goal, checks and settings. Live edits preserve usage and evidence. A changed goal triggers replanning, and an outdated review cannot complete the updated task. Editing a checkpoint leaves it paused.
 
 A disconnected phone does not interrupt execution. Timers and authenticated events can wake a waiting turn. After a pause or an unconfirmed restart, check the workspace and confirm the checkpoint before resuming with fresh credentials. See [the protocol and examples](docs/api/pi-adaptor.md#813-持续执行).
 
 ## Release and install
 
+Before upgrading to 0.3.0, finish active turns, stop the service and back up the entire data directory. Include any custom session directories. On first startup, the service imports previous turn and idempotency records into `data/meta/host-state.sqlite`. The retained JSON files only contain pre-upgrade state. If you roll back, restore the corresponding backup with the service stopped.
+
+New project registration and directory browsing default to the service account’s home directory. Set `projectRoot` in `config.json` to an absolute path for projects stored elsewhere. Service data and credentials stay private.
+
+The headless Linux packages do not require X11. The bundler removes the TUI’s optional native desktop helpers, not the JavaScript modules imported by the SDK.
+
 ```sh
 # Version comes from package.json (single source); the script refuses to build
 # bytes whose runtime version differs from host-release.json.
 scripts/build-release.sh
-# -> release/pi-adaptor-0.1.8-linux-x64.tar.gz(+.sha256)
-# -> release/pi-adaptor-0.1.8-linux-arm64.tar.gz(+.sha256)
+# -> release/pi-adaptor-0.3.0-linux-x64.tar.gz(+.sha256)
+# -> release/pi-adaptor-0.3.0-linux-arm64.tar.gz(+.sha256)
 
 # The immutable release directory includes the full asset SHA-256.
 scripts/install.sh --install \
-  --bundle /absolute/path/pi-adaptor-0.1.8-linux-arm64 \
+  --bundle /absolute/path/pi-adaptor-0.3.0-linux-arm64 \
   --home "$HOME/.pi-adaptor" \
-  --version 0.1.8 \
+  --version 0.3.0 \
   --target linux-arm64 \
   --asset-sha256 <64-lowercase-hex> \
   --manifest-sha256 <64-lowercase-hex>
 ```
 
 `install.sh` publishes into
-`~/.pi-adaptor/releases/0.1.8-<full asset sha256>` and atomically replaces
+`~/.pi-adaptor/releases/0.3.0-<full asset sha256>` and atomically replaces
 `~/.pi-adaptor/current`. It also implements `--verify` and `--rollback` as
 defined in `docs/api/pi-adaptor-install-release.md`. The generated bootstrap
 uses the architecture-specific tarball selected from the server's `uname -m`.
@@ -101,11 +117,11 @@ jq '{step,status,error}' "$HOME/.pi-adaptor/.bootstrap/state.json"
 ```
 
 The expected active directory ends in
-`releases/0.1.8-<full asset sha256>`, the package is
-`@pi-ios/pi-adaptor 0.1.8`, the unit is active, and `ExecStart` contains
+`releases/0.3.0-<full asset sha256>`, the package is
+`@pi-ios/pi-adaptor 0.3.0`, the unit is active, and `ExecStart` contains
 `~/.pi-adaptor/current/dist/main.js`. A successful bootstrap state also has
 `status=ok` and an `error=null`; the app should report RACP
-`server.name=pi-adaptor` and `server.version=0.1.8`.
+`server.name=pi-adaptor` and `server.version=0.3.0`.
 
 ### Publishing
 

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { checkScenarios, variants } from "./fixtures/scenarios.js";
+import { TurnStore } from "../src/server/turn-store.js";
 import { IdempotencyStore, requestDigest } from "../src/server/idempotency.js";
 
 it("retains recent results and rejects expired pending and completed keys after restart", async () => {
@@ -64,6 +65,31 @@ it("lets an unrelated request finish while a slow request and its retry wait", a
   }
   expect(await retry).toEqual({ completed: true });
   expect(slow).toHaveBeenCalledTimes(1);
+});
+
+it("recovers admitted starts and edits if the process dies before final receipt publication", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-turn-crash-"));
+  const turns = new TurnStore(root);
+  const store = new IdempotencyStore(root);
+  const reopened = new IdempotencyStore(root);
+  try {
+    const turn = { id: "t", sessionId: "s", status: "running", createdAt: new Date().toISOString(), settledAt: null };
+    const methods = ["turn/start", "turn/update-persistent"];
+    for (const method of methods) {
+      await expect(store.run(method, method, "digest", async proof => {
+        await turns.upsert(turn, { proof, result: { turn, method } });
+        throw new Error("shutdown before response");
+      }, "owner")).rejects.toThrow("shutdown before response");
+    }
+    store.close(); turns.close();
+    expect(await reopened.lookupTurn("owner", "s", "turn/start")).toBe("t");
+    const repeat = vi.fn(async () => false);
+    for (const method of methods) {
+      expect(await reopened.run(method, method, "digest", repeat, "owner")).toEqual({ turn, method });
+      await expect(reopened.run(method, method, "different", repeat, "owner")).rejects.toMatchObject({ code: "IDEMPOTENCY_CONFLICT" });
+    }
+    expect(repeat).not.toHaveBeenCalled();
+  } finally { store.close(); turns.close(); reopened.close(); await rm(root, { recursive: true, force: true }); }
 });
 
 describe("request digest redaction", () => {

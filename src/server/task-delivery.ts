@@ -38,34 +38,34 @@ export class TaskDelivery {
   private readonly reminders?: TaskNotifications;
 
   constructor(private readonly config: HostConfig, private readonly meta: MetaStore, tokens: TokenStore,
-              private readonly source: () => TurnSource) {
+              private readonly source: TurnSource) {
     this.directory = join(config.dataDir, "meta", "task-reports");
     const settings = config.taskNotifications;
     if (settings) this.reminders = new TaskNotifications({
       dataDir: config.dataDir, settings,
-      needsInput: id => this.source().turns.get(id)?.persistent?.phase === "needs_input",
+      needsInput: id => this.source.turns.get(id)?.persistent?.phase === "needs_input",
       eligible: async notice => {
         const devices = await tokens.listDevices();
         if (!devices.some(device => device.deviceId === settings.deviceId && !device.revokedAt)) return false;
         const session = await this.meta.getSession(notice.sessionId);
-        const turn = this.source().turns.get(notice.turnId);
+        const turn = this.source.turns.get(notice.turnId);
         if (!session || session.deletedAt || session.nativePathConflict || !turn || turn.sessionId !== session.id || turn.submittingDevice !== settings.deviceId) return false;
         if (session.projectId && await this.meta.getProjectDeletion(session.projectId)) return false;
         if (notice.kind !== "approval") return turn.status === notice.kind;
-        const approval = this.source().pendingApprovals.get(notice.approvalId ?? "");
+        const approval = this.source.pendingApprovals.get(notice.approvalId ?? "");
         return approval?.turnId === turn.id && approval.revision === notice.revision && approval.expiresAt > Date.now();
       }
     });
   }
 
   async start() {
-    const known = new Set(Array.from(this.source().turns.keys(), id => `${sha256(id)}.json`));
+    const known = new Set(Array.from(this.source.turns.keys(), id => `${sha256(id)}.json`));
     for (const name of await readdir(this.directory).catch(() => [])) {
       if (/^[a-f0-9]{64}\.json$/.test(name) && !known.has(name)) await rm(join(this.directory, name)).catch(() => undefined);
     }
     if (this.reminders) {
       const events: { notice: TaskNotice; occurredAt: number }[] = [];
-      for (const turn of this.source().turns.values()) {
+      for (const turn of this.source.turns.values()) {
         if (turn.submittingDevice === this.config.taskNotifications?.deviceId && turn.settledAt &&
             (turn.status === "completed" || turn.status === "failed")) {
           events.push({ notice: { kind: turn.status, turnId: turn.id, sessionId: turn.sessionId }, occurredAt: Date.parse(turn.settledAt) });
@@ -86,7 +86,7 @@ export class TaskDelivery {
     await this.finishing.get(session.id);
     const project = session.projectId && await this.meta.getProject(session.projectId).catch(() => undefined);
     const capture = await TurnEvidence.begin(project && project.path === session.projectPath ? project.path : undefined);
-    if (this.source().turns.get(turn.id) === turn && !turn.settledAt) this.evidence.set(turn.id, capture);
+    if (this.source.turns.get(turn.id) === turn && !turn.settledAt) this.evidence.set(turn.id, capture);
   }
 
   observe(turnId: string, kind: string, payload: Record<string, unknown>) {
@@ -134,7 +134,7 @@ export class TaskDelivery {
       (!session.projectId || projects.has(session.projectId))).map(session => session.id));
     const now = Date.now();
     for (const [key, value] of this.pages) if (value.expires <= now) this.pages.delete(key);
-    const source = this.source();
+    const source = this.source;
     let page: Page;
     if (params.cursor !== undefined) {
       const key = str(params.cursor, "cursor");
@@ -168,7 +168,7 @@ export class TaskDelivery {
   }
 
   async detail(turnId: string, sessionId?: string) {
-    const source = this.source();
+    const source = this.source;
     const turn = source.turns.get(turnId);
     if (!turn || (sessionId !== undefined && turn.sessionId !== sessionId)) throw new HostError("NOT_FOUND", "Task unavailable");
     const session = await this.meta.getSession(turn.sessionId);
@@ -184,7 +184,7 @@ export class TaskDelivery {
     const turn = await this.detail(id, sessionId);
     if (!turn.settledAt || this.pending.has(id)) return { turn, state: "pending" };
     const evidence = await readJsonFile<TurnReport | null>(this.file(id), null).catch(() => null);
-    if (!this.source().turns.has(id)) throw new HostError("NOT_FOUND");
+    if (!this.source.turns.has(id)) throw new HostError("NOT_FOUND");
     return evidence ? { turn, state: "ready", evidence } : { turn, state: "unavailable" };
   }
 
@@ -198,9 +198,9 @@ export class TaskDelivery {
   async resolve(deviceId: string, locator: string) {
     const notice = await this.reminders?.resolve(locator, deviceId);
     if (!notice) throw new HostError("NOT_FOUND", "Reminder unavailable");
-    if (this.source().turns.get(notice.turnId)?.submittingDevice !== deviceId) throw new HostError("NOT_FOUND");
+    if (this.source.turns.get(notice.turnId)?.submittingDevice !== deviceId) throw new HostError("NOT_FOUND");
     const turn = await this.detail(notice.turnId, notice.sessionId);
-    const pending = this.source().pendingApprovals.get(notice.approvalId ?? "");
+    const pending = this.source.pendingApprovals.get(notice.approvalId ?? "");
     const actionable = notice.kind === "approval" && turn.status === "waiting_approval" && pending?.turnId === turn.id &&
       pending.sessionId === notice.sessionId && pending.revision === notice.revision && pending.expiresAt > Date.now();
     return { turn, notice, actionable };

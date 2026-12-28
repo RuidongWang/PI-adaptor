@@ -1,3 +1,4 @@
+import { inspectTurns } from "./fixtures/turn-inspection.js";
 import { createHash } from "node:crypto";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -53,12 +54,12 @@ describe("extensions API", () => {
     const { service, auth, sessionId } = await setup(driver);
     for (let n = 0; n < 2; n += 1) {
       await service.handle("turn/start", { sessionId, input: { text: "fixture" } }, auth);
-      await vi.waitFor(() => expect(service["executingDrivers"].size).toBe(0));
+      await vi.waitFor(() => expect(inspectTurns(service).executingDrivers.size).toBe(0));
     }
     const result = await service.handle("session/extensions", { sessionId }, auth) as SnapshotPair;
     expect(result.latestAttempt?.turnId).toBe(driver.requests[1]!.turnId); expect(result.previousCompleted?.turnId).toBe(driver.requests[0]!.turnId);
     driver.requests[0]!.onEvent({ kind: "item.delta", payload: { itemId: "late", delta: "ignored" } });
-    expect(service["turnEventChains"].has(driver.requests[0]!.turnId)).toBe(false);
+    expect(inspectTurns(service).turnEventChains.has(driver.requests[0]!.turnId)).toBe(false);
     await driver.requests[0]!.extensions!.publish(snapshotFor(driver.requests[0]!, "failed", 99));
     expect(await service.extensionSnapshots.get(sessionId)).toEqual(result.latestAttempt ? { latestAttempt: result.latestAttempt, previousCompleted: result.previousCompleted } : null);
     const events = service.journal.replay("session", sessionId, { epoch: service.journal.epoch, sequence: 0 });
@@ -71,11 +72,11 @@ describe("extensions API", () => {
   async function queuedRoundCleanup() {
     const driver = new SnapshotDriver(true), { service, auth, sessionId } = await setup(driver);
     await service.handle("turn/start", { sessionId, input: { text: "one" } }, auth);
-    await vi.waitFor(() => expect(service["turns"].get(driver.requests[0]!.turnId)?.status).toBe("completed"));
+    await vi.waitFor(() => expect(inspectTurns(service).turns.get(driver.requests[0]!.turnId)?.status).toBe("completed"));
     await service.handle("turn/start", { sessionId, admission: "queue", input: { text: "two" } }, auth);
     expect(driver.requests).toHaveLength(1);
     driver.release[0]!(); await vi.waitFor(() => expect(driver.requests).toHaveLength(2), { timeout: 5_000 });
-    driver.release[1]!(); await vi.waitFor(() => expect(service["executingDrivers"].size).toBe(0), { timeout: 5_000 });
+    driver.release[1]!(); await vi.waitFor(() => expect(inspectTurns(service).executingDrivers.size).toBe(0), { timeout: 5_000 });
   }
 
   it("recovers extension results according to the project deletion commit boundary", async () => {
@@ -172,7 +173,7 @@ describe("extensions API", () => {
   async function branchIsolation() {
     const { service, auth, sessionId } = await setup(new SnapshotDriver());
     await service.handle("turn/start", { sessionId, input: { text: "branch fixture" } }, auth);
-    await vi.waitFor(() => expect(service["executingDrivers"].size).toBe(0));
+    await vi.waitFor(() => expect(inspectTurns(service).executingDrivers.size).toBe(0));
     expect((await service.extensionSnapshots.get(sessionId)).latestAttempt?.phase).toBe("ready");
     const session = (await service.meta.getSession(sessionId))!;
     const item = (await service.catalog.history(session.nativePath!)).find(entry => entry.type === "message")!;
@@ -227,9 +228,9 @@ describe("extensions API", () => {
       await service.shutdown();
       vi.restoreAllMocks();
     }
-    expect(service["executingDrivers"].size).toBe(0);
-    expect(service["turns"].get(driver.requests[0]!.turnId)?.handle).toBeUndefined();
-    expect(service["turnEventChains"].size).toBe(0);
+    expect(inspectTurns(service).executingDrivers.size).toBe(0);
+    expect(inspectTurns(service).turns.get(driver.requests[0]!.turnId)?.handle).toBeUndefined();
+    expect(inspectTurns(service).turnEventChains.size).toBe(0);
   }
 
   async function failedDriverConstruction() {
@@ -242,9 +243,9 @@ describe("extensions API", () => {
     }
     const { service, auth, sessionId } = await setup(new FailingStartDriver());
     await expect(service.handle("turn/start", { sessionId, input: { text: "fail" } }, auth)).rejects.toThrow("injected driver start failure");
-    expect(service["executingDrivers"].size).toBe(0);
+    expect(inspectTurns(service).executingDrivers.size).toBe(0);
     await service.handle("turn/start", { sessionId, input: { text: "retry" } }, auth);
-    await vi.waitFor(() => expect(service["executingDrivers"].size).toBe(0));
+    await vi.waitFor(() => expect(inspectTurns(service).executingDrivers.size).toBe(0));
     expect((await service.extensionSnapshots.get(sessionId)).latestAttempt?.phase).toBe("ready");
   }
 });

@@ -624,6 +624,7 @@ describe("provider model discovery ProviderModel parsing", () => {
           id: "alpha",
           displayName: "Alpha Display",
           contextWindow: 128_000,
+          contextWindowMeasured: true,
           maxTokens: 2_048,
           thinkingLevels: ["off", "medium"],
           defaultThinkingLevel: "medium",

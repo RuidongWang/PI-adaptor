@@ -31,7 +31,8 @@ rule("restart reconciles only active turns and preserves the first durable termi
   const save = new TurnStore(root);
   await Promise.all(turns.map(turn => save.upsert(turn)));
   const expected = turns.map(turn => active.includes(turn.status)
-    ? { ...turn, status: "uncertain", settledReason: "agent_restarted_unconfirmed", settledAt: now.toISOString() } : turn);
+    ? { ...turn, status: "uncertain", eventPending: false, settledReason: "agent_restarted_unconfirmed", settledAt: now.toISOString() }
+    : turn.status === "uncertain" ? { ...turn, eventPending: false } : turn);
   expect(await new TurnStore(root).reconcileAfterRestart(now)).toEqual(expected);
   expect(await new TurnStore(root).reconcileAfterRestart(new Date(now.getTime() + 1))).toEqual(expected);
 }));
@@ -271,8 +272,11 @@ rule("driver completion settles once, preserves queued order, and independent ca
     }
     expect(started).toEqual(["first", ...queued.map(turn => turn.text)]);
     const terminals = service.journal.replay("session", sessionId, { epoch: service.journal.epoch, sequence: 0 })
-      .filter(event => event.kind === "turn.completed").map(event => event.turnId);
-    for (const id of [first, canceled.id, ...queued.map(turn => turn.id)]) expect(terminals.filter(found => found === id)).toHaveLength(1);
+      .filter(event => ["turn.completed", "turn.canceled", "turn.failed", "turn.interrupted"].includes(event.kind));
+    for (const id of [first, canceled.id, ...queued.map(turn => turn.id)]) {
+      expect(terminals.filter(event => event.turnId === id).map(event => event.kind))
+        .toEqual([id === canceled.id ? "turn.canceled" : "turn.completed"]);
+    }
   } finally {
     for (const pending of running.values()) pending.release();
     await service.shutdown(); await rm(fixture.root, { recursive: true, force: true });

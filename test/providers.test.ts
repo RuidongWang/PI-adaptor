@@ -95,6 +95,9 @@ describe("provider store", () => {
     const input = { name: "mock", type: "openai_compatible", protocol: "openai_compatible", baseUrl: "https://example.com", authKind: "none" as const, models: [] };
     const [first, second] = await Promise.all([store.create({ ...input, vendorKey: "one" }), store.create({ ...input, vendorKey: "two" })]);
     await expect(store.update(second.id, { ...input, vendorKey: "one" })).rejects.toMatchObject({ code: "CONFLICT" });
+    for (const extra of [{ id: first.id }, { isDefault: true }, { createdAt: "other" }, { models: [{ id: "incomplete" }] }]) {
+      await expect(store.update(second.id, { ...input, vendorKey: "two", ...extra })).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    }
     expect((await store.list()).map(entry => entry.vendorKey)).toEqual(["one", "two"]);
     await store.delete(second.id);
     expect((await store.list()).find((entry) => entry.id === first.id)?.isDefault).toBe(true);

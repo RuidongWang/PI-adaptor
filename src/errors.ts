@@ -26,8 +26,9 @@ export const ERROR_NUMBERS = {
   RATE_LIMITED: -32024,
   PAIRING_FAILED: -32025,
   PAIRING_TOKEN_EXPIRED: -32026,
-  CAPABILITY_UNAVAILABLE: -32027,
-  QUEUE_FULL: -32028
+  // -32027…-32031 are reserved by provider discovery.
+  CAPABILITY_UNAVAILABLE: -32032,
+  QUEUE_FULL: -32033
 } as const;
 
 export type ErrorCode = keyof typeof ERROR_NUMBERS;

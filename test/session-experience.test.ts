@@ -1,3 +1,4 @@
+import { inspectTurns } from "./fixtures/turn-inspection.js";
 import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -33,7 +34,7 @@ async function executionFixture(transport: Awaited<ReturnType<typeof scriptedPro
     const { turn } = await call("turn/get", { turnId }) as { turn: TurnRecord };
     expect(turn.settledAt, `${turn.status} ${JSON.stringify(turn.budget)}: ${transport.requests()} requests`).toBeTruthy();
     // A terminal record can be visible while the driver still holds the session.
-    expect(service["executingDrivers"].get(sessionId)).not.toBe(turnId);
+    expect(inspectTurns(service).executingDrivers.get(sessionId)).not.toBe(turnId);
     return turn;
   }, { timeout: 9000 });
   return { ...fixture, binding, call, turn, settled,
@@ -235,7 +236,7 @@ describe("session experience", () => {
       await expect(service.handle("turn/steer", { ...params, text: "different text" }, auth)).rejects.toMatchObject({ code: "IDEMPOTENCY_CONFLICT" });
       await expect(readFile(marker)).rejects.toMatchObject({ code: "ENOENT" });
       expect(transport.requests()).toBe(1);
-      const [approvalId] = service["pendingApprovals"].keys();
+      const [approvalId] = inspectTurns(service).pendingApprovals.keys();
       await service.handle("approval/respond", { approvalId, decision: "allow-once" }, auth);
       await vi.waitFor(() => expect(activity().at(-1)).toEqual({ status: "idle", activeTurnId: null }), { timeout: 8_000 });
       expect(activity().map(event => event.status)).toEqual(["running", "waiting_approval", "running", "idle"]);
