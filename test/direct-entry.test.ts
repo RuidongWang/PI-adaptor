@@ -390,7 +390,8 @@ describe("direct admission, frames, and shared revocation", () => {
   async function preUpgradeLimit() {
     const fixture = await makeDirectFixture({ maxConnections: 1 });
     const first = await connectDirect(fixture);
-    const second = await upgradeError(fixture).then(
+    await initializeDirect(first, 1);
+    const second = await upgradeError(fixture, { token: fixture.device.deviceToken }).then(
       (response) => ({ response }),
       (error: Error) => ({ error })
     );
@@ -398,8 +399,10 @@ describe("direct admission, frames, and shared revocation", () => {
       expect(second.response.status).toBe(429);
       expect(second.response.body).toMatchObject({ code: "RATE_LIMITED", reason: "connection_limit" });
     } else {
-      expect(second.error.message).toMatch(/hang up|reset|closed/i);
+      // Node reports the same reset with different text before and during TLS.
+      expect(second.error).toMatchObject({ code: "ECONNRESET" });
     }
+    expect((await rpc(first, 2, "connection/ping")).result).toMatchObject({ pong: true });
     await closeSocket(first);
   }
 
