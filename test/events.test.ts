@@ -13,9 +13,13 @@ async function openJournal(prefix: string) {
 }
 
 describe("event journal", () => {
-  it("protects immutable journal entries and sequence continuity through append and sync failures", async () => {
-    await checkScenarios(immutableAppend, sequenceExhaustion, suffixRepair, failedDirectorySync);
-  });
+  it("preserves committed sequences and replay boundaries across failures and rotation", async () => {
+    await checkScenarios(
+      immutableAppend, sequenceExhaustion, suffixRepair, failedDirectorySync,
+      unconfirmedTerminals, concurrentAppends, cursorExpiry,
+      epochRecovery
+    );
+  }, 45_000);
 
   async function immutableAppend() {
     const { path, journal } = await openJournal("pi-event-snapshot-");
@@ -80,10 +84,6 @@ describe("event journal", () => {
     expect(rows.map(entry => entry.sequence)).toEqual([1, 2]);
   }
 
-  it("replays ordered retained events and preserves terminal state across rotation and restart", async () => {
-    await checkScenarios(unconfirmedTerminals, concurrentAppends, cursorExpiry);
-  });
-
   async function unconfirmedTerminals() {
     const root = await makeTempDirectory("pi-terminal-");
     const journal = new EventJournal(root, 1, 128, 1);
@@ -101,7 +101,7 @@ describe("event journal", () => {
     expect(restarted.hasTransition("turn.failed", "session", "pending")).toBe(false);
   }
 
-  it("resumes the committed epoch on restart without silently crossing a missing sequence", async () => {
+  async function epochRecovery() {
     const { root, path, journal } = await openJournal("pi-event-resume-");
     await journal.append("host", "one", {});
     const cursor = journal.currentCursor();
@@ -114,7 +114,7 @@ describe("event journal", () => {
     await reopened.load();
     expect(() => reopened.replay("host", undefined, cursor)).toThrow();
     expect(reopened.replay("host", undefined, { ...cursor, sequence: 2 })).toEqual([last]);
-  });
+  }
 
   async function concurrentAppends() {
     const { path, journal } = await openJournal("pi-adaptor-events-race-");

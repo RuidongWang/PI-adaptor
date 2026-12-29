@@ -2,6 +2,7 @@ import { inspectTurns } from "./fixtures/turn-inspection.js";
 import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { checkScenarios } from "./fixtures/scenarios.js";
 import { createFauxCore, fauxAssistantMessage, normalizeContext } from "@earendil-works/pi-ai";
 import { TurnMonitor } from "../src/agent/turn-progress.js";
 import { WorkerAgentDriver } from "../src/agent/worker-driver.js";
@@ -64,7 +65,11 @@ async function fixture(replies: (string | typeof wait | Promise<string | typeof 
 }
 
 describe("persistent mode", () => {
-  it("edits a live persistent goal in the worker and verifies only the new requirements", async () => {
+  it("applies queued and live edits without losing original settings or using superseded work", async () => {
+    await checkScenarios(liveGoalEdit, waitingLimits, staleToolCall, latePlan, lateReview, queuedEdit);
+  }, 84_000);
+
+  async function liveGoalEdit() {
     const f = await fixture([plan, wait, plan, "C", "C D", accepted], WorkerAgentDriver);
     try {
       const turnId = await f.start({ enabled: true, acceptanceCriteria: ["include A"], requiredText: ["A"] });
@@ -86,9 +91,9 @@ describe("persistent mode", () => {
       await expect(f.call("turn/update-persistent", { ...params, context: { idempotencyKey: "late", expectedRevision: 1 } }))
         .rejects.toMatchObject({ code: "CONFLICT" });
     } finally { await f.close(); }
-  }, 15000);
+  }
 
-  it("edits limits without waking a wait, rejects stale revisions and retains the original across resume", async () => {
+  async function waitingLimits() {
     const f = await fixture([plan, wait, plan, "C"]);
     try {
       const turnId = await f.start({ enabled: true }, { maxRequests: 3 });
@@ -111,9 +116,9 @@ describe("persistent mode", () => {
         original: { goal: "Write A and B" } } });
       await expect(edit("fork", 2, { goal: "wrong" })).rejects.toMatchObject({ code: "CONFLICT" });
     } finally { await f.close(); }
-  }, 12000);
+  }
 
-  it("ignores a stale tool call after a user edit instead of waiting on the old task", async () => {
+  async function staleToolCall() {
     let finish!: (reply: typeof wait) => void;
     const response = new Promise<typeof wait>(resolve => { finish = resolve; });
     const f = await fixture([plan, response, "C"]);
@@ -127,9 +132,9 @@ describe("persistent mode", () => {
       expect(turn).toMatchObject({ status: "completed", progress: { requests: 3 },
         persistent: { revision: 1, verification: "checked", evidence: [], failedApproaches: [] } });
     } finally { finish(wait); await f.close(); }
-  }, 12000);
+  }
 
-  it("replans with the new goal when the first plan arrives after an edit", async () => {
+  async function latePlan() {
     let finish!: (reply: string) => void;
     const planning = new Promise<string>(resolve => { finish = resolve; });
     const newPlan = JSON.stringify({ steps: ["write C"], criteria: ["include C"], difficulty: "low" });
@@ -146,9 +151,9 @@ describe("persistent mode", () => {
       expect(JSON.stringify(f.provider.bodies[1])).toContain("Write C");
       expect(JSON.stringify(f.provider.bodies[2])).toContain("include C");
     } finally { finish(plan); await f.close(); }
-  });
+  }
 
-  it("discards a late successful review after an edit to the acceptance criteria", async () => {
+  async function lateReview() {
     let finish!: (reply: string) => void;
     const review = new Promise<string>(resolve => { finish = resolve; });
     const f = await fixture([plan, "A B", review, "C", accepted]);
@@ -163,9 +168,9 @@ describe("persistent mode", () => {
         persistent: { checks: 2, criteria: ["include C"], verification: "reviewed" } });
       expect(JSON.stringify(f.provider.bodies[3])).toContain("include C");
     } finally { finish(accepted); await f.close(); }
-  });
+  }
 
-  it("launches a queued persistent task with the edited text, settings and limits", async () => {
+  async function queuedEdit() {
     const f = await fixture([plan, wait, plan, "C"]);
     try {
       const first = await f.start({ enabled: true });
@@ -183,9 +188,13 @@ describe("persistent mode", () => {
       const messages = f.provider.bodies[3]!.messages as { role: string; content: string }[];
       expect(messages.filter(message => message.role === "user").map(message => message.content)).toContainEqual([{ type: "text", text: "queued C" }]);
     } finally { await f.close(); }
-  });
+  }
 
-  it("automatically plans from the goal and carries reviewed steps into a correction", async () => {
+  it("uses reviewed planning and difficulty only when valid for the executor", async () => {
+    await checkScenarios(reviewedSteps, plannerFallback, malformedReview, adaptiveDifficulty);
+  }, 60_000);
+
+  async function reviewedSteps() {
     const retry = JSON.stringify({ action: "continue", reason: "Add B", completedSteps: ["write A", "not in plan"] });
     const done = JSON.stringify({ action: "completed", reason: "Both present", completedSteps: ["write B"] });
     const f = await fixture([plan, "A", retry, "A B", done]);
@@ -200,9 +209,13 @@ describe("persistent mode", () => {
       const lastReview = f.provider.bodies[4]?.messages as { content: string }[];
       expect(JSON.parse(lastReview.at(-1)!.content)).toMatchObject({ completed: ["write A"], remaining: ["write B"] });
     } finally { await f.close(); }
-  });
+  }
 
-  it("reports an unlimited clock with no inherited request ceiling and still meters work", async () => {
+  it("meters independent finite and unlimited budgets with and without reported usage", async () => {
+    await checkScenarios(unlimitedClock, unlimitedUsage, finiteLimits, missingUsage);
+  }, 60_000);
+
+  async function unlimitedClock() {
     const f = await fixture([plan, { name: "get_time", arguments: "{}" }, "A B", accepted]);
     try {
       const budget = { maxSeconds: 0, maxTokens: 0 };
@@ -219,9 +232,9 @@ describe("persistent mode", () => {
         remainingSeconds: null, remainingTokens: null, remainingRequests: null
       });
     } finally { await f.close(); }
-  });
+  }
 
-  it("meters work past the default request and token ceilings when both are unlimited", async () => {
+  async function unlimitedUsage() {
     const model = createFauxCore({});
     const monitor = new TurnMonitor(persistentBudget({ maxSeconds: 0, maxTokens: 0 }), () => {});
     const metered = monitor.metered(model.streamSimple.bind(model));
@@ -235,9 +248,20 @@ describe("persistent mode", () => {
     expect(reported).toBeGreaterThan(1_000_000);
     expect(monitor.snapshot()).toMatchObject({ requests: 101, tokens: { total: reported } });
     expect(monitor.stopped).toBeUndefined();
-  });
+  }
 
-  it("stops repeated clock polling despite changing timestamps and unlimited budgets", async () => {
+  it("distinguishes real progress from repeated tools failures and oscillating replies", async () => {
+    await checkScenarios(
+      repeatedClock,
+      interleavedPolling,
+      stepCompletion,
+      repeatedFailure,
+      oscillatingAnswers,
+      unsupportedExecutor
+    );
+  }, 90_000);
+
+  async function repeatedClock() {
     const clock = { name: "get_time", arguments: "{}" };
     const f = await fixture([plan, clock, clock, clock, clock, "A B", accepted]);
     try {
@@ -246,9 +270,9 @@ describe("persistent mode", () => {
         persistent: { phase: "blocked", stalled: 3 }, progress: { requests: 5 } });
       expect(f.provider.requests()).toBe(5);
     } finally { await f.close(); }
-  });
+  }
 
-  it("stops interleaved clock and progress updates that only rephrase the next action", async () => {
+  async function interleavedPolling() {
     const clock = { name: "get_time", arguments: "{}" };
     const update = (next: string) => ({ name: "update_progress", arguments: JSON.stringify({ next }) });
     const f = await fixture([plan, clock, update("Write A"), clock, update("Start on A"), "A B", accepted]);
@@ -257,9 +281,9 @@ describe("persistent mode", () => {
       expect(turn).toMatchObject({ settledReason: "persistent_no_progress", persistent: { phase: "blocked", stalled: 3,
         completed: [], remaining: ["write A", "write B"] }, progress: { requests: 5 } });
     } finally { await f.close(); }
-  });
+  }
 
-  it("resets idle tool detection when a step is completed", async () => {
+  async function stepCompletion() {
     const clock = { name: "get_time", arguments: "{}" };
     const step = { name: "update_progress", arguments: JSON.stringify({ completed: "write A" }) };
     const f = await fixture([plan, clock, clock, clock, step, clock, "A B", accepted]);
@@ -267,9 +291,9 @@ describe("persistent mode", () => {
       const turn = await f.until(await f.start({ enabled: true }, { maxSeconds: 0, maxTokens: 0 }));
       expect(turn).toMatchObject({ status: "completed", persistent: { completed: ["write A"], stalled: 0 } });
     } finally { await f.close(); }
-  });
+  }
 
-  it("stops identical failing commands even if their error output changes", async () => {
+  async function repeatedFailure() {
     const command = { name: "bash", arguments: JSON.stringify({ command: "node -e 'console.log(Date.now()); process.exitCode=1'" }) };
     const f = await fixture([plan, command, command, command, command, "A B", accepted]);
     try {
@@ -277,9 +301,9 @@ describe("persistent mode", () => {
       expect(turn).toMatchObject({ settledReason: "persistent_no_progress", persistent: { phase: "blocked", stalled: 3 },
         progress: { requests: 5 } });
     } finally { await f.close(); }
-  });
+  }
 
-  it("honors finite token and request budgets independently of unlimited limits", async () => {
+  async function finiteLimits() {
     const f = await fixture([plan, "A B", plan, "A B"]);
     try {
       const first = await f.until(await f.start({ enabled: true }, { maxSeconds: 0, maxTokens: 34 }));
@@ -289,9 +313,9 @@ describe("persistent mode", () => {
       expect(second).toMatchObject({ settledReason: "budget_requests", persistent: { phase: "budget_exhausted" } });
       expect(f.provider.requests()).toBe(4);
     } finally { await f.close(); }
-  });
+  }
 
-  it("allows missing usage with unlimited tokens and stops with an explicit token cap", async () => {
+  async function missingUsage() {
     const f = await fixture([plan, "A B", accepted, plan], PiAgentDriver, { usage: false });
     try {
       const first = await f.until(await f.start({ enabled: true }, { maxTokens: 0 }));
@@ -302,9 +326,9 @@ describe("persistent mode", () => {
         persistent: { phase: "budget_exhausted" } });
       expect(f.provider.requests()).toBe(4);
     } finally { await f.close(); }
-  });
+  }
 
-  it("falls back to the original goal and user criteria if automatic planning returns plain text", async () => {
+  async function plannerFallback() {
     const f = await fixture(["First write A", "A B", accepted]);
     try {
       const turn = await f.until(await f.start({ enabled: true, textOnly: true, acceptanceCriteria: ["include A"] }));
@@ -312,9 +336,9 @@ describe("persistent mode", () => {
       expect(JSON.parse(messages.at(-1)!.content)).toMatchObject({ goal: "Write A and B", remaining: ["Write A and B"], criteria: ["include A"] });
       expect(turn).toMatchObject({ status: "completed", persistent: { verification: "reviewed" } });
     } finally { await f.close(); }
-  });
+  }
 
-  it("replans and stops oscillating answers even with unlimited time and tokens", async () => {
+  async function oscillatingAnswers() {
     const f = await fixture([plan, "A", "neither", "A again", plan, "no change"]);
     try {
       const id = await f.start({ enabled: true, requiredText: ["A", "B"] }, { maxSeconds: 0, maxTokens: 0, maxRequests: 0 });
@@ -322,9 +346,13 @@ describe("persistent mode", () => {
         persistent: { phase: "blocked", checks: 4, replans: 1, stalled: 3, verification: "unconfirmed" } });
       expect(f.provider.requests()).toBe(6);
     } finally { await f.close(); }
-  });
+  }
 
-  it("plans, rechecks and continues text-only work inside one metered turn", async () => {
+  it("tracks verification evidence through text checks pauses and manual decisions", async () => {
+    await checkScenarios(textReview, exactChecks, failingChecks, manualDecision);
+  }, 54_000);
+
+  async function textReview() {
     const f = await fixture([plan, "A", "A B", JSON.stringify({ action: "continue", reason: "Include evidence" }), "A B evidence", accepted], WorkerAgentDriver);
     try {
       const id = await f.start({ enabled: true, plannerModelId: "planner", reviewModelId: "reviewer", requiredText: ["B"], textOnly: true });
@@ -338,18 +366,18 @@ describe("persistent mode", () => {
       expect(history.items.filter(item => item.role === "user")).toHaveLength(1);
       expect(await f.call("session/attach")).toMatchObject({ snapshot: { lastTurn: turn } });
     } finally { await f.close(); }
-  }, 12000);
+  }
 
-  it("finishes a text-only plan with exact checks and no reviewer or progress tools", async () => {
+  async function exactChecks() {
     const f = await fixture([plan, "A B"]);
     try {
       const turn = await f.until(await f.start({ enabled: true, plannerModelId: "planner", textOnly: true, review: false, requiredText: ["B"] }));
       expect(turn).toMatchObject({ status: "completed", persistent: { checks: 1, remaining: [], verification: "checked" } });
       expect(f.provider.requests()).toBe(2);
     } finally { await f.close(); }
-  });
+  }
 
-  it("retains failing checks across pause and unrelated successes until the same check passes", async () => {
+  async function failingChecks() {
     const check = (file: string) => ({ name: "bash", arguments: JSON.stringify({ command: "node --test " + file }) });
     const f = await fixture([plan, check("verify.cjs"), wait, check("other.cjs"), "A B", check("verify.cjs"), "A B"]);
     try {
@@ -365,9 +393,13 @@ describe("persistent mode", () => {
       expect(turn).toMatchObject({ status: "completed", persistent: { failedChecks: [], checks: 2, continuations: 1 } });
       expect(JSON.stringify(f.provider.bodies[5])).toContain("A build or test command failed");
     } finally { await f.close(); }
-  }, 12000);
+  }
 
-  it("pages large checkpoints within the client receive limit without skipping tasks", async () => {
+  it("recovers and pages checkpoints without duplicating work or accepting repeated resume", async () => {
+    await checkScenarios(pagedCheckpoints, waitingResume, uncertainRestart);
+  }, 39_000);
+
+  async function pagedCheckpoints() {
     const { root, sessionId, service, config, auth } = await hostFixture();
     const turns = new Map<string, TurnRecord>();
     const delivery = new TaskDelivery(config, service.meta, service.tokens, { turns, pendingApprovals: new Map() });
@@ -389,9 +421,9 @@ describe("persistent mode", () => {
       expect(ids).toHaveLength(turns.size);
       expect(new Set(ids)).toEqual(new Set(turns.keys()));
     } finally { await delivery.close(); await service.shutdown(); await rm(root, { recursive: true, force: true }); }
-  });
+  }
 
-  it("saves a waiting checkpoint, pauses and resumes only once with confirmation", async () => {
+  async function waitingResume() {
     const f = await fixture([plan, wait, "A B", accepted]);
     try {
       const id = await f.start({ enabled: true });
@@ -405,9 +437,13 @@ describe("persistent mode", () => {
       expect(resumed).toMatchObject({ status: "completed", persistent: { previousTurnId: id, goal: "Write A and B" }, budget: { maxRequests: 5 } });
       await expect(f.start(resume(id))).rejects.toMatchObject({ code: "CONFLICT" });
     } finally { await f.close(); }
-  }, 12000);
+  }
 
-  it("wakes with steering and charges review against the same budget", async () => {
+  it("wakes only for matching input or deadlines and charges the same budget", async () => {
+    await checkScenarios(steeringWake, timedWake, expiredWait, namedWorkerEvent);
+  }, 48_000);
+
+  async function steeringWake() {
     const f = await fixture([plan, wait, "A B", accepted]);
     try {
       const id = await f.start({ enabled: true }, { maxRequests: 3 });
@@ -417,9 +453,9 @@ describe("persistent mode", () => {
         persistent: { phase: "budget_exhausted", constraints: ["Build finished"] } });
       expect(f.provider.requests()).toBe(3);
     } finally { await f.close(); }
-  }, 12000);
+  }
 
-  it("sleeps on the host until the timer elapses without polling the model", async () => {
+  async function timedWake() {
     const until = new Date(Date.now() + 2000).toISOString();
     const f = await fixture([plan, { name: "sleep_until", arguments: JSON.stringify({ until }) }, "A B", accepted]);
     try {
@@ -433,9 +469,9 @@ describe("persistent mode", () => {
       expect(JSON.stringify(f.provider.bodies[2])).toContain("Timer elapsed");
       expect(f.provider.requests()).toBe(4);
     } finally { await f.close(); }
-  }, 12000);
+  }
 
-  it("cancels a pending wait when its time budget expires", async () => {
+  async function expiredWait() {
     const f = await fixture([plan, wait]);
     try {
       const id = await f.start({ enabled: true }, { maxSeconds: 2, maxRequests: 0, maxTokens: 0 });
@@ -445,9 +481,9 @@ describe("persistent mode", () => {
       expect(turn.persistent?.event).toBeUndefined();
       expect(f.provider.requests()).toBe(2);
     } finally { await f.close(); }
-  }, 12000);
+  }
 
-  it("records progress and waits for a user decision without automatic review", async () => {
+  async function manualDecision() {
     const f = await fixture([plan, { name: "update_progress", arguments: JSON.stringify({ completed: "Wrote A", remaining: ["B"] }) },
       { name: "request_input", arguments: JSON.stringify({ question: "Which B?" }) }, "Which B?"]);
     try {
@@ -456,9 +492,9 @@ describe("persistent mode", () => {
         remaining: ["B"], nextAction: "Which B?", verification: "unconfirmed" } });
       expect(f.provider.requests()).toBe(4);
     } finally { await f.close(); }
-  });
+  }
 
-  it("stops repetitive replies and refuses unsupported native models", async () => {
+  async function unsupportedExecutor() {
     const f = await fixture([plan, "A", "A", "A", plan, "A"]);
     try {
       await expect(f.start({ enabled: true, nativeReasoning: true })).rejects.toMatchObject({ code: "CAPABILITY_UNAVAILABLE" });
@@ -466,9 +502,9 @@ describe("persistent mode", () => {
         settledReason: "persistent_no_progress", persistent: { stalled: 3, replans: 1 } });
       expect(f.provider.requests()).toBe(6);
     } finally { await f.close(); }
-  });
+  }
 
-  it("restores an unconfirmed checkpoint after a host restart without replaying work", async () => {
+  async function uncertainRestart() {
     const f = await fixture([plan, wait, "A B", accepted], PiAgentDriver, { keyed: true });
     try {
       const start = async (persistent: unknown, text: string, apiKey?: string) => {
@@ -487,9 +523,9 @@ describe("persistent mode", () => {
       expect(next).toMatchObject({ status: "completed", persistent: { previousTurnId: id, constraints: ["Rechecked A"] } });
       expect(f.provider.requests()).toBe(4);
     } finally { await f.close(); }
-  }, 12000);
+  }
 
-  it("matches named worker events without adding user instructions", async () => {
+  async function namedWorkerEvent() {
     const f = await fixture([plan, wait, "A B", accepted], WorkerAgentDriver);
     try {
       const turnId = await f.start({ enabled: true });
@@ -503,9 +539,13 @@ describe("persistent mode", () => {
       const history = await f.call("session/history") as { items: { role: string }[] };
       expect(history.items.filter(item => item.role === "user")).toHaveLength(1);
     } finally { await f.close(); }
-  }, 12000);
+  }
 
-  it("keeps pending approvals for budget edits but supersedes them for a new task", async () => {
+  it("grants tool execution only for confirmed current tasks and approved decisions", async () => {
+    await checkScenarios(pendingApproval, unconfirmedEdit, permissionDenial);
+  }, 36_000);
+
+  async function pendingApproval() {
     const f = await fixture([plan, wait, plan, "C", accepted], WorkerAgentDriver, { ask: true });
     try {
       const turnId = await f.start({ enabled: true });
@@ -525,9 +565,9 @@ describe("persistent mode", () => {
       await expect(f.call("approval/respond", { approvalId, decision: "deny" })).resolves.toMatchObject({ alreadyResolved: true });
       expect(await f.until(turnId)).toMatchObject({ status: "completed", persistent: { goal: "Write C" } });
     } finally { await f.close(); }
-  }, 12000);
+  }
 
-  it("does not overwrite an unconfirmed edit or authorize a tool against an ambiguous task", async () => {
+  async function unconfirmedEdit() {
     class LostReply extends PiAgentDriver {
       override start(request: Parameters<PiAgentDriver["start"]>[0]) {
         const handle = super.start(request);
@@ -551,9 +591,9 @@ describe("persistent mode", () => {
       await f.call("turn/interrupt", { turnId, pause: true });
       expect((await f.until(turnId)).persistent?.phase).toBe("paused");
     } finally { await f.close(); }
-  }, 12000);
+  }
 
-  it("stops immediately after permission denial without another model call", async () => {
+  async function permissionDenial() {
     const f = await fixture([plan, wait, wait], PiAgentDriver, { ask: true });
     try {
       const id = await f.start({ enabled: true });
@@ -566,18 +606,18 @@ describe("persistent mode", () => {
       expect(await f.until(id)).toMatchObject({ settledReason: "persistent_needs_input", persistent: { phase: "needs_input" } });
       expect(f.provider.requests()).toBe(2);
     } finally { await f.close(); }
-  }, 12000);
+  }
 
-  it("keeps a malformed review unverified and includes its usage", async () => {
+  async function malformedReview() {
     const f = await fixture([plan, "A B", "All done!"]);
     try {
       const result = await f.until(await f.start({ enabled: true, reviewModelId: "reviewer" }));
       expect(result).toMatchObject({ status: "failed", settledReason: "persistent_review_failed",
         persistent: { phase: "blocked", verification: "unconfirmed" }, progress: { requests: 3, tokens: { total: 51 } } });
     } finally { await f.close(); }
-  });
+  }
 
-  it("applies planner difficulty only to an adaptive executor", async () => {
+  async function adaptiveDifficulty() {
     const f = await fixture([plan, "A B", accepted], PiAgentDriver, { thinking: true });
     try {
       const turn = await f.until(await f.start({ enabled: true, plannerModelId: "planner" }));
@@ -585,9 +625,13 @@ describe("persistent mode", () => {
       expect(f.provider.bodies[1]).toMatchObject({ reasoning_effort: "high" });
       expect(f.provider.bodies[2]?.tools).toBeUndefined();
     } finally { await f.close(); }
-  });
+  }
 
-  it("keeps stateless native history intact through the SDK transport", async () => {
+  it("preserves raw native responses and enforces the provider deadline", async () => {
+    await checkScenarios(statelessHistory, rawResponses);
+  }, 30_000);
+
+  async function statelessHistory() {
     const f = await fixture([plan, "A", "A B"], PiAgentDriver, { native: true, thinking: true });
     try {
       const turn = await f.until(await f.start({ enabled: true, nativeReasoning: true, review: false, requiredText: ["B"] }));
@@ -603,9 +647,9 @@ describe("persistent mode", () => {
         { type: "clock_call" }, { type: "message", phase: "final_answer" }
       ]);
     } finally { await f.close(); }
-  });
+  }
 
-  it("replays every raw Responses item and stops at the provider deadline", () => {
+  function rawResponses() {
     const native = new NativeReasoning();
     const first = { role: "user", content: "start" };
     expect(native.request({ input: [first], reasoning: { effort: "high" } })).toMatchObject({ store: false,
@@ -615,5 +659,5 @@ describe("persistent mode", () => {
     expect(native.request({ input: [first, { role: "assistant", id: "m1" }, first] }).input).toEqual([first, ...output, first]);
     native.observe({ type: "response.incomplete", response: { incomplete_details: { reason: "reasoning_deadline_exceeded" } } });
     expect(native.expired).toBe(true);
-  });
+  }
 });

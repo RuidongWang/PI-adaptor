@@ -13,9 +13,13 @@ import {
 } from "../src/config.js";
 
 describe("host config", () => {
-  it("resolves isolated defaults and owner-only paths in config, env and CLI precedence order", async () => {
-    await checkScenarios(ownerOnlyDirectories, isolatedDefaults, fileAndCLIOverrides, namespacedEnvironment);
-  });
+  it("validates paths provider origins and extensions across configuration sources", async () => {
+    await checkScenarios(
+      ownerOnlyDirectories, isolatedDefaults, fileAndCLIOverrides, namespacedEnvironment,
+      exactProviderOrigins, malformedConfig,
+      extensionDeclarations
+    );
+  }, 45_000);
 
   async function ownerOnlyDirectories() {
     const root = await makeTempDirectory("pi-adaptor-config-");
@@ -109,10 +113,6 @@ describe("host config", () => {
     expect(parseHostConfig([], { PI_AGENT_DIR: "/tmp/shared-agent" }, "/home/tester").agentDir).toBe("/tmp/shared-agent");
   }
 
-  it("rejects malformed config and accepts only exact HTTP provider origins", async () => {
-    await checkScenarios(exactProviderOrigins, malformedConfig);
-  });
-
   function exactProviderOrigins() {
     const config = parseHostConfig([], {}, "/home/tester", {
       allowedHttpProviderOrigins: ["http://MODELS.example:80/", "http://models.example", "http://192.168.1.20:8080"]
@@ -134,6 +134,24 @@ describe("host config", () => {
     await mkdir(join(home, DEFAULT_HOME_DIR_NAME), { recursive: true });
     await writeFile(join(home, DEFAULT_HOME_DIR_NAME, "config.json"), "{ not json", "utf8");
     expect(() => readHostConfigFile(join(home, DEFAULT_HOME_DIR_NAME))).toThrow(/invalid config file/);
+  }
+
+  function extensionDeclarations() {
+    expect.soft(parseHostConfig([], {}, "/tmp").extensions).toEqual({ enabled: false, entries: [] });
+    const config = parseHostConfig([], {}, "/tmp", { extensions: { entries: [{ id: "a", entryPath: "/tmp/a.ts" }] } });
+    expect.soft(config.extensions.entries[0]).toEqual({ id: "a", entryPath: "/tmp/a.ts", name: "a.ts", enabled: true, version: null, compatibility: "unknown" });
+
+    for (const extensions of [null, [], true, { enabled: "true" }, { entries: {} }, { extra: true }]) {
+      expect.soft(() => parseHostConfig([], {}, "/tmp", { extensions }), JSON.stringify(extensions)).toThrow();
+    }
+
+    const valid = { id: "a", entryPath: "/tmp/a.ts" };
+    for (const entries of [
+      [null], [{ ...valid, id: "bad id" }], [{ ...valid, enabled: 1 }], [{ ...valid, compatibility: "reviewed" }],
+      [{ ...valid, name: 1 }], [{ ...valid, version: null }], [valid, { ...valid, entryPath: "/tmp/b.ts" }]
+    ]) {
+      expect.soft(() => parseHostConfig([], {}, "/tmp", { extensions: { entries } }), JSON.stringify(entries)).toThrow();
+    }
   }
 });
 
@@ -285,24 +303,4 @@ describe("direct listener config", () => {
       expect(unit).toContain(`Environment=${name}=`);
     }
   }
-});
-
-describe("extensions", () => {
-  it("defaults extensions off and rejects invalid or duplicate declarations", () => {
-    expect.soft(parseHostConfig([], {}, "/tmp").extensions).toEqual({ enabled: false, entries: [] });
-    const config = parseHostConfig([], {}, "/tmp", { extensions: { entries: [{ id: "a", entryPath: "/tmp/a.ts" }] } });
-    expect.soft(config.extensions.entries[0]).toEqual({ id: "a", entryPath: "/tmp/a.ts", name: "a.ts", enabled: true, version: null, compatibility: "unknown" });
-
-    for (const extensions of [null, [], true, { enabled: "true" }, { entries: {} }, { extra: true }]) {
-      expect.soft(() => parseHostConfig([], {}, "/tmp", { extensions }), JSON.stringify(extensions)).toThrow();
-    }
-
-    const valid = { id: "a", entryPath: "/tmp/a.ts" };
-    for (const entries of [
-      [null], [{ ...valid, id: "bad id" }], [{ ...valid, enabled: 1 }], [{ ...valid, compatibility: "reviewed" }],
-      [{ ...valid, name: 1 }], [{ ...valid, version: null }], [valid, { ...valid, entryPath: "/tmp/b.ts" }]
-    ]) {
-      expect.soft(() => parseHostConfig([], {}, "/tmp", { extensions: { entries } }), JSON.stringify(entries)).toThrow();
-    }
-  });
 });

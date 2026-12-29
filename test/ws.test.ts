@@ -28,7 +28,11 @@ async function loopbackHost(driver: AgentDriver = new DeterministicAgentDriver()
 }
 
 describe("RACP v2 websocket", () => {
-  it("resumes one disconnected approval and retrieves the original result after a second disconnect", async () => {
+  it("bounds subscription replay while preserving pending approval through reconnect", async () => {
+    await checkScenarios(disconnectedApproval, slowSubscriber, toolApproval, extensionReplay);
+  }, 60_000);
+
+  async function disconnectedApproval() {
     let executions = 0;
     let starts = 0;
     function barrier() {
@@ -87,9 +91,9 @@ describe("RACP v2 websocket", () => {
       offline.resolve(); finish.resolve(); socket.terminate();
       await server.close(); await service.shutdown(); await rm(fixture.root, { recursive: true, force: true });
     }
-  });
+  }
 
-  it("bounds replay and live delivery and isolates a non-acking subscriber", async () => {
+  async function slowSubscriber() {
     const fixture = await hostFixture();
     const { service, sessionId } = fixture;
     const server = await startWebSocketServer(service, 0);
@@ -117,9 +121,13 @@ describe("RACP v2 websocket", () => {
       expect((await rpc(slow, 21, "events/subscribe", { ...scope, after: last })).result.replayComplete).toBe(true);
       expect((await rpc(fast, 22, "connection/ping")).result.ok).toBe(true);
     } finally { slow.terminate(); fast.terminate(); await server.close(); await service.shutdown(); await rm(fixture.root, { recursive: true, force: true }); }
-  });
+  }
 
-  it("pairs, authenticates, registers a project, and streams a turn", async () => {
+  it("authenticates project provider and streaming requests until self revocation", async () => {
+    await checkScenarios(authenticatedStream, revokeCurrentSocket, repeatedRevocation, discoveryResponses);
+  }, 45_000);
+
+  async function authenticatedStream() {
     const { root, service, url } = await loopbackHost();
     const project = join(root, "project");
     await mkdir(project, { recursive: true });
@@ -283,9 +291,9 @@ describe("RACP v2 websocket", () => {
       },
       { timeout: 2_000 }
     );
-  });
+  }
 
-  it("blocks an ask-mode tool call until approval/respond", async () => {
+  async function toolApproval() {
     class ApprovalDriver implements AgentDriver {
       readonly appendsPrompt = false;
       start(request: AgentTurnRequest): AgentTurnHandle {
@@ -343,11 +351,7 @@ describe("RACP v2 websocket", () => {
     expect(events.some((frame) => frame.params.event.kind === "turn.completed")).toBe(true);
     expect(turn.result.turn.id).toBeTruthy();
     socket.close();
-  });
-
-  it("closes only a newly self-revoked socket and leaves repeated revocation idempotent", async () => {
-    await checkScenarios(revokeCurrentSocket, repeatedRevocation);
-  });
+  }
 
   async function revokeCurrentSocket() {
     const { config, service, url } = await loopbackHost();
@@ -406,7 +410,7 @@ describe("RACP v2 websocket", () => {
     owner.close();
   }
 
-  it("carries provider discovery success and stable errors over authenticated RACP", async () => {
+  async function discoveryResponses() {
     const requests: ProviderDiscoveryRequest[] = [];
     let statusCode = 200;
     const testOnly: ProviderDiscoveryTestOnly = {
@@ -476,11 +480,9 @@ describe("RACP v2 websocket", () => {
     expect(requests).toHaveLength(countBefore);
     rejected.close();
     socket.close();
-  });
-});
+  }
 
-describe("extension integration", () => {
-  it("preserves 2.0.0 chat event cursors, ACK and reconnect replay without client capabilities", async () => {
+  async function extensionReplay() {
     const protocolVersion = "2.0.0";
     const fixture = await hostFixture(new SnapshotDriver(), { enabled: true });
     const server = await startWebSocketServer(fixture.service, 0);
@@ -521,5 +523,5 @@ describe("extension integration", () => {
       await fixture.service.shutdown();
       await rm(fixture.root, { recursive: true, force: true });
     }
-  });
+  }
 });

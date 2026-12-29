@@ -212,57 +212,15 @@ describe("event journal retention", () => {
   }
 });
 
-describe("write idempotency", () => {
-  it("replays committed writes after event failure and rejects changed requests", async () => {
-    await checkScenarios(creationRecovery, repeatedKeys);
-  });
-
-  async function creationRecovery() {
-    const { service, auth, config } = await setup(new ControlledDriver());
-    const params = { title: "committed session", context: { idempotencyKey: "create-commit-test" } };
-    vi.spyOn(service.journal, "append").mockRejectedValueOnce(new Error("journal unavailable"));
-
-    await expect(service.handle("session/create", params, auth)).rejects.toThrow("journal unavailable");
-    const committed = (await service.meta.listSessions()).find(session => session.title === params.title);
-    expect(committed).toBeDefined();
-    await service.shutdown();
-    const restarted = makeService(config, new ControlledDriver());
-    await restarted.init();
-    await expect(restarted.handle("session/create", params, auth))
-      .resolves.toMatchObject({ session: { id: committed!.id } });
-    const sessions = await restarted.meta.listSessions();
-    expect(sessions.filter((session) => session.title === params.title)).toHaveLength(1);
-    expect(restarted.journal.replay("host", undefined, { epoch: restarted.journal.epoch, sequence: 0 })
-      .filter(event => event.kind === "session.created" && event.sessionId === committed!.id)).toHaveLength(1);
-  }
-
-  async function repeatedKeys() {
-    const { service, auth, sessionId } = await setup(new DeterministicAgentDriver());
-    const first = (await service.handle(
-      "turn/start",
-      { sessionId, input: { text: "hi" }, context: { requestId: "r1", idempotencyKey: "k1" } },
-      auth
-    )) as { turn: { id: string } };
-    const replay = (await service.handle(
-      "turn/start",
-      { sessionId, input: { text: "hi" }, context: { requestId: "r2", idempotencyKey: "k1" } },
-      auth
-    )) as { turn: { id: string } };
-    expect(replay.turn.id).toBe(first.turn.id);
-    await expect(
-      service.handle(
-        "turn/start",
-        { sessionId, input: { text: "different" }, context: { requestId: "r3", idempotencyKey: "k1" } },
-        auth
-      )
-    ).rejects.toMatchObject({ code: "IDEMPOTENCY_CONFLICT" });
-  }
-});
-
 describe("session single-writer admission", () => {
-  it("recovers committed terminal outboxes without duplicating events or dropping visible turns", async () => {
-    await checkScenarios(...variants([false, true], terminalOutbox), terminalStorageRetry);
-  });
+  it("validates durable admission before execution and reconciles terminal state", async () => {
+    await checkScenarios(
+      ...variants([false, true], terminalOutbox), terminalStorageRetry,
+      modelThinkingLevels, invalidPermissionMode,
+      terminalEviction,
+      completeUpload, failedReservation
+    );
+  }, 60_000);
 
   async function terminalOutbox(appended: boolean) {
     const { service, config, auth, sessionId } = await setup(new ControlledDriver());
@@ -303,14 +261,17 @@ describe("session single-writer admission", () => {
     await expect(restarted.handle("turn/get", { turnId: turn.id }, auth)).resolves.toMatchObject({ turn: { status: "failed" } });
   }
 
-  it("retries deletion by key without unlinking children, replacements or ambiguous native files", async () => {
+  it("reconciles registrations and deletes only verified native session identities", async () => {
     await checkScenarios(
       ...variants([false, true], resumeDeletion),
       runningChild,
       replacementFile,
-      movedAndDuplicateFiles
+      movedAndDuplicateFiles,
+      unfinishedBranch, ...variants([true, false], reuseUnboundFile), legacySessionDirectory,
+      projectDeletionRace, repairedHeader, confirmedDisappearance,
+      directoryAccess
     );
-  });
+  }, 60_000);
 
   async function resumeDeletion(restart: boolean) {
     const { service, config, auth, sessionId } = await setup(new ControlledDriver());
@@ -391,14 +352,6 @@ describe("session single-writer admission", () => {
     await expect(readFile(original)).rejects.toMatchObject({ code: "ENOENT" });
   }
 
-  it("reconciles unbound native files and branches across restart and legacy locations", async () => {
-    await checkScenarios(
-      unfinishedBranch,
-      ...variants([true, false], reuseUnboundFile),
-      legacySessionDirectory
-    );
-  });
-
   async function unfinishedBranch() {
     const { service, config, auth, sessionId } = await setup(new ControlledDriver());
     const original = await service.catalog.createFile(config.home, config.sessionRoots[0]!, sessionId);
@@ -457,10 +410,6 @@ describe("session single-writer admission", () => {
       await expect(restarted.handle("session/attach", { sessionId: result.session.id }, auth)).resolves.toMatchObject({ session: { parentSession: file } });
     }
   }
-
-  it("serializes deletion and tombstones only confirmed missing or superseded identities", async () => {
-    await checkScenarios(projectDeletionRace, repairedHeader, confirmedDisappearance);
-  });
 
   async function projectDeletionRace() {
     const { service, auth, sessionId } = await setup(new ControlledDriver());
@@ -550,10 +499,6 @@ describe("session single-writer admission", () => {
     await expect(service.handle("session/list", {}, auth)).resolves.toMatchObject({ sessions: [{ id: sessionId, nativePath: moved }] });
   });
 
-  it("validates session modes and clears unsupported thinking before execution", async () => {
-    await checkScenarios(modelThinkingLevels, invalidPermissionMode);
-  });
-
   async function modelThinkingLevels() {
     const driver = new ControlledDriver();
     const { service, auth, sessionId } = await setup(driver);
@@ -586,7 +531,7 @@ describe("session single-writer admission", () => {
     expect(start).not.toHaveBeenCalled();
   }
 
-  it("evicts the same terminal turn from memory and disk", async () => {
+  async function terminalEviction() {
     const { config, service, auth, sessionId } = await setup(new ControlledDriver());
     await service.shutdown();
     const store = new TurnStore(config.dataDir);
@@ -603,9 +548,9 @@ describe("session single-writer admission", () => {
     const disk = await restarted["turnStore"].all();
     expect(disk).toHaveLength(1000);
     expect(disk.map(record => record.id)).not.toContain("0");
-  });
+  }
 
-  it("registers only directories that still exist and are accessible", async () => {
+  async function directoryAccess() {
     const { root, service, auth } = await setup(new ControlledDriver());
     await mkdir(join(root, ".ssh"));
     await symlink(join(root, ".ssh"), join(root, "alias"));
@@ -625,11 +570,7 @@ describe("session single-writer admission", () => {
     await expect(service.handle("project/register", { path: join(root, "project") + "/." }, auth))
       .resolves.toMatchObject({ project: { path: join(root, "project") } });
     expect(await service.meta.listProjects()).toHaveLength(1);
-  });
-
-  it("starts only durably reserved turns with verified uploads and releases failed reservations", async () => {
-    await checkScenarios(completeUpload, failedReservation);
-  });
+  }
 
   async function completeUpload() {
     const driver = new ControlledDriver();
@@ -664,10 +605,15 @@ describe("session single-writer admission", () => {
   }
 });
 
-describe("turn terminal notifications", () => {
-  it("completes missing terminal events once before admitting the next turn", async () => {
-    await checkScenarios(driverFailure, queuedCompletion);
-  });
+describe("turn interruption and restart", () => {
+  it("reconciles interruption and restart without duplicate terminal events", async () => {
+    await checkScenarios(
+      driverFailure, queuedCompletion,
+      concurrentInterrupts, repeatedInterrupt, cancelQueuedWork, completedTurn,
+      cleanShutdownCursor,
+      uncertainTurn
+    );
+  }, 60_000);
 
   async function driverFailure() {
     class WaitOnlyDriver implements AgentDriver {
@@ -747,12 +693,6 @@ describe("turn terminal notifications", () => {
     expect(attached.snapshot.activeTurn?.id).toBe(queued.turn.id);
     expect(attached.snapshot.queuedTurns).toEqual([]);
   }
-});
-
-describe("turn terminal idempotency", () => {
-  it("preserves terminal state and cancels queued work when interrupts are repeated", async () => {
-    await checkScenarios(concurrentInterrupts, repeatedInterrupt, cancelQueuedWork, completedTurn);
-  });
 
   async function concurrentInterrupts() {
     const driver = new ControlledDriver();
@@ -823,10 +763,8 @@ describe("turn terminal idempotency", () => {
     };
     expect(result.turn.status).toBe("completed");
   }
-});
 
-describe("restart reconciliation", () => {
-  it("reuses only the verified clean-shutdown cursor and consumes it before serving", async () => {
+  async function cleanShutdownCursor() {
     const { config, service } = await setup(new ControlledDriver());
     const cursor = service.journal.currentCursor();
     await service.shutdown();
@@ -838,9 +776,9 @@ describe("restart reconciliation", () => {
     await crashed.init();
     expect(crashed.journal.epoch).not.toBe(cursor.epoch);
     expect(() => crashed.journal.replay("host", undefined, cursor)).toThrowError(expect.objectContaining({ code: "CURSOR_EXPIRED" }));
-  });
+  }
 
-  it("marks a turn that was running at exit as uncertain", async () => {
+  async function uncertainTurn() {
     const { config, service, auth, sessionId } = await setup(new ControlledDriver());
     const started = (await service.handle(
       "turn/start",
@@ -862,7 +800,7 @@ describe("restart reconciliation", () => {
     expect(fetched.turn.settledReason).toBe("agent_restarted_unconfirmed");
     const events = restarted.journal.replay("session", sessionId, { epoch: restarted.journal.epoch, sequence: 0 });
     expect(events.some(event => event.turnId === started.turn.id && event.kind === "turn.completed")).toBe(false);
-  });
+  }
 });
 
 describe("media gc wiring", () => {
@@ -942,10 +880,13 @@ describe("skill versioning", () => {
   });
 });
 
-describe("idempotency scoping and expiration", () => {
-  it("scopes and expires idempotency records without persisting token secrets", async () => {
-    await checkScenarios(deviceScope, expiredRetry, deviceTokenRedaction, pairingTokenRedaction);
-  });
+describe("write idempotency", () => {
+  it("recovers committed writes only for unexpired device scoped keys", async () => {
+    await checkScenarios(
+      creationRecovery, repeatedKeys,
+      deviceScope, expiredRetry, deviceTokenRedaction, pairingTokenRedaction
+    );
+  }, 30_000);
 
   async function deviceScope() {
     const { service, auth, sessionId } = await setup(new DeterministicAgentDriver());
@@ -1044,12 +985,53 @@ describe("idempotency scoping and expiration", () => {
     expect(fileContent).not.toContain(first.token);
     expect(fileContent).not.toContain("ppt2.");
   }
+
+  async function creationRecovery() {
+    const { service, auth, config } = await setup(new ControlledDriver());
+    const params = { title: "committed session", context: { idempotencyKey: "create-commit-test" } };
+    vi.spyOn(service.journal, "append").mockRejectedValueOnce(new Error("journal unavailable"));
+
+    await expect(service.handle("session/create", params, auth)).rejects.toThrow("journal unavailable");
+    const committed = (await service.meta.listSessions()).find(session => session.title === params.title);
+    expect(committed).toBeDefined();
+    await service.shutdown();
+    const restarted = makeService(config, new ControlledDriver());
+    await restarted.init();
+    await expect(restarted.handle("session/create", params, auth))
+      .resolves.toMatchObject({ session: { id: committed!.id } });
+    const sessions = await restarted.meta.listSessions();
+    expect(sessions.filter((session) => session.title === params.title)).toHaveLength(1);
+    expect(restarted.journal.replay("host", undefined, { epoch: restarted.journal.epoch, sequence: 0 })
+      .filter(event => event.kind === "session.created" && event.sessionId === committed!.id)).toHaveLength(1);
+  }
+
+  async function repeatedKeys() {
+    const { service, auth, sessionId } = await setup(new DeterministicAgentDriver());
+    const first = (await service.handle(
+      "turn/start",
+      { sessionId, input: { text: "hi" }, context: { requestId: "r1", idempotencyKey: "k1" } },
+      auth
+    )) as { turn: { id: string } };
+    const replay = (await service.handle(
+      "turn/start",
+      { sessionId, input: { text: "hi" }, context: { requestId: "r2", idempotencyKey: "k1" } },
+      auth
+    )) as { turn: { id: string } };
+    expect(replay.turn.id).toBe(first.turn.id);
+    await expect(
+      service.handle(
+        "turn/start",
+        { sessionId, input: { text: "different" }, context: { requestId: "r3", idempotencyKey: "k1" } },
+        auth
+      )
+    ).rejects.toMatchObject({ code: "IDEMPOTENCY_CONFLICT" });
+  }
 });
 
-describe("queued turn independent cancellation", () => {
-  it("enforces busy admission and cancels only the selected queued or promoted turn", async () => {
-    await checkScenarios(promotedCancellation, queuedCancellation);
-  });
+describe("queued turn cancellation", () => {
+  it("cancels only the selected turn and retires its queued snapshot", async () => {
+    await checkScenarios(promotedCancellation, queuedCancellation, queuedSnapshot);
+  }, 30_000);
 
   async function promotedCancellation() {
     const driver = new ControlledDriver();
@@ -1119,6 +1101,54 @@ describe("queued turn independent cancellation", () => {
       turn: { status: string };
     };
     expect(fetchedQ2.turn.status).toBe("queued");
+  }
+
+  async function queuedSnapshot() {
+    const driver = new ControlledDriver();
+    const { service, auth, sessionId, config, providerBinding } = await setup(driver, { provider: "api_key" });
+    await service.handle(
+      "turn/start",
+      { sessionId, apiKey: TEST_TRANSIENT_KEY, providerBinding, input: { text: "first" } },
+      auth
+    );
+    const attachmentId = await uploadPng(service, auth, sessionId);
+    const queued = (await service.handle(
+      "turn/start",
+      {
+        sessionId,
+        admission: "queue",
+        apiKey: TEST_TRANSIENT_KEY,
+        providerBinding,
+        input: { text: "queue-one", attachments: [attachmentId] }
+      },
+      auth
+    )) as { turn: { id: string; status: string; text?: string; attachmentCount?: number } };
+    expect(queued.turn.status).toBe("queued");
+    // D2: the prompt text never rides on the turn/start response.
+    expect(queued.turn.text).toBeUndefined();
+    expect(queued.turn.attachmentCount).toBeUndefined();
+
+    const attached = (await service.handle("session/attach", { sessionId }, auth)) as {
+      snapshot: { queuedTurns: Array<Record<string, unknown>> };
+    };
+    expect(attached.snapshot.queuedTurns).toHaveLength(1);
+    expect(attached.snapshot.queuedTurns[0]).toMatchObject({
+      id: queued.turn.id,
+      status: "queued",
+      text: "queue-one",
+      attachmentCount: 1
+    });
+    // The transient key lives in memory only.
+    const persisted = await persistedText(config.dataDir);
+    expect(persisted).not.toContain(TEST_TRANSIENT_KEY);
+    expect(persisted).not.toContain("queue-one");
+
+    await service.handle("turn/cancel", { turnId: queued.turn.id }, auth);
+    const after = (await service.handle("session/attach", { sessionId }, auth)) as {
+      snapshot: { queuedTurns: unknown[] };
+    };
+    expect(after.snapshot.queuedTurns).toEqual([]);
+    expect(await persistedText(config.dataDir)).not.toContain(TEST_TRANSIENT_KEY);
   }
 });
 
@@ -1200,7 +1230,16 @@ describe("approval revision enforcement", () => {
 });
 
 describe("session history pagination", () => {
-  it("restores a bounded snapshot while keeping the full queued instruction for execution", async () => {
+  it("keeps bounded history consistent with native revisions and writability", async () => {
+    await checkScenarios(
+      queuedInstruction,
+      concurrentRevisions, nativeRename, concurrentConfiguration,
+      damagedHistory, reopenAfterRepair,
+      boundedToolResults, nativeAssistantLookup, largeHistoryItem, exactCursorBoundary
+    );
+  }, 60_000);
+
+  async function queuedInstruction() {
     const driver = new ControlledDriver();
     const { service, auth, sessionId } = await setup(driver);
     const first = await service.handle("turn/start", { sessionId, input: { text: "first" } }, auth) as {
@@ -1225,11 +1264,7 @@ describe("session history pagination", () => {
     });
     driver.finishWithoutTerminalEvent(first.turn.id);
     await vi.waitFor(() => expect(driver.requestFor(queued.turn.id)?.text).toBe(queuedText));
-  });
-
-  it("preserves host state and monotonic revisions through native refresh and concurrent edits", async () => {
-    await checkScenarios(concurrentRevisions, nativeRename, concurrentConfiguration);
-  });
+  }
 
   async function concurrentRevisions() {
     const { service, auth, sessionId } = await setup(new ControlledDriver());
@@ -1276,10 +1311,6 @@ describe("session history pagination", () => {
     await expect(service.handle("session/get", { sessionId }, auth))
       .resolves.toMatchObject({ session: { permissionMode: "auto", revision: 2 } });
   }
-
-  it("preserves damaged session files and rechecks writability before reopening", async () => {
-    await checkScenarios(damagedHistory, reopenAfterRepair);
-  });
 
   async function damagedHistory() {
     const { service, auth, sessionId, config } = await setup(new ControlledDriver());
@@ -1347,10 +1378,6 @@ describe("session history pagination", () => {
     expect(read).toHaveBeenCalledTimes(2);
     read.mockRestore();
   }
-
-  it("keeps bounded live projections linked to complete paginated UTF-8 history", async () => {
-    await checkScenarios(boundedToolResults, nativeAssistantLookup, largeHistoryItem, exactCursorBoundary);
-  });
 
   async function boundedToolResults() {
     const driver = new ControlledDriver();
@@ -1546,9 +1573,13 @@ describe("session history pagination", () => {
 });
 
 describe("transient provider keys", () => {
-  it("validates credential bindings and transient keys before immediate or queued execution", async () => {
-    await checkScenarios(staleBinding, queuedProviderChange, invalidTransientKey);
-  });
+  it("binds transient credentials to execution without persisting key material", async () => {
+    await checkScenarios(
+      staleBinding, queuedProviderChange, invalidTransientKey,
+      transientKeyDelivery, unneededKey, digestRedaction,
+      legacySecretMigration
+    );
+  }, 45_000);
 
   async function staleBinding() {
     const driver = new ControlledDriver();
@@ -1630,10 +1661,6 @@ describe("transient provider keys", () => {
     expect(events.filter((event) => event.kind === "turn.started")).toHaveLength(0);
   }
 
-  it("delivers only required transient keys and persists neither keys nor key-derived digests", async () => {
-    await checkScenarios(transientKeyDelivery, unneededKey, digestRedaction);
-  });
-
   async function transientKeyDelivery() {
     const driver = new ControlledDriver();
     const { service, auth, sessionId, config, providerBinding } = await setup(driver, { provider: "api_key" });
@@ -1695,60 +1722,8 @@ describe("transient provider keys", () => {
     }
     expect(await persistedText(config.dataDir)).not.toContain(firstKey);
   }
-});
 
-describe("queued turn snapshot", () => {
-  it("returns queued text and attachment count in the snapshot only, and drops them on cancel", async () => {
-    const driver = new ControlledDriver();
-    const { service, auth, sessionId, config, providerBinding } = await setup(driver, { provider: "api_key" });
-    await service.handle(
-      "turn/start",
-      { sessionId, apiKey: TEST_TRANSIENT_KEY, providerBinding, input: { text: "first" } },
-      auth
-    );
-    const attachmentId = await uploadPng(service, auth, sessionId);
-    const queued = (await service.handle(
-      "turn/start",
-      {
-        sessionId,
-        admission: "queue",
-        apiKey: TEST_TRANSIENT_KEY,
-        providerBinding,
-        input: { text: "queue-one", attachments: [attachmentId] }
-      },
-      auth
-    )) as { turn: { id: string; status: string; text?: string; attachmentCount?: number } };
-    expect(queued.turn.status).toBe("queued");
-    // D2: the prompt text never rides on the turn/start response.
-    expect(queued.turn.text).toBeUndefined();
-    expect(queued.turn.attachmentCount).toBeUndefined();
-
-    const attached = (await service.handle("session/attach", { sessionId }, auth)) as {
-      snapshot: { queuedTurns: Array<Record<string, unknown>> };
-    };
-    expect(attached.snapshot.queuedTurns).toHaveLength(1);
-    expect(attached.snapshot.queuedTurns[0]).toMatchObject({
-      id: queued.turn.id,
-      status: "queued",
-      text: "queue-one",
-      attachmentCount: 1
-    });
-    // The transient key lives in memory only.
-    const persisted = await persistedText(config.dataDir);
-    expect(persisted).not.toContain(TEST_TRANSIENT_KEY);
-    expect(persisted).not.toContain("queue-one");
-
-    await service.handle("turn/cancel", { turnId: queued.turn.id }, auth);
-    const after = (await service.handle("session/attach", { sessionId }, auth)) as {
-      snapshot: { queuedTurns: unknown[] };
-    };
-    expect(after.snapshot.queuedTurns).toEqual([]);
-    expect(await persistedText(config.dataDir)).not.toContain(TEST_TRANSIENT_KEY);
-  });
-});
-
-describe("provider secret migration", () => {
-  it("removes legacy secret files on init, reports only a count, and is idempotent", async () => {
+  async function legacySecretMigration() {
     const { config } = await setup(new DeterministicAgentDriver());
     const secretsDir = join(config.dataDir, "providers", "secrets");
     await mkdir(secretsDir, { recursive: true });
@@ -1761,5 +1736,5 @@ describe("provider secret migration", () => {
 
     const second = makeService(config, new DeterministicAgentDriver());
     expect(await second.init()).toEqual({ removedLegacySecrets: 0 });
-  });
+  }
 });

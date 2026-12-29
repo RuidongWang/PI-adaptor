@@ -23,7 +23,7 @@ export class HostState {
 
   constructor(dataDir: string) { this.directory = join(dataDir, "meta"); }
 
-  open(collection: "turns" | "idempotency", migrate: (db: DatabaseSync, legacy: unknown) => void): DatabaseSync {
+  open(collection: "turns" | "idempotency" | "workspace", migrate: (db: DatabaseSync, legacy: unknown) => void): DatabaseSync {
     if (this.connection) return this.connection;
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     const path = join(this.directory, "host-state.sqlite");
@@ -44,7 +44,7 @@ export class HostState {
       transaction(db, () => {
         if (db.prepare("SELECT 1 FROM migrated WHERE collection=?").get(collection)) return;
         let legacy: unknown;
-        try { legacy = JSON.parse(readFileSync(join(this.directory, `${collection}.json`), "utf8")); }
+        try { if (collection !== "workspace") legacy = JSON.parse(readFileSync(join(this.directory, `${collection}.json`), "utf8")); }
         catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
         if (legacy !== undefined && (legacy as { version?: number } | null)?.version !== 1) {
           throw new HostError("INTERNAL", `unsupported ${collection} store`);

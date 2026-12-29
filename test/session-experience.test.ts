@@ -2,6 +2,7 @@ import { inspectTurns } from "./fixtures/turn-inspection.js";
 import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { checkScenarios } from "./fixtures/scenarios.js";
 import { WorkerAgentDriver } from "../src/agent/worker-driver.js";
 import { PiAgentDriver, type AgentDriver } from "../src/agent/driver.js";
 import type { TurnRecord } from "../src/server/turn-store.js";
@@ -43,7 +44,11 @@ async function executionFixture(transport: Awaited<ReturnType<typeof scriptedPro
 }
 
 describe("session experience", () => {
-  it("settles recovered model retries once and restores usage without exposing errors", async () => {
+  it("settles usage and limits through model retry tool execution and approval", async () => {
+    await checkScenarios(recoveredUsage, requestAndTokenLimits, missingAccounting, expiredApproval);
+  }, 60_000);
+
+  async function recoveredUsage() {
     const transport = await scriptedProvider(null, { retryFirst: true, usage: true });
     const fixture = await executionFixture(transport);
     try {
@@ -62,9 +67,9 @@ describe("session experience", () => {
       expect(JSON.stringify(fixture.events())).not.toContain("private-upstream-message");
       expect(await fixture.call("session/attach")).toMatchObject({ snapshot: { activeTurn: null, lastTurn: turn } });
     } finally { await fixture.close(); }
-  });
+  }
 
-  it("enforces request and token limits and carries tool duration through native history", async () => {
+  async function requestAndTokenLimits() {
     const transport = await scriptedProvider({ name: "read", arguments: '{"path":"test.txt"}' }, { usage: true });
     const fixture = await executionFixture(transport);
     try {
@@ -88,9 +93,9 @@ describe("session experience", () => {
       expect(fixture.events().filter(event => event.kind === "tool.completed" && event.turnId === third.id)
         .every(event => event.payload.durationMs === undefined)).toBe(true);
     } finally { await fixture.close(); }
-  });
+  }
 
-  it("stops before a tool when token accounting is unavailable", async () => {
+  async function missingAccounting() {
     const transport = await scriptedProvider({ name: "write", arguments: '{"path":"missing-usage","content":"test"}' });
     const fixture = await executionFixture(transport, WorkerAgentDriver);
     try {
@@ -100,9 +105,9 @@ describe("session experience", () => {
       expect(transport.requests()).toBe(1);
       await expect(readFile(join(fixture.root, "project", "missing-usage"))).rejects.toMatchObject({ code: "ENOENT" });
     } finally { await fixture.close(); }
-  });
+  }
 
-  it("expires a turn during approval without running the tool or stalling the queue", async () => {
+  async function expiredApproval() {
     const transport = await scriptedProvider({ name: "write", arguments: '{"path":"marker","content":"unsafe"}' });
     const fixture = await executionFixture(transport, WorkerAgentDriver);
     try {
@@ -117,9 +122,13 @@ describe("session experience", () => {
       await expect(readFile(join(fixture.root, "project", "marker"))).rejects.toMatchObject({ code: "ENOENT" });
       expect(await fixture.call("session/attach")).toMatchObject({ snapshot: { pendingApprovals: [] } });
     } finally { await fixture.close(); }
-  });
+  }
 
-  it("compacts an idle session once and branches from a verified live message", async () => {
+  it("keeps project files branches and catalog pages scoped to verified sessions", async () => {
+    await checkScenarios(compactAndBranch, verifiedPreviews, stableCatalog);
+  }, 45_000);
+
+  async function compactAndBranch() {
     const fixture = await executionFixture(await scriptedProvider(null, { usage: true }));
     try {
       await fixture.settled(await fixture.turn());
@@ -150,9 +159,9 @@ describe("session experience", () => {
       const history = await fixture.call("session/history", { sessionId: child.session.id }) as { items: { role: string; text: string }[] };
       expect(history.items.filter(item => item.role !== "system").map(item => item.text)).toEqual(["hello", "done"]);
     } finally { await fixture.close(); }
-  });
+  }
 
-  it("limits file references and UTF-8 previews to regular registered project files", async () => {
+  async function verifiedPreviews() {
     const { service, auth, sessionId, root } = await hostFixture();
     const preview = (path: string) => service.handle("project/preview", { sessionId, path }, auth);
     try {
@@ -170,8 +179,8 @@ describe("session experience", () => {
       }
       await expect(service.handle("project/files", { sessionId, query: "" }, null)).rejects.toMatchObject({ code: "UNAUTHORIZED" });
     } finally { await service.shutdown(); await rm(root, { recursive: true, force: true }); }
-  });
-  it("pages one stable catalog without rescanning or mixing devices", async () => {
+  }
+  async function stableCatalog() {
     const { service, auth, root, sessionId } = await hostFixture();
     try {
       const original = (await service.meta.getSession(sessionId))!;
@@ -206,9 +215,13 @@ describe("session experience", () => {
       await service.shutdown();
       await rm(root, { recursive: true, force: true });
     }
-  });
+  }
 
-  it("delivers one steering message in the same Pi worker turn and publishes list activity without bypassing approval", async () => {
+  it("isolates steering and draft rewriting from unauthorized tools and session writes", async () => {
+    await checkScenarios(steeringDelivery, draftRewrite);
+  }, 35_000);
+
+  async function steeringDelivery() {
     const fixture = await hostFixture({ appendsPrompt: true, supportsSteering: true,
       start: request => new WorkerAgentDriver(join(request.cwd, "..", "agent")).start(request) });
     const { service, auth, sessionId, projectId, root } = fixture;
@@ -254,9 +267,9 @@ describe("session experience", () => {
       await transport.close();
       await rm(root, { recursive: true, force: true });
     }
-  }, 20_000);
+  }
 
-  it("uses the current bound model to rewrite a draft with no tools and no session writes", async () => {
+  async function draftRewrite() {
     const fixture = await hostFixture();
     const { service, auth, sessionId, root } = fixture;
     const transport = await scriptedProvider(null);
@@ -282,5 +295,5 @@ describe("session experience", () => {
       await transport.close();
       await rm(root, { recursive: true, force: true });
     }
-  });
+  }
 });

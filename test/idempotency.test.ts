@@ -6,9 +6,13 @@ import { checkScenarios, variants } from "./fixtures/scenarios.js";
 import { TurnStore } from "../src/server/turn-store.js";
 import { IdempotencyStore, requestDigest } from "../src/server/idempotency.js";
 
-it("retains recent results and rejects expired pending and completed keys after restart", async () => {
-  await checkScenarios(recentResults, ...variants(["done", "pending"], expiredKey));
-});
+it("isolates in-flight retries and restores only valid committed admissions", async () => {
+  await checkScenarios(
+    recentResults, ...variants(["done", "pending"], expiredKey),
+    unrelatedRetry,
+    committedRecovery
+  );
+}, 45_000);
 
 async function recentResults() {
   const root = await mkdtemp(join(tmpdir(), "pi-retry-window-"));
@@ -44,7 +48,7 @@ async function expiredKey(expiredState: string) {
   } finally { first.close(); restarted.close(); await rm(root, { recursive: true, force: true }); }
 }
 
-it("lets an unrelated request finish while a slow request and its retry wait", async () => {
+async function unrelatedRetry() {
   const root = await mkdtemp(join(tmpdir(), "pi-adaptor-idempotency-"));
   const store = new IdempotencyStore(root);
   let complete!: (result: { completed: boolean }) => void;
@@ -65,9 +69,9 @@ it("lets an unrelated request finish while a slow request and its retry wait", a
   }
   expect(await retry).toEqual({ completed: true });
   expect(slow).toHaveBeenCalledTimes(1);
-});
+}
 
-it("recovers admitted starts and edits if the process dies before final receipt publication", async () => {
+async function committedRecovery() {
   const root = await mkdtemp(join(tmpdir(), "pi-turn-crash-"));
   const turns = new TurnStore(root);
   const store = new IdempotencyStore(root);
@@ -90,7 +94,7 @@ it("recovers admitted starts and edits if the process dies before final receipt 
     }
     expect(repeat).not.toHaveBeenCalled();
   } finally { store.close(); turns.close(); reopened.close(); await rm(root, { recursive: true, force: true }); }
-});
+}
 
 describe("request digest redaction", () => {
   it("excludes secrets and retry-varying context from request digests", () => {

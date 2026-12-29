@@ -2,6 +2,9 @@ import { join } from "node:path";
 import { AgentDriver } from "../agent/driver.js";
 import { HostConfig } from "../config.js";
 import { HostError } from "../errors.js";
+import { Workspace } from "../workspace/service.js";
+import { workspaceModel } from "../workspace/model.js";
+import { ProjectWriters } from "../workspace/delivery.js";
 import { EventJournal, type Cursor, type HostEvent } from "../events/journal.js";
 import { ExtensionRegistry } from "../extensions/registry.js";
 import { ExtensionSnapshotStore } from "../extensions/snapshot-store.js";
@@ -131,6 +134,7 @@ export class HostService {
   private maintenanceTimer: NodeJS.Timeout | undefined;
 
   private readonly sessions: SessionAccess;
+  private readonly workspace: Workspace;
 
   constructor(
     readonly config: HostConfig,
@@ -156,7 +160,9 @@ export class HostService {
     this.extensionSnapshots = new ExtensionSnapshotStore(config.dataDir, (sessionId, version) => this.meta.isExtensionDeletionPending(sessionId, version));
     this.hostId = config.hostId || uuid();
 
+    const writers = new ProjectWriters();
     this.turnCoordinator = new TurnCoordinator({
+      writers,
       delivery: this.delivery,
       config: this.config,
       meta: this.meta,
@@ -196,6 +202,20 @@ export class HostService {
       turns: this.turnCoordinator,
       emit: (scope, kind, payload, extra) => this.emit(scope, kind, payload, extra)
     });
+    this.workspace = new Workspace({
+      dataDir: config.dataDir, writers, providers: this.providers,
+      hostBusy: () => this.shuttingDown || [...registry.turns.values()].some(turn => ACTIVE_TURN_STATUSES.has(turn.status)),
+      ask: workspaceModel(this.providers, config.allowedHttpProviderOrigins),
+      project: async id => {
+        const p = await this.meta.getProject(id);
+        if (p.archived) throw new HostError("FORBIDDEN", "project archived");
+        const root = await this.sessionService.projectDirectory(p.path);
+        if (root !== p.path) throw new HostError("CONFLICT", "project path changed");
+        return root;
+      },
+      authorized: async owner => (await this.tokens.listDevices()).some(d => d.deviceId === owner && !d.revokedAt && d.role === "owner"),
+      notify: async (_, revision) => { await this.trackWork(this.emit("host", "host.changed", { entities: ["workspace"], revision })); }
+    });
   }
 
   async init(): Promise<{ removedLegacySecrets: number }> {
@@ -224,6 +244,7 @@ export class HostService {
     await this.sessionService.recoverDeletions();
     await this.extensionSnapshots.recover(new Set((await this.meta.listSessions(true)).map((session) => session.id)));
     const removedLegacySecrets = await this.providers.purgeLegacySecrets();
+    this.workspace.start(new Set((await this.meta.listProjects(true)).map(project => project.id)));
     this.ready = true;
     return { removedLegacySecrets };
   }
@@ -243,6 +264,7 @@ export class HostService {
     this.shutdownPromise ??= (async () => {
       await this.turnCoordinator.shutdown();
       while (this.inFlight.size) await Promise.allSettled([...this.inFlight]);
+      await this.workspace.close();
       await this.delivery.close();
       await this.tokens.waitForWrites();
       try {
@@ -343,6 +365,9 @@ export class HostService {
         approvalDisconnectSeconds: 86400
       },
       capabilities: {
+        workspace: true,
+        workspaceLibrary: true,
+        workspaceTaskBudget: true,
         extensionInventory: true,
         sessionExtensions: true,
         extensionManagement: false,
@@ -420,6 +445,8 @@ export class HostService {
     if (!auth) throw new HostError("UNAUTHORIZED", "device authentication is required");
     // A credential alone must not confer owner privileges, even on a cached result.
     if (auth.device.role !== "owner") throw new HostError("FORBIDDEN", "operation requires owner");
+    if (method === "turn/start" || method === "session/compact") this.workspace.foreground();
+    if (method.startsWith("workspace/")) return this.workspace.request(auth.device.deviceId, method, params);
     if (method === "turn/update-persistent" || method === "turn/steer" || method === "session/compact") {
       const key = idempotencyKeyFrom(params);
       if (!key || key.length > 512) {
@@ -488,7 +515,10 @@ export class HostService {
       case "connection/revoke": {
         const deviceId = str(params.deviceId, "deviceId");
         const revoked = await this.tokens.revoke(deviceId);
-        if (revoked) await this.delivery.revoke(deviceId);
+        if (revoked) {
+          await this.workspace.invalidate(s => s.owner === deviceId);
+          await this.delivery.revoke(deviceId);
+        }
         return { revoked };
       }
       case "project/list":
@@ -520,10 +550,15 @@ export class HostService {
         const changes: { label?: string; archived?: boolean } = {};
         if (typeof params.label === "string") changes.label = params.label;
         if (typeof params.archived === "boolean") changes.archived = params.archived;
-        return { project: await this.meta.updateProject(str(params.projectId, "projectId"), changes) };
+        const project = await this.meta.updateProject(str(params.projectId, "projectId"), changes);
+        if (project.archived) await this.workspace.invalidate(s => s.projectId === project.id);
+        return { project };
       }
-      case "project/delete":
-        return this.sessionService.deleteProject(params);
+      case "project/delete": {
+        const result = await this.sessionService.deleteProject(params);
+        await this.workspace.invalidate(s => s.projectId === result.projectId);
+        return result;
+      }
       case "session/list":
         return this.sessionService.listPage(params, auth.device.deviceId);
       case "session/search":
@@ -834,6 +869,7 @@ export class HostService {
     payload: Record<string, unknown>,
     extra: Partial<HostEvent> = {}
   ): Promise<HostEvent> {
+    if (kind.startsWith("turn.")) this.workspace.foreground();
     const event = await this.journal.append(scope, kind, payload, extra);
     for (const subscription of this.subscriptions.values()) {
       if (subscription.scope !== scope) continue;

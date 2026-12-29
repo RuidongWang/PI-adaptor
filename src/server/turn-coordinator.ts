@@ -3,6 +3,7 @@ import { applyUpdate, beginPersistent, fitsUsage, parsePersistent, parseUpdate, 
 import { parseTurnBudget, type TurnBudget, type TurnProgress } from "../agent/turn-progress.js";
 import type { HostConfig } from "../config.js";
 import { HostError } from "../errors.js";
+import type { ProjectWriters } from "../workspace/delivery.js";
 import type { HostEvent } from "../events/journal.js";
 import type { ExtensionRegistry } from "../extensions/registry.js";
 import type { ExtensionSnapshotStore } from "../extensions/snapshot-store.js";
@@ -115,6 +116,7 @@ export function transientApiKey(params: Record<string, unknown>): string | undef
 }
 
 export type TurnCoordinatorDeps = {
+  writers: ProjectWriters;
   config: HostConfig;
   meta: MetaStore;
   catalog: NativeSessionCatalog;
@@ -838,12 +840,15 @@ export class TurnCoordinator {
     // A driver can publish its initial extension snapshot from inside start().
     await this.deps.delivery.begin(turn, session);
     if (turn.stopRequested || !ACTIVE_TURN_STATUSES.has(turn.status)) return turn;
+    const leaveProject = await this.deps.writers.enter(session.projectPath, false);
+    if (turn.stopRequested || !ACTIVE_TURN_STATUSES.has(turn.status)) { leaveProject(); return turn; }
     turn.startedAt = new Date().toISOString();
     this.executingDrivers.set(session.id, turnId);
     let handle: AgentTurnHandle;
     try {
       handle = this.deps.driver.start(request);
     } catch (error) {
+      leaveProject();
       this.executingDrivers.delete(session.id);
       this.turnEventChains.delete(turnId);
       throw error;
@@ -872,6 +877,7 @@ export class TurnCoordinator {
           }
         })
         .finally(() => {
+          leaveProject();
           clearTimeout(turn.deadline);
           delete turn.deadline;
           delete turn.handle;

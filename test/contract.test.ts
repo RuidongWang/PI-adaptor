@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { checkScenarios } from "./fixtures/scenarios.js";
 import { validateParams } from "../src/server/contract.js";
 
 type FixtureGroups = {
@@ -74,7 +75,11 @@ function compileResponseForMethod(schema: Schema, resultDefinition: string) {
 }
 
 describe("pi-adaptor contract", () => {
-  it("permits unlimited budget fields only on persistent turn requests and records", async () => {
+  it("validates method fixtures and restricts unlimited budgets to persistent turns", async () => {
+    await checkScenarios(persistentBudgetSchema, goldenFixtures);
+  }, 30_000);
+
+  async function persistentBudgetSchema() {
     const schema = JSON.parse(await readFile(schemaURL, "utf8")) as Schema;
     const ajv = new Ajv2020({ strict: true, allErrors: true });
     addFormats(ajv);
@@ -92,9 +97,9 @@ describe("pi-adaptor contract", () => {
     expect(validateTurn({ ...turn, persistent: { options: { enabled: true }, phase: "planning", goal: "Review",
       constraints: [], criteria: [], completed: [], remaining: [], failedApproaches: [], evidence: [], nextAction: "",
       verification: "unconfirmed", checks: 0, continuations: 0, replans: 0, stalled: 0, lastProgressAt: createdAt } })).toBe(true);
-  });
+  }
 
-  it("covers each method exactly once with validated golden fixtures", async () => {
+  async function goldenFixtures() {
     const schema = JSON.parse(await readFile(fileURLToPath(schemaURL), "utf8")) as Schema;
     const golden = JSON.parse(
       await readFile(fileURLToPath(goldenURL), "utf8")
@@ -163,5 +168,5 @@ describe("pi-adaptor contract", () => {
       delete payload[field];
       expect.soft(validateEvent({ ...fixture, payload }), `missing ${field}`).toBe(false);
     }
-  });
+  }
 });

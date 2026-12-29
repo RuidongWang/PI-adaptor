@@ -171,9 +171,13 @@ describe("extension integration", () => {
     }
   }
 
-  it("clears pending extension approvals on denial and before abort cleanup", async () => {
-    await checkScenarios(denyExtensionTool, interruptBeforeAbortCleanup);
-  });
+  it("applies default and reviewed tool decisions through denial interruption and cleanup", async () => {
+    await checkScenarios(
+      denyExtensionTool, interruptBeforeAbortCleanup,
+      builtInApproval,
+      ...variants(["deny", "allow-once", "cancel"], reviewedToolDecision)
+    );
+  }, 45_000);
 
   async function denyExtensionTool() {
     const { service, auth, sessionId } = await setup(new ExtensionToolDriver());
@@ -201,10 +205,8 @@ describe("extension integration", () => {
     const terminal = service.journal.replay("session", sessionId, { epoch: service.journal.epoch, sequence: 0 }).filter(event => ["turn.completed", "turn.failed", "turn.interrupted"].includes(event.kind));
     expect(terminal.map(event => event.kind)).toEqual(["turn.interrupted"]);
   }
-});
 
-describe("extension integration", () => {
-  it("keeps the built-in tool approval and skips new snapshots with default extensions", async () => {
+  async function builtInApproval() {
     const fixture = await hostFixture({ appendsPrompt: true, start: request => new WorkerAgentDriver(join(request.cwd, "..", "agent")).start(request) });
     const { service, auth, sessionId } = fixture;
     const markerName = "approved-tool.txt";
@@ -252,11 +254,7 @@ describe("extension integration", () => {
       await transport.close();
       await rm(fixture.root, { recursive: true, force: true });
     }
-  });
-
-  it("enforces each reviewed SDK tool decision through HostService", async () => {
-    await checkScenarios(...variants(["deny", "allow-once", "cancel"], reviewedToolDecision));
-  });
+  }
 
   async function reviewedToolDecision(decision: string) {
     const transport = await scriptedProvider();

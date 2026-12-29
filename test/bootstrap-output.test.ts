@@ -36,9 +36,9 @@ function readLines(stream: NodeJS.ReadableStream): {
 }
 
 describe("bootstrap stdout", () => {
-  it("separates ready and pairing records from attempt-scoped direct trust", async () => {
-    await checkScenarios(pairingAndReadyRecords, directTrustFields, trustInvalidation);
-  });
+  it("publishes pairing and readiness separately from attempt-bound direct trust", async () => {
+    await checkScenarios(pairingAndReadyRecords, directTrustFields, trustInvalidation, processReadiness);
+  }, 30_000);
 
   function pairingAndReadyRecords() {
     const token = "ppt2." + "test-token";
@@ -118,7 +118,7 @@ describe("bootstrap stdout", () => {
     expect((await stat(path)).isFile()).toBe(true);
   }
 
-  it("emits pairing and ready records from the real host process", async () => {
+  async function processReadiness() {
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-output-"));
     const child = spawn(
       process.execPath,
@@ -186,5 +186,5 @@ describe("bootstrap stdout", () => {
         setTimeout(resolve, 2_000);
       });
     }
-  });
+  }
 });

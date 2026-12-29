@@ -235,15 +235,12 @@ async function makeDiscoveryService() {
 }
 
 describe("HostService provider/discover", () => {
-  it("enforces saved and ad-hoc discovery credentials, protocol and ownership across test and discovery", async () => {
+  it("scopes discovery credentials and snapshots to the current provider and deadline", async () => {
     await checkScenarios(
-      savedDiscovery,
-      adHocKeyLifetime,
-      protocolForwarding,
-      requestValidation,
-      providerTest
+      savedDiscovery, adHocKeyLifetime, protocolForwarding, requestValidation, providerTest,
+      serializedSnapshot, snapshotDeadline
     );
-  });
+  }, 30_000);
 
   async function savedDiscovery() {
     const { service, harness, auth } = await makeDiscoveryService();
@@ -385,10 +382,6 @@ describe("HostService provider/discover", () => {
       data: expect.objectContaining({ field: "providerId" })
     });
   }
-
-  it("serializes provider snapshots with updates within the aggregate deadline", async () => {
-    await checkScenarios(serializedSnapshot, snapshotDeadline);
-  });
 
   async function serializedSnapshot() {
     const root = await makeTempDirectory("pi-adaptor-provider-snapshot-");

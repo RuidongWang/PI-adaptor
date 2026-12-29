@@ -69,7 +69,7 @@
 {
   "client": {
     "name": "PI-IOS",
-    "version": "1.0.0",
+    "version": "0.4.0",
     "capabilities": {
       "attachments": true,
       "imageOutput": true,
@@ -89,9 +89,9 @@
   "protocolVersion": "2.0.0",
   "server": {
     "name": "pi-adaptor",
-    "version": "0.0.1",
+    "version": "0.4.0",
     "hostId": "uuid",
-    "piVersion": "1.3.0"
+    "piVersion": "1.11.0"
   },
   "connectionId": "conn_uuid",
   "roles": ["owner"],
@@ -858,6 +858,53 @@ ACK 仅推进本连接对应订阅的已投递游标。回放和实时事件共�
 `allow-session` 只复用同一会话、同一工具和完全相同参数的授权；切换权限模式或删除会话即失效。目标、验收条件等执行要求变更后，旧审批以 `superseded` 结束，不计作拒绝；只改预算不会撤销审批。编辑结果尚未确认时，不允许再次覆盖或据旧任务授权，但仍可中止。
 
 允许决策先持久化 `approval.resolved`，再唤醒工具或授予会话权限；写入失败不放行。工具审批投影携带 ISO 8601 `expiresAt`，到期自动拒绝，终态事件的 `status` 为 `expired`。收到 `alreadyResolved:true` 的客户端应移除对应卡片。
+
+### 8.4 Bot 工作空间
+
+RACP 2.0 的可选能力 `workspace`，仅限已授权的 owner。服务端根据认证设备与可用项目确定存储范围，不允许从参数指定其他设备。与 Pi 会话、工具批准和单人持续任务的授权互相隔离。
+
+| 方法 | 参数与结果 |
+| --- | --- |
+| `workspace/inbox` | 空参数。返回最多 80 个任务摘要及是否截断，待决定项优先。不含目标、正文、文件名、密钥或批准凭据。 |
+| `workspace/read` | `projectId` → 含 `revision` 的项目快照。收到 `host.changed` 的 workspace 变化提示后重新读取；事件不承载正文。 |
+| `workspace/apply` | `projectId`、`key`、`expectedRevision`、`action` 及动作字段 → 最新快照。客户端每次新操作生成新键，重试保留原键和原参数。仅在实际调用模型或显式委托时提供临时密钥及服务绑定。 |
+| `workspace/preview` | `projectId`、Base64 的 `archive` 和可选 `language` → v3 角色、团队、警告。预览不落盘；确认后以 `import` 提交相同内容。 |
+| `workspace/export` | `projectId`、`teamId` → `manifest` 文本，排除执行记录与授权。 |
+
+同键不同内容报 `IDEMPOTENCY_CONFLICT`；重复请求先查回执，不重跑。新键必须匹配预期版本，否则报 `CONFLICT` 并要求刷新。写操作在 SQLite 事务中提交状态和回执。进程重启不重发未确认的调用；交付前先记录写入意图，结果不确定时核对目标文件，不自动重写。
+
+- `bot/team/topic/memory/send` 管理成员、讨论与选定的上下文；群聊一次只调用一个成员。模板只读取支持的文本，拒绝无法履行的强制权限、工具和验收合约。禁止执行模板脚本。
+- `draft → plan → start` 或 `draft → start` 冻结成员角色和验收内容。支持 `pause/resume/edit/cancel`。只规划的任务恢复后仍停在待确认。预算跨阶段累计，调用前预扣，中断且无法结算时不返还预扣。目标、条件或成员配置变化会作废旧证据。
+- 独立验证和审查均针对同一个交付摘要。文本规则为 `contains:`、`excludes:`、`heading:`、`jsonKey:`。非规则条件标记为模型意见，人工接收后状态是 `accepted`，而不是 `completed`。两者均不代表执行过编译、项目测试或部署。
+- `accept` 必须提供任务 ID 和本次摘要。只允许项目根目录内单个非隐藏、非敏感的 UTF-8 文本目标，已有输入不超过 32 KiB。原文件存在时只写单独的提案，确认前复核目录和基线，冲突时不替换文件。
+- `routine/toggle/delegate/revoke`：最短间隔 15 分钟，默认只创建草稿。临时委托只允许纯文稿，最长 24 小时、最多 10 次；不含文件写入或最终接收权限。错过的触发不批量补跑。重启后必须重新委托。
+
+#### PI Bot 指派和复盘
+
+快照中的 `chiefId` 标明首席。客户端按快照中的独立字段判断可用能力。
+
+- 主机声明 `workspaceLibrary` 时，显式空字符串 `projectId` 代表当前配对设备的共享角色库。支持读取、模板预览与导出，角色写入接受 `bot`、`team`、`import` 及删除助手或团队。空库范围没有文件系统根路径，拒绝项目任务、话题、记忆与自动化。项目读写仍需校验路径与项目状态。
+- `sharedLibrary=true` 表示角色、团队及模型取自共享库，项目快照版本随共享库或该项目任一写入递增。旧角色按 ID 和配置内容合并，ID 相同但内容不同的助手和团队分别保留并重映射引用。话题记录、任务快照、私有记忆、复盘开关及已授权的计划不随角色库共享。
+- 主机声明 `workspaceTaskBudget` 时，`workspace/read` 在共享库和项目中均返回 `supportsUnlimitedTaskBudget=true` 和 `taskBudgetDefaults`。在 `projectId=""` 范围提交 `workspace/apply` 的 `action="taskBudgetDefaults"`，至少提供一个顶层预算字段，未提供的字段保留原值。变更按当前配对设备持久保存，遵守共享库版本和请求去重规则，不启动任务或模型调用。
+- `draft` 和 `routine` 逐项继承默认值，显式字段仅覆盖本次任务或例行计划。`edit` 未传的值取自已有任务。既有任务、例行计划及从历史任务衍生的改进草稿保留原预算。初始值为 `maxRequests=15`、`maxTokens=64000`、`maxSeconds=900`、`maxRepairs=2`。
+- `supportsUnlimitedTaskBudget=true` 时前三项可独立传 0 取消上限。有限请求次数为 1 至 100，Token 为 1,024 至 1,000,000，时长为 10 至 86,400 秒。返工上限为 0 至 5，0 禁止返工。旧主机仅声明 `supportsUnlimitedTaskTokens=true` 时，仅允许 `maxTokens=0`。
+- 不限时仍结算用量，模型和委托限制继续生效。运行中编辑时长按累计执行时间重新计时。自动委托中提高预算或将有限值改为不限须先暂停。
+
+- 当项目快照的 `supportsBotModels` 为真，`bot` 可保存 `providerId`、`baseUrl`、`modelId` 和 `thinking`。三项服务和模型字段均传空字符串可恢复跟随默认。旧版仅指定模型 ID 的配置使用对话或任务的默认服务。服务 ID 和地址都需要与目录一致。
+- 私聊、群聊和首席设计按回复者的专用模型执行。模型偏好更新后，现有讨论的后续消息使用新值，已保存任务和例行计划仍使用冻结的成员配置。新回复、任务步骤和助手设计结果记录服务 ID、模型 ID 与所选思考强度。导入导出只使用角色和技能文本。闲时复盘继续使用单独授权的服务。
+- `workspace/apply` 在调用模型时可传 `providerKeys` 数组，每项含 `providerId`、`baseUrl` 和 `apiKey`。同一服务只传一项，不与旧版 `providerBinding` 和 `apiKey` 混用。单次对话只提供回复者所需的授权。仅规划时只需协调人。已确定分工时按实际参与成员授权，尚未规划时可授权全部候选。服务端拒绝无关、重复或地址不符的凭据。跨服务任务的每次请求只使用对应服务的密钥，密钥不写入快照或回执。
+- 省略 `dispatch` 时沿用 `teamId` 固定分工。`direct` 要求 `botId`，由一人规划和撰写。主机在写作步骤记录文本检查，人工接收后为 `accepted`。
+- `chief` 无 `teamId` 时由项目首席分配，有团队时限群内分配。`assignment` 包含 `writers[{botId,task}]`、`testerId`、`reviewerId`。普通任务选一位作者，并行任务选两至四位。验证与审查须由不同成员执行，两人均不得参与写作或协调。首席返回非法分工时暂停，不能跳过检查。
+- `topicId` 只关联相符的私聊或群聊。讨论请求可查看本话题最近五份任务的简要状态和分工，不携带交付正文和其他话题记录。派发时只使用编辑框内文字及已启用的项目和群话题记忆。选择不同受众时解除原话题关联。
+- `revise` 携带 `id`、当前 `digest` 和修改意见 `text`。记录人工退回，消耗一次返工次数，废弃旧摘要，保留分工并停在 `planned`。用户确认 `start` 后修改及复验。
+- `supportsBotDesign` 为真时，可用 `designBot` 传入当前首席私聊的 `topicId`、模型绑定和可选补充说明 `text`。只读取该话题最近最多 24 条消息，含补充说明共最多 24,000 个 UTF-16 单元，另附最多 64 个已有助手名称。只接收模型生成的 `name`、`prompt`、`skill`。每个设备和项目仅保留一份当前方案 `botDesign`。
+- `enabled=true` 直接创建，成功后 `createdBotId` 标明新助手。重名时转入待编辑的 `ready`。省略或传入 false 时仅生成预览。`createDesignedBot` 以方案 `id` 和编辑后的文本确认创建。`discardBotDesign` 可取消或清除卡片，保留已经创建的助手。提交前再次验证首席版本、末条消息与方案 ID，变化后旧结果作废。
+- `reviewSettings` 按 `bots` 和 `teams` 分别保存各 ID 的 `review` 与 `evolution`。`reviewSetting` 传入 `target`（bot 或 team）、`id`、`scope`（review 或 evolution）和 `enabled`。有授权时还须提供匹配的 `grantId`。关闭时允许同一授权内的旧版本请求立即停止对应复盘，其他任务不受影响。优先按任务 `teamId` 归属群组，非群组任务按 `botId` 或 `coordinator` 归属助手。关闭进化时模型只分析问题，忽略返回的经验和改进稿，暂停新建改进任务。已有结果保留。
+- `idleReview` 开启时传 `enabled=true`、模型绑定、必要的临时密钥、`minutes`（1 至 1440）、`intervalMinutes`（5 至 60，短于有限授权时长）、`count`（1 至 10）、`maxTokens`（4096 至 128000）。`supportsUnlimitedReview` 为真时，时长、次数和单次 Token 可以各自传 0 表示不限。快照中 `until=0`、`unlimitedCount=true`、`maxTokens=0` 分别标明这三项不限。调用仍受模型自身限制。凭据仅存进程内，重启失效。撤销传 `enabled=false` 与该授权的 `id`。同一授权仍有效时可从稍旧的工作空间版本撤销。
+- 全主机同一时刻只运行一项复盘。普通会话、持续任务、排队任务、讨论和团队工作优先。工作空间接近容量上限时 `reviewStorageLimited` 提示用户清理记录。每次复盘只发送当前任务版本的目标、验收条件、交付正文和最近的核验及退回记录。成功的复盘不重复派发，中断或失败的任务可在重新授权后再次尝试。
+- 复盘保存在 `run.reflection`。原交付与验收凭据保持不变。`improve` 以来源任务 `id` 创建独立文稿草稿，使用原成员快照、分析意见及改进稿，清空交付路径、话题和执行授权。记忆需另行确认并通过 `memory` 保存。
+
+字段和限制以同目录 JSON Schema 的 `params_workspace*` 与 golden 为准。
 
 ## 9. Provider 与模型
 

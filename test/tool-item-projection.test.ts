@@ -1,4 +1,4 @@
-import { onScenarioFinished } from "./fixtures/scenarios.js";
+import { checkScenarios, onScenarioFinished } from "./fixtures/scenarios.js";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
 import {
@@ -12,8 +12,12 @@ import { HostService } from "../src/server/host-service.js";
 /// 契约 §7.2：`tool.updated` 的 `delta` 必须是**文本**。Pi 的
 /// `tool_execution_update` 给的是 `AgentToolResult`，直接 `String(object)`
 /// 会把 `[object Object]` 当作工具输出推给客户端。
-describe("tool result text projection", () => {
-  it("extracts the text of an AgentToolResult instead of stringifying the object", () => {
+describe("tool result projection", () => {
+  it("projects textual tool output through incremental updates and native history", async () => {
+    await checkScenarios(resultText, cumulativeUpdates, historyCard);
+  }, 45_000);
+
+  function resultText() {
     expect(
       textFromToolResult({ content: [{ type: "text", text: "hello-from-tool" }], details: {} })
     ).toBe("hello-from-tool");
@@ -23,14 +27,12 @@ describe("tool result text projection", () => {
     expect(textFromToolResult({ content: [] })).toBe("");
     expect(textFromToolResult(undefined)).toBe("");
     expect(textFromToolResult({ content: [{ type: "text", text: "x" }] })).not.toContain("[object Object]");
-  });
-});
+  }
 
-/// 契约 §7.2 的 `tool.updated` 是**追加**语义（`delta`），而 Pi 的
-/// `tool_execution_update` 推的是**累计快照**：Host 必须换算成新增后缀，
-/// 否则客户端把快照当增量拼接会得到重复文本。
-describe("tool output delta synthesis", () => {
-  it("emits only append deltas, including after a cumulative snapshot is rewritten", () => {
+  /// 契约 §7.2 的 `tool.updated` 是**追加**语义（`delta`），而 Pi 的
+  /// `tool_execution_update` 推的是**累计快照**：Host 必须换算成新增后缀，
+  /// 否则客户端把快照当增量拼接会得到重复文本。
+  function cumulativeUpdates() {
     const tracker = new ToolOutputDeltaTracker();
     expect.soft(tracker.accept("call_1", "")).toBe("");
     expect.soft(tracker.accept("call_1", "line 1\n")).toBe("line 1\n");
@@ -43,7 +45,22 @@ describe("tool output delta synthesis", () => {
     expect.soft(tracker.accept("call_3", "b\nc\nd\n")).toBe("");
     // 重写之后继续追加时，只发相对于新基线的新增部分。
     expect.soft(tracker.accept("call_3", "b\nc\nd\ne\n")).toBe("e\n");
-  });
+  }
+
+  async function historyCard() {
+    const { service, auth, sessionId } = await setupWithHistory();
+    const attached = (await service.handle("session/attach", { sessionId }, auth)) as {
+      snapshot: {
+        items: Array<{ id: string; itemType: string; toolName: string | null; text: string; status: string }>;
+      };
+    };
+    const tool = attached.snapshot.items.find((item) => item.toolName === "bash");
+    expect(tool, JSON.stringify(attached.snapshot.items)).toBeDefined();
+    // 契约 §3.5：客户端按 `itemType`/`toolName` 决定渲染成工具卡片。
+    expect(tool?.itemType).toBe("tool");
+    expect(tool?.text).toBe("hello-from-tool");
+    expect(tool?.status).toBe("completed");
+  }
 });
 
 async function setupWithHistory() {
@@ -69,20 +86,3 @@ async function setupWithHistory() {
   await service.handle("session/list", {}, auth);
   return { service, auth, sessionId };
 }
-
-describe("tool items in the session history projection", () => {
-  it("projects a native toolResult entry as a tool card carrying its body", async () => {
-    const { service, auth, sessionId } = await setupWithHistory();
-    const attached = (await service.handle("session/attach", { sessionId }, auth)) as {
-      snapshot: {
-        items: Array<{ id: string; itemType: string; toolName: string | null; text: string; status: string }>;
-      };
-    };
-    const tool = attached.snapshot.items.find((item) => item.toolName === "bash");
-    expect(tool, JSON.stringify(attached.snapshot.items)).toBeDefined();
-    // 契约 §3.5：客户端按 `itemType`/`toolName` 决定渲染成工具卡片。
-    expect(tool?.itemType).toBe("tool");
-    expect(tool?.text).toBe("hello-from-tool");
-    expect(tool?.status).toBe("completed");
-  });
-});

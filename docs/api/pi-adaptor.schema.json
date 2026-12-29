@@ -3217,6 +3217,9 @@
             "directTransport": { "type": "boolean" },
             "providerDiscovery": { "type": "boolean" },
             "providerClientKeys": { "type": "boolean" },
+            "workspace": { "type": "boolean" },
+            "workspaceLibrary": { "type": "boolean" },
+            "workspaceTaskBudget": { "type": "boolean" },
             "promptEnhancement": {
               "type": "boolean"
             }
@@ -4464,6 +4467,484 @@
         "text"
       ],
       "additionalProperties": false
+    },
+    "params_workspaceInbox": { "$ref": "#/$defs/empty" },
+    "result_workspaceInbox": {
+      "type": "object", "additionalProperties": false, "required": ["items", "truncated"],
+      "properties": {
+        "truncated": { "type": "boolean" },
+        "items": { "type": "array", "maxItems": 80, "items": {
+          "type": "object", "additionalProperties": false,
+          "required": ["id", "projectId", "createdAt", "status", "taskRevision", "attempt", "requests", "tokens", "routine"],
+          "properties": {
+            "id": { "$ref": "#/$defs/id" }, "projectId": { "$ref": "#/$defs/id" },
+            "status": { "type": "string" }, "routine": { "type": "boolean" },
+            "createdAt": { "type": "integer", "minimum": 0 }, "taskRevision": { "type": "integer", "minimum": 0 },
+            "attempt": { "type": "integer", "minimum": 0 }, "requests": { "type": "integer", "minimum": 0 },
+            "tokens": { "type": "integer", "minimum": 0 }
+          }
+        } }
+      }
+    },
+    "params_workspaceRead": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "maxLength": 180
+        }
+      },
+      "required": [
+        "projectId"
+      ]
+    },
+    "workspaceReviewPreferences": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object", "additionalProperties": false,
+        "required": ["review", "evolution"],
+        "properties": { "review": { "type": "boolean" }, "evolution": { "type": "boolean" } }
+      }
+    },
+    "result_workspaceRead": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "chiefId": { "type": "string", "maxLength": 180 },
+        "reviewStorageLimited": { "type": "boolean" },
+        "supportsUnlimitedReview": { "type": "boolean" },
+        "supportsUnlimitedTaskTokens": { "type": "boolean" },
+        "supportsUnlimitedTaskBudget": { "type": "boolean" },
+        "taskBudgetDefaults": {
+          "type": "object", "additionalProperties": false,
+          "required": ["maxRequests", "maxTokens", "maxSeconds", "maxRepairs"],
+          "properties": {
+            "maxRequests": { "type": "integer", "minimum": 0, "maximum": 100 },
+            "maxTokens": { "type": "integer", "anyOf": [{ "const": 0 }, { "minimum": 1024, "maximum": 1000000 }] },
+            "maxSeconds": { "type": "integer", "anyOf": [{ "const": 0 }, { "minimum": 10, "maximum": 86400 }] },
+            "maxRepairs": { "type": "integer", "minimum": 0, "maximum": 5 }
+          }
+        },
+        "sharedLibrary": { "type": "boolean" },
+        "supportsBotDesign": { "type": "boolean" },
+        "supportsBotModels": { "type": "boolean" },
+        "botDesign": {
+          "type": "object", "additionalProperties": false,
+          "required": ["id", "topicId", "messageId", "name", "prompt", "skill", "status", "tokens", "note"],
+          "properties": {
+            "id": { "type": "string" }, "topicId": { "type": "string" }, "messageId": { "type": "string" },
+            "createdBotId": { "type": "string" }, "tokens": { "type": "integer", "minimum": 0 },
+            "providerId": { "type": "string" }, "modelId": { "type": "string" }, "thinking": { "type": "string" },
+            "status": { "enum": ["pending", "ready", "failed", "interrupted", "created"] },
+            "name": { "type": "string" }, "prompt": { "type": "string" }, "skill": { "type": "string" },
+            "note": { "type": "string" }
+          }
+        },
+        "reviewSettings": {
+          "type": "object", "additionalProperties": false,
+          "required": ["bots", "teams"],
+          "properties": {
+            "bots": { "$ref": "#/$defs/workspaceReviewPreferences" },
+            "teams": { "$ref": "#/$defs/workspaceReviewPreferences" }
+          }
+        },
+        "idleReview": {
+          "type": "object", "additionalProperties": false,
+          "required": ["id", "modelId", "providerId", "baseUrl", "until", "remaining", "intervalMinutes", "maxTokens"],
+          "properties": {
+            "id": { "type": "string" },
+            "providerId": { "type": "string" }, "modelId": { "type": "string" }, "baseUrl": { "type": "string" },
+            "until": { "type": "integer" }, "remaining": { "type": "integer" },
+            "unlimitedCount": { "type": "boolean" },
+            "intervalMinutes": { "type": "integer" }, "maxTokens": { "type": "integer" }
+          }
+        },
+        "projectId": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bots": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "teams": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "topics": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "memories": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "runs": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "routines": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "delegations": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      },
+      "required": [
+        "projectId",
+        "revision",
+        "bots",
+        "teams",
+        "topics",
+        "memories",
+        "runs",
+        "routines",
+        "delegations"
+      ]
+    },
+    "params_workspaceApply": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "key": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "action": {
+          "enum": [
+            "bot",
+            "team",
+            "topic",
+            "memory",
+            "import",
+            "remove",
+            "send",
+            "draft",
+            "plan",
+            "start",
+            "resume",
+            "pause",
+            "edit",
+            "cancel",
+            "accept",
+            "revise",
+            "idleReview",
+            "reviewSetting",
+            "designBot",
+            "createDesignedBot",
+            "discardBotDesign",
+            "taskBudgetDefaults",
+            "improve",
+            "routine",
+            "delegate",
+            "revoke",
+            "toggle"
+          ]
+        },
+        "dispatch": { "enum": ["direct", "chief"] },
+        "grantId": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "providerKeys": {
+          "type": "array", "minItems": 1, "maxItems": 64,
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["providerId", "baseUrl", "apiKey"],
+            "properties": {
+              "providerId": { "type": "string", "minLength": 1, "maxLength": 240 },
+              "baseUrl": { "type": "string", "minLength": 1, "maxLength": 2048 },
+              "apiKey": { "type": "string", "minLength": 1, "maxLength": 16384 }
+            }
+          }
+        },
+        "archive": {
+          "type": "string",
+          "maxLength": 524288
+        },
+        "language": {
+          "enum": [
+            "zh",
+            "en"
+          ]
+        },
+        "providerId": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "baseUrl": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "modelId": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "apiKey": {
+          "type": "string",
+          "maxLength": 16384
+        },
+        "providerBinding": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "providerId": {
+              "type": "string",
+              "maxLength": 240
+            },
+            "baseUrl": {
+              "type": "string",
+              "maxLength": 2048
+            }
+          },
+          "required": [
+            "providerId",
+            "baseUrl"
+          ]
+        },
+        "id": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "teamId": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "topicId": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "botId": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "scope": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 8192
+        },
+        "skill": {
+          "type": "string",
+          "maxLength": 16384
+        },
+        "prompt": {
+          "type": "string",
+          "maxLength": 8192
+        },
+        "thinking": {
+          "type": "string",
+          "maxLength": 12
+        },
+        "target": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "source": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "maxItems": 6
+        },
+        "coordinator": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "goal": {
+          "type": "string",
+          "maxLength": 8192
+        },
+        "criteria": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "maxItems": 10
+        },
+        "path": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "parallel": {
+          "type": "boolean"
+        },
+        "maxRequests": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "maxTokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "maxSeconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "maxRepairs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "digest": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "timeZone": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "nextAt": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "intervalMinutes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "minutes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "projectId",
+        "key",
+        "expectedRevision",
+        "action"
+      ]
+    },
+    "result_workspaceApply": {
+      "$ref": "#/$defs/result_workspaceRead"
+    },
+    "params_workspacePreview": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "archive": {
+          "type": "string",
+          "maxLength": 524288
+        },
+        "language": {
+          "enum": [
+            "zh",
+            "en"
+          ]
+        }
+      },
+      "required": [
+        "projectId",
+        "archive"
+      ]
+    },
+    "result_workspacePreview": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "bots": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "teams": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 512
+          }
+        }
+      },
+      "required": [
+        "bots",
+        "teams",
+        "warnings"
+      ]
+    },
+    "params_workspaceExport": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "teamId": {
+          "type": "string",
+          "maxLength": 180
+        }
+      },
+      "required": [
+        "projectId",
+        "teamId"
+      ]
+    },
+    "result_workspaceExport": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "manifest": {
+          "type": "string",
+          "maxLength": 524288
+        }
+      },
+      "required": [
+        "manifest"
+      ]
     },
     "params_usageTokens": {
       "type": "object", "additionalProperties": false,
@@ -6592,6 +7073,31 @@
           "type": "object", "required": ["jsonrpc", "id", "method", "params"], "additionalProperties": false,
           "properties": { "jsonrpc": { "$ref": "#/$defs/jsonRpc" }, "id": { "$ref": "#/$defs/requestId" },
             "method": { "const": "session/suggest-title" }, "params": { "$ref": "#/$defs/params_sessionSuggestTitle" } }
+        },
+        {
+          "type": "object", "required": ["jsonrpc", "id", "method", "params"], "additionalProperties": false,
+          "properties": { "jsonrpc": { "$ref": "#/$defs/jsonRpc" }, "id": { "$ref": "#/$defs/requestId" },
+            "method": { "const": "workspace/read" }, "params": { "$ref": "#/$defs/params_workspaceRead" } }
+        },
+        {
+          "type": "object", "required": ["jsonrpc", "id", "method", "params"], "additionalProperties": false,
+          "properties": { "jsonrpc": { "$ref": "#/$defs/jsonRpc" }, "id": { "$ref": "#/$defs/requestId" },
+            "method": { "const": "workspace/apply" }, "params": { "$ref": "#/$defs/params_workspaceApply" } }
+        },
+        {
+          "type": "object", "required": ["jsonrpc", "id", "method", "params"], "additionalProperties": false,
+          "properties": { "jsonrpc": { "$ref": "#/$defs/jsonRpc" }, "id": { "$ref": "#/$defs/requestId" },
+            "method": { "const": "workspace/preview" }, "params": { "$ref": "#/$defs/params_workspacePreview" } }
+        },
+        {
+          "type": "object", "required": ["jsonrpc", "id", "method", "params"], "additionalProperties": false,
+          "properties": { "jsonrpc": { "$ref": "#/$defs/jsonRpc" }, "id": { "$ref": "#/$defs/requestId" },
+            "method": { "const": "workspace/export" }, "params": { "$ref": "#/$defs/params_workspaceExport" } }
+        },
+        {
+          "type": "object", "required": ["jsonrpc", "id", "method", "params"], "additionalProperties": false,
+          "properties": { "jsonrpc": { "$ref": "#/$defs/jsonRpc" }, "id": { "$ref": "#/$defs/requestId" },
+            "method": { "const": "workspace/inbox" }, "params": { "$ref": "#/$defs/params_workspaceInbox" } }
         }
       ]
     },
@@ -6780,7 +7286,12 @@
             { "$ref": "#/$defs/result_taskNotifications" },
             { "$ref": "#/$defs/result_taskResolve" },
             { "$ref": "#/$defs/result_usageTokens" },
-            { "$ref": "#/$defs/result_sessionSuggestTitle" }
+            { "$ref": "#/$defs/result_sessionSuggestTitle" },
+            { "$ref": "#/$defs/result_workspaceRead" },
+            { "$ref": "#/$defs/result_workspaceApply" },
+            { "$ref": "#/$defs/result_workspacePreview" },
+            { "$ref": "#/$defs/result_workspaceExport" },
+            { "$ref": "#/$defs/result_workspaceInbox" }
           ]
         }
       }

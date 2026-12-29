@@ -323,55 +323,15 @@ describe("direct OpenSSL identity", () => {
   }
 });
 
-describe("native direct HTTPS/WSS entry", () => {
-  it("authenticates pdt2 at upgrade, enforces the v1/v2 matrix, and forbids pair", async () => {
-    const fixture = await makeDirectFixture();
-
-    const missing = await upgradeError(fixture);
-    expect(missing.status).toBe(401);
-    expect(missing.body.code).toBe("UNAUTHORIZED");
-    expect(missing.body.requestId).toMatch(/^req_/);
-    expect(JSON.stringify(missing.body)).not.toContain(fixture.device.deviceToken);
-    expect((await upgradeError(fixture, { token: fixture.pairingToken })).status).toBe(401);
-    expect((await upgradeError(fixture, { token: "not-a-device-token" })).status).toBe(401);
-    expect((await upgradeError(fixture, { path: `${DIRECT_PATH}?token=secret` })).status).toBe(404);
-    expect((await upgradeError(fixture, { path: `${DIRECT_PATH}/` })).status).toBe(404);
-    expect((await upgradeError(fixture, { protocol: V1 })).status).toBe(400);
-    expect((await upgradeError(fixture, { protocol: "pi-racp.v3.jsonrpc" })).status).toBe(400);
-
-    const v2 = await connectDirect(fixture, V2);
-    const initialized = await rpc(v2, 1, "connection/initialize", { protocolVersion: "2.0.0" });
-    expect(initialized.result.protocolVersion).toBe("2.0.0");
-    expect(initialized.result.capabilities.directTransport).toBe(true);
-    expect(initialized.result.capabilities.providerDiscovery).toBe(true);
-    expect((await rpc(v2, 5, "connection/initialize", { protocolVersion: "1.0" })).error.data.code).toBe("PROTOCOL_MISMATCH");
-    notifyInitialized(v2);
-    const ping = await rpc(v2, 2, "connection/ping");
-    expect(ping.result).toMatchObject({ ok: true, pong: true, hostId: fixture.service.hostId });
-    expect(Date.parse(ping.result.serverTime)).toBeGreaterThan(0);
-
-    const devicesBefore = (await fixture.service.tokens.listDevices()).length;
-    const pairClosed = new Promise<number>((resolve) => v2.once("close", (code) => resolve(code)));
-    const pair = await rpc(v2, 6, "connection/pair", { deviceLabel: "must-not-pair" });
-    expect(pair.error.data.code).toBe("FORBIDDEN");
-    expect(await pairClosed).toBe(1008);
-    expect((await fixture.service.tokens.listDevices()).length).toBe(devicesBefore);
-    await expect(fixture.service.tokens.pair(fixture.pairingToken, "still-available")).resolves.toMatchObject({
-      deviceId: expect.any(String)
-    });
-  });
-});
-
 describe("direct admission, frames, and shared revocation", () => {
-  it("enforces admission windows and releases rejected connections at the correct stage", async () => {
+  it("enforces listener admission framing routing and shared revocation", async () => {
     await checkScenarios(
-      preAuthWindow,
-      preUpgradeLimit,
-      postUpgradeLimit,
-      acceptDeadline,
-      rejectedUpgradeRelease
+      preAuthWindow, preUpgradeLimit, postUpgradeLimit, acceptDeadline, rejectedUpgradeRelease,
+      largeAttachment, largeToolResult, frameBoundaries,
+      ordinaryHTTPS, fixedPort,
+      sharedRevocation
     );
-  });
+  }, 60_000);
 
   async function preAuthWindow() {
     const { DirectPreAuthRateLimiter } = await import("../src/server/ws.js") as any;
@@ -474,10 +434,6 @@ describe("direct admission, frames, and shared revocation", () => {
     await closeSocket(second);
   }
 
-  it("distinguishes large chunked content from invalid or oversized control frames", async () => {
-    await checkScenarios(largeAttachment, largeToolResult, frameBoundaries);
-  });
-
   async function largeAttachment() {
     const fixture = await makeDirectFixture();
     const bytes = Buffer.alloc(MAX_IMAGE_BYTES);
@@ -561,10 +517,6 @@ describe("direct admission, frames, and shared revocation", () => {
     expect(await binaryClosed).toBe(1003);
   }
 
-  it("serves HTTPS without redirect or implicit port fallback", async () => {
-    await checkScenarios(ordinaryHTTPS, fixedPort);
-  });
-
   async function ordinaryHTTPS() {
     const fixture = await makeDirectFixture();
     const response = await new Promise<{ status: number; body: any; location?: string }>((resolve, reject) => {
@@ -600,7 +552,7 @@ describe("direct admission, frames, and shared revocation", () => {
     await closeSocket(socket);
   }
 
-  it("revokes every loopback and direct socket through the shared registry", async () => {
+  async function sharedRevocation() {
     const fixture = await makeDirectFixture();
     const loopback = await startWebSocketServer(fixture.service, 0, fixture.registry);
     onScenarioFinished(() => loopback.close());
@@ -629,13 +581,17 @@ describe("direct admission, frames, and shared revocation", () => {
     const rejected = await connect(loopUrl, fixture.device.deviceToken);
     expect((await rpc(rejected, 4, "project/list")).error.data.code).toBe("UNAUTHORIZED");
     await closeSocket(rejected);
-  });
+  }
 });
 
 describe("direct handshake and credential lifecycle", () => {
-  it("gates business requests and scopes subscription lifetime to the authorized socket", async () => {
-    await checkScenarios(handshakeOrder, unauthorizedCleanup, repeatedUnsubscribe, subscriptionOwnership);
-  });
+  it("limits requests and subscriptions to the current authorized credential generation", async () => {
+    await checkScenarios(
+      authenticatedUpgrade,
+      handshakeOrder, unauthorizedCleanup, repeatedUnsubscribe, subscriptionOwnership,
+      rotationConfirmation
+    );
+  }, 45_000);
 
   async function handshakeOrder() {
     const fixture = await makeDirectFixture();
@@ -726,7 +682,7 @@ describe("direct handshake and credential lifecycle", () => {
     await closeSocket(other);
   }
 
-  it("closes only the previous credential generation across listeners after rotation confirmation", async () => {
+  async function rotationConfirmation() {
     const fixture = await makeDirectFixture();
     const oldDirect = await connectDirect(fixture);
     await initializeDirect(oldDirect, 1);
@@ -762,7 +718,44 @@ describe("direct handshake and credential lifecycle", () => {
     expect((fixture.service as any).subscriptions.size).toBe(1);
     expect((fixture.service as any).subscriptions.has(newSubscription.result.subscriptionId)).toBe(true);
     await closeSocket(newDirect);
-  });
+  }
+
+  async function authenticatedUpgrade() {
+    const fixture = await makeDirectFixture();
+
+    const missing = await upgradeError(fixture);
+    expect(missing.status).toBe(401);
+    expect(missing.body.code).toBe("UNAUTHORIZED");
+    expect(missing.body.requestId).toMatch(/^req_/);
+    expect(JSON.stringify(missing.body)).not.toContain(fixture.device.deviceToken);
+    expect((await upgradeError(fixture, { token: fixture.pairingToken })).status).toBe(401);
+    expect((await upgradeError(fixture, { token: "not-a-device-token" })).status).toBe(401);
+    expect((await upgradeError(fixture, { path: `${DIRECT_PATH}?token=secret` })).status).toBe(404);
+    expect((await upgradeError(fixture, { path: `${DIRECT_PATH}/` })).status).toBe(404);
+    expect((await upgradeError(fixture, { protocol: V1 })).status).toBe(400);
+    expect((await upgradeError(fixture, { protocol: "pi-racp.v3.jsonrpc" })).status).toBe(400);
+
+    const v2 = await connectDirect(fixture, V2);
+    const initialized = await rpc(v2, 1, "connection/initialize", { protocolVersion: "2.0.0" });
+    expect(initialized.result.protocolVersion).toBe("2.0.0");
+    expect(initialized.result.capabilities.directTransport).toBe(true);
+    expect(initialized.result.capabilities.providerDiscovery).toBe(true);
+    expect((await rpc(v2, 5, "connection/initialize", { protocolVersion: "1.0" })).error.data.code).toBe("PROTOCOL_MISMATCH");
+    notifyInitialized(v2);
+    const ping = await rpc(v2, 2, "connection/ping");
+    expect(ping.result).toMatchObject({ ok: true, pong: true, hostId: fixture.service.hostId });
+    expect(Date.parse(ping.result.serverTime)).toBeGreaterThan(0);
+
+    const devicesBefore = (await fixture.service.tokens.listDevices()).length;
+    const pairClosed = new Promise<number>((resolve) => v2.once("close", (code) => resolve(code)));
+    const pair = await rpc(v2, 6, "connection/pair", { deviceLabel: "must-not-pair" });
+    expect(pair.error.data.code).toBe("FORBIDDEN");
+    expect(await pairClosed).toBe(1008);
+    expect((await fixture.service.tokens.listDevices()).length).toBe(devicesBefore);
+    await expect(fixture.service.tokens.pair(fixture.pairingToken, "still-available")).resolves.toMatchObject({
+      deviceId: expect.any(String)
+    });
+  }
 });
 
 describe("main direct lifecycle and bootstrap trust", () => {

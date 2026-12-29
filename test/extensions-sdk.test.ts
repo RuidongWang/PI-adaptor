@@ -12,9 +12,12 @@ async function sdkFixture() {
   return { root, agentDir, settings };
 }
 describe("extensions SDK 1.3.0", () => {
-  it("loads explicit TS, JS and MJS scripts once without discovery", async () => {
-    await checkScenarios(...variants(["ts", "js", "mjs"], explicitScript));
-  });
+  it("loads only explicit scripts and retains ownership through shutdown", async () => {
+    await checkScenarios(
+      ...variants(["ts", "js", "mjs"], explicitScript),
+      startupAndShutdown, conflictingTools
+    );
+  }, 30_000);
 
   async function explicitScript(suffix: string) {
     const { root, agentDir, settings } = await sdkFixture();
@@ -30,10 +33,6 @@ describe("extensions SDK 1.3.0", () => {
     expect([...loader.getExtensions().extensions[0]!.commands.keys()]).toEqual(["fixture"]);
     expect(await readFile(marker, "utf8")).toBe("import\nfactory\n");
   }
-
-  it("retains initialized extensions and exposes startup, ownership and shutdown semantics", async () => {
-    await checkScenarios(startupAndShutdown, conflictingTools);
-  });
 
   async function startupAndShutdown() {
     const { root, agentDir, settings } = await sdkFixture();

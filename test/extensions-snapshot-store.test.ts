@@ -10,9 +10,12 @@ async function setup() {
 }
 
 describe("extensions snapshot store", () => {
-  it("retains the latest two attempts and isolates orphaned, interrupted and corrupt snapshots", async () => {
-    await checkScenarios(revisionAndRetention, restartAndOrphans, corruptSidecars, partialRecovery);
-  });
+  it("bounds retained attempts and diagnostics and isolates failed snapshots", async () => {
+    await checkScenarios(
+      revisionAndRetention, restartAndOrphans, corruptSidecars, partialRecovery,
+      fieldBounds, serializedSize
+    );
+  }, 30_000);
 
   async function revisionAndRetention() {
     const store = await setup(); expect(await store.get("session")).toEqual({ latestAttempt: null, previousCompleted: null });
@@ -50,10 +53,6 @@ describe("extensions snapshot store", () => {
     expect(await readFile(store.path("session"), "utf8")).toBe("{broken");
     await expect(store.get("session")).rejects.toMatchObject({ code: "INTERNAL" });
   }
-
-  it("bounds diagnostic fields and the serialized snapshot on disk", async () => {
-    await checkScenarios(fieldBounds, serializedSize);
-  });
 
   async function fieldBounds() {
     const store = await setup(), value = snapshot("large", 1, "ready");

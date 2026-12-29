@@ -8,9 +8,9 @@ import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-codin
 import { SkillRegistry } from "../src/skills/registry.js";
 
 describe("skill registry", () => {
-  it("cleans temporary clones and installs pinned history without fetching the default branch", async () => {
-    await checkScenarios(cloneCleanup, pinnedCommit);
-  });
+  it("installs only verified immutable versions and cleans temporary sources", async () => {
+    await checkScenarios(cloneCleanup, pinnedCommit, invalidPaths, directoryVersions);
+  }, 30_000);
 
   async function cloneCleanup() {
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-skill-clone-"));
@@ -84,10 +84,6 @@ exec ${git} ${gitArgs.join(" ")} "\${args[@]}"
       await rm(root, { recursive: true, force: true });
     }
   }
-
-  it("installs and updates immutable directory versions only inside the permitted root", async () => {
-    await checkScenarios(invalidPaths, directoryVersions);
-  });
 
   async function invalidPaths() {
     const root = await mkdtemp(join(tmpdir(), "pi-adaptor-skill-safe-"));

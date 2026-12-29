@@ -63,7 +63,11 @@ export default pi => {
 }
 
 describe("extensions driver", () => {
-  it("pairs SDK completions with verified entries regardless of callback order", () => {
+  it("publishes SDK and worker completions only for verified native entries", async () => {
+    await checkScenarios(sdkCompletionOrdering, workerWrites, verifiedSDKMessage, lostNativeEntry);
+  }, 30_000);
+
+  function sdkCompletionOrdering() {
     const manager = SessionManager.inMemory();
     const failed = vi.fn();
     const commits = observeMessageCommits(manager, failed);
@@ -78,11 +82,7 @@ describe("extensions driver", () => {
     commits.message(tool, notify);
     expect(notify.mock.calls).toEqual([[userId], [toolId], [toolId]]);
     expect(failed).not.toHaveBeenCalled();
-  });
-
-  it("publishes completion only for verified native entries on worker and SDK paths", async () => {
-    await checkScenarios(workerWrites, verifiedSDKMessage, lostNativeEntry);
-  });
+  }
 
   async function workerWrites() {
     const fixture = await driverFixture();
@@ -142,9 +142,13 @@ describe("extensions driver", () => {
     expect((await catalog.history(nativeFile)).at(-1)).toMatchObject({ message: { content: "saved by native Pi" } });
   }
 
-  it("keeps runtime credentials literal without leaking upstream failures in turns or suggestions", async () => {
-    await checkScenarios(literalTurnCredentials, literalSuggestionCredentials);
-  });
+  it("isolates credentials skills and startup diagnostics across loaded extensions", async () => {
+    await checkScenarios(
+      literalTurnCredentials, literalSuggestionCredentials,
+      indexedSkillPrecedence,
+      partialLoadFailures, sessionCreationFailure, conflictingRegistrations, runtimeHookErrors
+    );
+  }, 45_000);
 
   async function literalTurnCredentials() {
     const marker = "fixture-private-model-error";
@@ -188,7 +192,7 @@ describe("extensions driver", () => {
     expect(result).toEqual({ title: "Rename fixture files" });
   }
 
-  it("loads the indexed skill ahead of a same-name default and skips unreadable indexed skills", async () => {
+  async function indexedSkillPrecedence() {
     const fixture = await driverFixture();
     const defaultDir = join(fixture.agentDir, "skills", "demo");
     const managed = join(fixture.root, "indexed");
@@ -207,11 +211,15 @@ describe("extensions driver", () => {
     expect(fixture.requestBody()).toContain("indexed-skill-description");
     expect(fixture.requestBody()).not.toContain("default-skill-description");
     expect(fixture.snapshots.at(-1)?.diagnostics).toContainEqual(expect.objectContaining({ code: "SKILL_SOURCE_UNAVAILABLE", severity: "warning" }));
-  });
+  }
 
-  it("gates SDK tools on successful approval and cleans consecutive rounds", async () => {
-    await checkScenarios(...variants([true, false], approvalDecision), approvalFailure);
-  });
+  it("requires approval before execution and cleans up each stopped round once", async () => {
+    await checkScenarios(
+      ...variants([true, false], approvalDecision), approvalFailure,
+      cancellationCleanup, cancellationBeforeImport,
+      missingApproval, approvalStartupFailure
+    );
+  }, 45_000);
 
   async function approvalDecision(allowed: boolean) {
     const fixture = await driverFixture();
@@ -237,10 +245,6 @@ describe("extensions driver", () => {
     expect(JSON.stringify(fixture.snapshots)).not.toContain("secret");
   }
 
-  it("cancels before import or during execution without a second terminal event", async () => {
-    await checkScenarios(cancellationCleanup, cancellationBeforeImport);
-  });
-
   async function cancellationCleanup() {
     const fixture = await driverFixture({ hang: true });
     const handle = fixture.driver.start(fixture.request);
@@ -262,10 +266,6 @@ describe("extensions driver", () => {
     await expect(readFile(fixture.marker)).rejects.toMatchObject({ code: "ENOENT" });
     expect(fixture.snapshots.at(-1)).toMatchObject({ phase: "failed", diagnostics: [expect.objectContaining({ code: "TURN_CANCELED" })] });
   }
-
-  it("fails closed before prompt when internal approval is missing or fails startup", async () => {
-    await checkScenarios(missingApproval, approvalStartupFailure);
-  });
 
   async function missingApproval() {
     const fixture = await driverFixture();
@@ -290,15 +290,6 @@ describe("extensions driver", () => {
     expect(fixture.snapshots.at(-1)?.phase).toBe("failed");
     expect(JSON.stringify(fixture.snapshots)).not.toContain("sensitive fixture detail");
   }
-
-  it("attributes load and runtime errors to their owners and cleans initialized extensions", async () => {
-    await checkScenarios(
-      partialLoadFailures,
-      sessionCreationFailure,
-      conflictingRegistrations,
-      runtimeHookErrors
-    );
-  });
 
   async function partialLoadFailures() {
     const fixture = await driverFixture({ source: 'export default pi => { pi.on("session_start",()=>{throw new Error("token=supersecret\\n at stack")}); pi.on("session_shutdown",()=>{throw new Error("token=supersecret")}); }' });

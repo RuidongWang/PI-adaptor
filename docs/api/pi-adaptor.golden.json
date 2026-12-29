@@ -759,7 +759,12 @@
     { "jsonrpc": "2.0", "id": 111, "method": "task/notifications", "params": { "enabled": false } },
     { "jsonrpc": "2.0", "id": 112, "method": "task/resolve", "params": { "locator": "21cc5866-868a-4b4b-88a5-1e1fd1142de7" } },
     { "jsonrpc": "2.0", "id": 113, "method": "usage/tokens", "params": {} },
-    { "jsonrpc": "2.0", "id": 114, "method": "session/suggest-title", "params": { "sessionId": "s", "instruction": "Review the changes" } }
+    { "jsonrpc": "2.0", "id": 114, "method": "session/suggest-title", "params": { "sessionId": "s", "instruction": "Review the changes" } },
+    {"jsonrpc":"2.0","id":115,"method":"workspace/read","params":{"projectId":"p"}},
+    {"jsonrpc":"2.0","id":116,"method":"workspace/apply","params":{"projectId":"p","key":"first","action":"bot","name":"Editor","prompt":"Review","expectedRevision":0}},
+    {"jsonrpc":"2.0","id":117,"method":"workspace/preview","params":{"projectId":"p","archive":"eyJmb3JtYXQiOiJwaWJvdC10ZWFtIiwidmVyc2lvbiI6MywiYm90cyI6W3sicmVmIjoiYSIsIm5hbWUiOiJBIiwic3lzdGVtUHJvbXB0IjoiQiJ9XSwiZ3JvdXBzIjpbXX0="}},
+    {"jsonrpc":"2.0","id":118,"method":"workspace/export","params":{"projectId":"p","teamId":"dev"}},
+    {"jsonrpc":"2.0","id":119,"method":"workspace/inbox","params":{}}
   ],
   "responses": [
     {
@@ -1765,7 +1770,12 @@
       "entries": [{ "digest": "cba06b5736faf67e54b07b561eae94395e774c517a7d910a54369e1263ccfbd4", "settledAt": "2026-12-17T09:15:10Z",
         "partial": false, "tokens": { "input": 17, "output": 5, "cacheRead": 3, "cacheWrite": 0, "total": 25 } }]
     } },
-    { "jsonrpc": "2.0", "id": 114, "result": { "title": "Change review" } }
+    { "jsonrpc": "2.0", "id": 114, "result": { "title": "Change review" } },
+    {"jsonrpc":"2.0","id":115,"result":{"projectId":"p","revision":0,"supportsUnlimitedTaskBudget":true,"taskBudgetDefaults":{"maxRequests":0,"maxTokens":0,"maxSeconds":0,"maxRepairs":2},"bots":[],"teams":[],"topics":[],"memories":[],"runs":[],"routines":[],"delegations":[]}},
+    {"jsonrpc":"2.0","id":116,"result":{"projectId":"p","revision":1,"bots":[{"id":"a","name":"Editor","prompt":"Review","version":1,"modelId":"","thinking":"","skill":""}],"teams":[],"topics":[],"memories":[],"runs":[],"routines":[],"delegations":[]}},
+    {"jsonrpc":"2.0","id":117,"result":{"bots":[{"id":"a","name":"A","prompt":"B","version":1,"modelId":"","thinking":"","skill":""}],"teams":[],"warnings":[]}},
+    {"jsonrpc":"2.0","id":118,"result":{"manifest":"{}"}},
+    {"jsonrpc":"2.0","id":119,"result":{"items":[],"truncated":false}}
   ],
   "notifications": [
     {

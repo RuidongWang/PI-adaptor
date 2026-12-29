@@ -97,7 +97,11 @@ afterEach(() => {
 });
 
 describe("provider model discovery URL policy", () => {
-  it("normalizes supported public and loopback URLs without implicit credentials", async () => {
+  it("normalizes only safe credential-free endpoints before connecting", async () => {
+    await checkScenarios(publicAndLoopbackUrls, invalidInputs);
+  }, 30_000);
+
+  async function publicAndLoopbackUrls() {
     for (const [path, expectedPath] of [
       ["", "/models"],
       ["/v1", "/v1/models"],
@@ -127,9 +131,9 @@ describe("provider model discovery URL policy", () => {
       await expect.soft(discover(harness, baseUrl), baseUrl).resolves.toMatchObject({ models: expect.any(Array) });
       expect.soft(harness.connect, baseUrl).toHaveBeenCalledTimes(1);
     }
-  });
+  }
 
-  it("rejects malformed URLs, unsafe hostnames and invalid temporary keys before connecting", async () => {
+  async function invalidInputs() {
     async function rejectInput(baseUrl: string, reason: string, apiKey?: string, label = JSON.stringify(baseUrl)) {
       const harness = makeHarness();
       const endpointRejected = reason === "private_address";
@@ -168,7 +172,7 @@ describe("provider model discovery URL policy", () => {
     for (const [label, key] of Object.entries(invalidKeys)) {
       await rejectInput("https://provider.unit/v1", "api_key", key, label);
     }
-  });
+  }
 });
 
 describe("provider model discovery address policy and DNS pinning", () => {
@@ -185,7 +189,15 @@ describe("provider model discovery address policy and DNS pinning", () => {
       "fe80::1", "febf::1", "fec0::1", "ff02::1", "3fff::1", "5f00::1"
     ]
   };
-  it("validates public, private, mixed and malformed DNS answers before connecting", async () => {
+  it("validates and pins all eligible addresses through retries", async () => {
+    await checkScenarios(
+      addressPolicy,
+      privateMock, configuredProvider, mappedAddresses,
+      pinnedRetry, unpinnedRemote, mappedRemote, canonicalIPv6, literalIP
+    );
+  }, 45_000);
+
+  async function addressPolicy() {
     for (const addresses of Object.values(blockedAddresses)) {
       for (const address of addresses) {
         const harness = makeHarness({ addresses: [address] });
@@ -229,11 +241,7 @@ describe("provider model discovery address policy and DNS pinning", () => {
       code: "ENDPOINT_REJECTED",
       data: expect.objectContaining({ reason: "dns" })
     });
-  });
-
-  it("applies private test and provider allowances only to explicitly eligible addresses", async () => {
-    await checkScenarios(privateMock, configuredProvider, mappedAddresses);
-  });
+  }
 
   async function privateMock() {
     const blocked = makeHarness({ addresses: ["10.0.0.1"] });
@@ -272,10 +280,6 @@ describe("provider model discovery address policy and DNS pinning", () => {
     await expect(discover(harness)).rejects.toMatchObject({ code: "ENDPOINT_REJECTED" });
     expect(harness.connect).not.toHaveBeenCalled();
   }
-
-  it("pins normalized DNS or literal addresses through retries and remote verification", async () => {
-    await checkScenarios(pinnedRetry, unpinnedRemote, mappedRemote, canonicalIPv6, literalIP);
-  });
 
   async function pinnedRetry() {
     const requests: ProviderDiscoveryRequest[] = [];
@@ -357,9 +361,13 @@ describe("provider model discovery address policy and DNS pinning", () => {
 });
 
 describe("provider model discovery HTTPS request", () => {
-  it("selects fixed authentication headers by protocol while preserving SNI and Host", async () => {
-    await checkScenarios(requestIdentity, protocolHeaders, bearerFallback);
-  });
+  it("preserves protocol headers and request deadlines without redirect or fallback", async () => {
+    await checkScenarios(
+      requestIdentity, protocolHeaders, bearerFallback,
+      upstreamFailures,
+      discoveryDeadline
+    );
+  }, 45_000);
 
   async function requestIdentity() {
     const harness = makeHarness();
@@ -411,7 +419,7 @@ describe("provider model discovery HTTPS request", () => {
     }
   }
 
-  it("never follows redirects and maps upstream and connection failures to fixed errors", async () => {
+  async function upstreamFailures() {
     for (const statusCode of [300, 301, 302, 303, 307, 308]) {
       const label = `HTTP ${statusCode}`;
       const harness = makeHarness({
@@ -448,9 +456,9 @@ describe("provider model discovery HTTPS request", () => {
         data: expect.objectContaining({ reason })
       });
     }
-  });
+  }
 
-  it("uses one 7 second deadline across DNS and connection, and aborts the active operation", async () => {
+  async function discoveryDeadline() {
     vi.useFakeTimers();
     let signal: AbortSignal | undefined;
     const lookup: ProviderDiscoveryLookup = () => new Promise((resolve) => {
@@ -474,13 +482,17 @@ describe("provider model discovery HTTPS request", () => {
     await vi.advanceTimersByTimeAsync(1);
     await assertion;
     expect(signal?.aborted).toBe(true);
-  });
+  }
 });
 
-describe("provider model discovery response limits and errors", () => {
-  it("enforces declared and decoded size limits and rejects invalid or empty responses", async () => {
-    await checkScenarios(decodedLimit, declaredLimit, decompressedLimit, invalidResponses);
-  });
+describe("provider model discovery responses", () => {
+  it("normalizes valid models within response limits without exposing upstream details", async () => {
+    await checkScenarios(
+      decodedLimit, declaredLimit, decompressedLimit, invalidResponses,
+      errorRedaction,
+      modelMetadata, responseEnvelopes, firstUniqueModels, missingEffortDefault
+    );
+  }, 45_000);
 
   async function decodedLimit() {
     const prefix = Buffer.from(JSON.stringify({ data: [{ id: "exact-limit" }] }));
@@ -550,7 +562,7 @@ describe("provider model discovery response limits and errors", () => {
     }
   }
 
-  it("never includes an API key, upstream body, endpoint, or remoteIP in results/errors/logs", async () => {
+  async function errorRedaction() {
     const apiKey = "sk-super-secret-temporary";
     const spies = [console.log, console.info, console.warn, console.error].map((method) =>
       vi.spyOn(console, method.name as "log").mockImplementation(() => undefined)
@@ -577,13 +589,7 @@ describe("provider model discovery response limits and errors", () => {
     expect(JSON.stringify(result)).not.toContain(apiKey);
     expect(result).not.toHaveProperty("baseUrl");
     expect(result).not.toHaveProperty("remoteIP");
-  });
-});
-
-describe("provider model discovery ProviderModel parsing", () => {
-  it("normalizes supported envelopes and effort defaults before deduplication, limits and sorting", async () => {
-    await checkScenarios(modelMetadata, responseEnvelopes, firstUniqueModels, missingEffortDefault);
-  });
+  }
 
   async function modelMetadata() {
     const harness = makeHarness({

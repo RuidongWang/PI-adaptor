@@ -12,7 +12,11 @@ import { TurnEvidence } from "../src/server/turn-report.js";
 import { sha256 } from "../src/util/id.js";
 import { TokenUsage } from "../src/server/token-usage.js";
 
-it("records token usage once across replay, deletion and restart", async () => {
+it("replays task reports and receipts with verified usage changes and test outcomes", async () => {
+  await checkScenarios(usageAccounting, assertionEvidence, workspaceChanges, receiptRecovery);
+}, 45_000);
+
+async function usageAccounting() {
   const driver = {
     appendsPrompt: false,
     start(request: AgentTurnRequest) {
@@ -72,9 +76,13 @@ it("records token usage once across replay, deletion and restart", async () => {
       expect(history.page({ epoch: start.epoch, after: 250 })).toMatchObject({ entries: [{ digest: sha256("250") }], hasMore: false });
     } finally { history.close(); }
   } finally { await host.shutdown(); await rm(root, { recursive: true, force: true }); }
-});
+}
 
-it("binds private notification locators to the original device and rechecks resolved approvals", async () => {
+it("limits reminder retries and approval links to the current authorized device", async () => {
+  await checkScenarios(notificationScope, retryTimeout, durableDelivery);
+}, 30_000);
+
+async function notificationScope() {
   const fixture = await hostFixture();
   const { root, auth, sessionId, config } = fixture;
   await fixture.service.shutdown();
@@ -118,11 +126,7 @@ it("binds private notification locators to the original device and rechecks reso
     await host.handle("connection/revoke", { deviceId: settings.deviceId }, auth);
     await expect(host.handle("task/resolve", { locator }, auth)).rejects.toMatchObject({ code: "NOT_FOUND" });
   } finally { await host.shutdown(); vi.unstubAllGlobals(); await rm(root, { recursive: true, force: true }); }
-});
-
-it("reports only in-window workspace changes and verified Vitest results matching process status", async () => {
-  await checkScenarios(assertionEvidence, workspaceChanges);
-});
+}
 
 async function assertionEvidence() {
   async function verify(passed: boolean, exit: number, truncated = false) {
@@ -145,10 +149,6 @@ async function assertionEvidence() {
     expect.soft(await verify(passed, exit, truncated), JSON.stringify({ passed, exit, truncated })).toMatchObject(expected);
   }
 }
-
-it("deduplicates durable reminders, retries timeouts and stops delivery on expiry or revocation", async () => {
-  await checkScenarios(retryTimeout, durableDelivery);
-});
 
 async function notificationSettings() {
   const root = await makeTempDirectory("pi-task-notifications-");
@@ -189,7 +189,7 @@ async function retryTimeout() {
   }
 }
 
-it("pages turns without leaking cursors and reconciles a lost receipt without resubmission", async () => {
+async function receiptRecovery() {
   const fixture = await hostFixture();
   const { service, auth, sessionId, root } = fixture;
   const other = { device: { ...auth.device, deviceId: "other" } };
@@ -221,7 +221,7 @@ it("pages turns without leaking cursors and reconciles a lost receipt without re
     expect(await service.handle("turn/list", {}, auth)).toMatchObject({ turns: [] });
     await expect(service.handle("turn/report", { turnId, sessionId }, auth)).rejects.toMatchObject({ code: "NOT_FOUND" });
   } finally { await service.shutdown(); await rm(root, { recursive: true, force: true }); }
-});
+}
 
 async function workspaceChanges() {
   const root = await makeTempDirectory("pi-task-review-");

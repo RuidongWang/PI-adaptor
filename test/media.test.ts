@@ -14,9 +14,13 @@ async function blobFixture(prefix = "pi-adaptor-media-") {
 }
 
 describe("blob store", () => {
-  it("repairs imported bytes and retries completion without losing staged or committed data", async () => {
-    await checkScenarios(reimportCorruptBlob, retryCompletion);
-  });
+  it("validates and repairs uploads without losing concurrent references or touching external paths", async () => {
+    await checkScenarios(
+      reimportCorruptBlob, retryCompletion,
+      concurrentRegistrations, imageLifecycle, sharedImages,
+      invalidUpload, malformedDigest, poisonedIndex
+    );
+  }, 45_000);
 
   async function reimportCorruptBlob() {
     const { root, store } = await blobFixture("pi-media-repair-");
@@ -54,10 +58,6 @@ describe("blob store", () => {
     expect(await restarted.complete(created.id, hash)).toMatchObject({ id: created.id, state: "ready" });
     await expect(stat(part)).rejects.toMatchObject({ code: "ENOENT" });
   }
-
-  it("preserves concurrent registrations and shared blobs through upload, import and garbage collection", async () => {
-    await checkScenarios(concurrentRegistrations, imageLifecycle, sharedImages);
-  });
 
   async function concurrentRegistrations() {
     const { store } = await blobFixture("pi-adaptor-media-race-");
@@ -107,10 +107,6 @@ describe("blob store", () => {
       code: "NOT_FOUND"
     });
   }
-
-  it("rejects invalid digest, size and legacy paths without accessing external files", async () => {
-    await checkScenarios(invalidUpload, malformedDigest, poisonedIndex);
-  });
 
   async function invalidUpload() {
     const { store } = await blobFixture();

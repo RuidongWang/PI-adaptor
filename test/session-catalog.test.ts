@@ -14,9 +14,12 @@ async function sessionFile(id: string) {
 }
 
 describe("native session catalog", () => {
-  it("invalidates stale session history and protects damaged or concurrently edited files", async () => {
-    await checkScenarios(activeHistory, modifiedFile, branchParse, truncatedFile, staleWriter);
-  });
+  it("projects real branches without overwriting changed or damaged history", async () => {
+    await checkScenarios(
+      activeHistory, modifiedFile, branchParse, truncatedFile, staleWriter,
+      nativeSessionLifecycle
+    );
+  }, 30_000);
 
   async function activeHistory() {
     const { catalog, file } = await sessionFile("branched");
@@ -88,7 +91,7 @@ describe("native session catalog", () => {
     expect(SessionManager.open(file).getLeafId()).toBe(entry);
   }
 
-  it("scans, appends, renames, and branches real Pi v3 sessions", async () => {
+  async function nativeSessionLifecycle() {
     const root = await makeTempDirectory("pi-adaptor-session-");
     const cwd = join(root, "project");
     const sessions = join(root, "sessions");
@@ -120,5 +123,5 @@ describe("native session catalog", () => {
     const child = await catalog.branch(file!, first, undefined, "Named branch");
     expect(child).not.toBe(file);
     expect((await catalog.scan()).find(session => session.path === child)).toMatchObject({ title: "Named branch", readOnlyReason: null });
-  });
+  }
 });

@@ -40,7 +40,7 @@ are adopted incrementally.
 The main listener binds to `127.0.0.1`. Reach it through the SSH `direct-tcpip`
 tunnel; do not expose that port publicly. Optional direct WSS has a separate TLS listener.
 
-PI-adaptor 0.3.0 advertises optional RACP capabilities including
+PI-adaptor 0.4.0 advertises optional RACP capabilities including
 `sessionPagination` for bounded snapshots, `sessionActivity` for live list state, `turnSteering` for text
 that reaches an existing Pi turn (separate from the follow-up queue), and
 `promptEnhancement` for a draft-only completion with the bound model and no
@@ -65,13 +65,19 @@ PI-IOS 0.2.2 introduced the per-turn `persistentMode` switch. With `persistentAu
 
 The defaults are two hours, one million reported tokens and 100 requests across all stages. On a Host advertising `persistentUnlimitedBudget`, use zero for an unlimited persistent limit. With both time and tokens unlimited, the request limit also defaults to unlimited. You can still set an explicit request cap. Usage tracking, approval rules, stalled-work detection and provider limits still apply.
 
-PI-adaptor 0.3.0 advertises `persistentEditing` to PI-IOS 0.3.0 and accepts `turn/update-persistent` for queued, running and resumable tasks. The client can compare the first submission with the current goal, checks and settings. Live edits preserve usage and evidence. A changed goal triggers replanning, and an outdated review cannot complete the updated task. Editing a checkpoint leaves it paused.
+Since 0.3.0, PI-adaptor advertises `persistentEditing` to compatible PI-IOS clients and accepts `turn/update-persistent` for queued, running and resumable tasks. The client can compare the first submission with the current goal, checks and settings. Live edits preserve usage and evidence. A changed goal triggers replanning, and an outdated review cannot complete the updated task. Editing a checkpoint leaves it paused.
 
 A disconnected phone does not interrupt execution. Timers and authenticated events can wake a waiting turn. After a pause or an unconfirmed restart, check the workspace and confirm the checkpoint before resuming with fresh credentials. See [the protocol and examples](docs/api/pi-adaptor.md#813-持续执行).
 
+### Bot workspace
+
+PI-IOS 0.4.0 discovers the optional `workspace` capability. An owner device gets a separate board for each accessible project. A discussion is not an execution grant. Private and group messages, explicit memory, reusable teams and scheduled drafts do not add entries to a Pi session. The workspace stores content in the service data directory, so protect that directory and its backups.
+
+The tool-free model path supports independent text drafts, a merge and separate verification and review. Final confirmation applies only to the reviewed content. The host never overwrites a pre-existing file and never starts shell commands from a role, template or check. A routine normally creates a draft. Document-only delegation is optional, bounded and held in memory until expiry, revocation, exhaustion or restart. See [workspace methods and limits](docs/api/pi-adaptor.md#84-bot-工作空间).
+
 ## Release and install
 
-Before upgrading to 0.3.0, finish active turns, stop the service and back up the entire data directory. Include any custom session directories. On first startup, the service imports previous turn and idempotency records into `data/meta/host-state.sqlite`. The retained JSON files only contain pre-upgrade state. If you roll back, restore the corresponding backup with the service stopped.
+Before upgrading to 0.4.0, finish active turns, stop the service and back up the entire data directory. Include any custom session directories. On first startup, the service adds workspace tables and, if necessary, imports previous turn and idempotency records into `data/meta/host-state.sqlite`. The retained JSON files only contain pre-upgrade state. If you roll back, restore the corresponding backup with the service stopped.
 
 New project registration and directory browsing default to the service account’s home directory. Set `projectRoot` in `config.json` to an absolute path for projects stored elsewhere. Service data and credentials stay private.
 
@@ -81,21 +87,21 @@ The headless Linux packages do not require X11. The bundler removes the TUI’s 
 # Version comes from package.json (single source); the script refuses to build
 # bytes whose runtime version differs from host-release.json.
 scripts/build-release.sh
-# -> release/pi-adaptor-0.3.0-linux-x64.tar.gz(+.sha256)
-# -> release/pi-adaptor-0.3.0-linux-arm64.tar.gz(+.sha256)
+# -> release/pi-adaptor-0.4.0-linux-x64.tar.gz(+.sha256)
+# -> release/pi-adaptor-0.4.0-linux-arm64.tar.gz(+.sha256)
 
 # The immutable release directory includes the full asset SHA-256.
 scripts/install.sh --install \
-  --bundle /absolute/path/pi-adaptor-0.3.0-linux-arm64 \
+  --bundle /absolute/path/pi-adaptor-0.4.0-linux-arm64 \
   --home "$HOME/.pi-adaptor" \
-  --version 0.3.0 \
+  --version 0.4.0 \
   --target linux-arm64 \
   --asset-sha256 <64-lowercase-hex> \
   --manifest-sha256 <64-lowercase-hex>
 ```
 
 `install.sh` publishes into
-`~/.pi-adaptor/releases/0.3.0-<full asset sha256>` and atomically replaces
+`~/.pi-adaptor/releases/0.4.0-<full asset sha256>` and atomically replaces
 `~/.pi-adaptor/current`. It also implements `--verify` and `--rollback` as
 defined in `docs/api/pi-adaptor-install-release.md`. The generated bootstrap
 uses the architecture-specific tarball selected from the server's `uname -m`.
@@ -117,11 +123,11 @@ jq '{step,status,error}' "$HOME/.pi-adaptor/.bootstrap/state.json"
 ```
 
 The expected active directory ends in
-`releases/0.3.0-<full asset sha256>`, the package is
-`@pi-ios/pi-adaptor 0.3.0`, the unit is active, and `ExecStart` contains
+`releases/0.4.0-<full asset sha256>`, the package is
+`@pi-ios/pi-adaptor 0.4.0`, the unit is active, and `ExecStart` contains
 `~/.pi-adaptor/current/dist/main.js`. A successful bootstrap state also has
 `status=ok` and an `error=null`; the app should report RACP
-`server.name=pi-adaptor` and `server.version=0.3.0`.
+`server.name=pi-adaptor` and `server.version=0.4.0`.
 
 ### Publishing
 

@@ -17,7 +17,17 @@ async function setup(driver?: SnapshotDriver) {
   return fixture;
 }
 describe("extensions API", () => {
-  it("enforces authenticated read-only extension queries and sanitized errors", async () => {
+  it("scopes extension reads and snapshot lifetimes to the authenticated session", async () => {
+    await checkScenarios(
+      authorizedReadOnlyQueries,
+      snapshotOrdering, queuedRoundCleanup,
+      restartRecovery, failedProjectDeletion, uncertainSync, resumeCommittedCleanup,
+      branchIsolation, concurrentDeletion,
+      gracefulShutdown, failedDriverConstruction
+    );
+  }, 75_000);
+
+  async function authorizedReadOnlyQueries() {
     const { service, auth, sessionId } = await setup();
     expect.soft((await service.initialize({ protocolVersion: "2.0.0" })).capabilities).toMatchObject({ extensionInventory: true, sessionExtensions: true, extensionManagement: false, extensionUI: false });
     await expect.soft(service.initialize({ protocolVersion: "1.0" })).rejects.toMatchObject({ code: "PROTOCOL_MISMATCH" });
@@ -43,11 +53,7 @@ describe("extensions API", () => {
     await expect.soft(service.handle("session/extensions", { sessionId }, auth)).rejects.toMatchObject({ code: "INTERNAL", message: "Extension snapshot is unreadable or corrupt." });
     expect.soft(await service.meta.getSession(sessionId)).toEqual(before);
     expect.soft(service.journal.currentCursor()).toEqual(cursor);
-  });
-
-  it("serializes round snapshots and ignores callbacks after cleanup", async () => {
-    await checkScenarios(snapshotOrdering, queuedRoundCleanup);
-  });
+  }
 
   async function snapshotOrdering() {
     const driver = new SnapshotDriver();
@@ -78,10 +84,6 @@ describe("extensions API", () => {
     driver.release[0]!(); await vi.waitFor(() => expect(driver.requests).toHaveLength(2), { timeout: 5_000 });
     driver.release[1]!(); await vi.waitFor(() => expect(inspectTurns(service).executingDrivers.size).toBe(0), { timeout: 5_000 });
   }
-
-  it("recovers extension results according to the project deletion commit boundary", async () => {
-    await checkScenarios(restartRecovery, failedProjectDeletion, uncertainSync, resumeCommittedCleanup);
-  });
 
   async function restartRecovery() {
     const { service, auth, sessionId, projectId, config } = await setup();
@@ -166,10 +168,6 @@ describe("extensions API", () => {
     } finally { await restarted.shutdown(); }
   }
 
-  it("isolates extension snapshots during branch and concurrent deletion", async () => {
-    await checkScenarios(branchIsolation, concurrentDeletion);
-  });
-
   async function branchIsolation() {
     const { service, auth, sessionId } = await setup(new SnapshotDriver());
     await service.handle("turn/start", { sessionId, input: { text: "branch fixture" } }, auth);
@@ -196,10 +194,6 @@ describe("extensions API", () => {
     expect(driver.requests).toHaveLength(0);
     expect((await service.extensionSnapshots.get(sessionId)).latestAttempt).toBeNull();
   }
-
-  it("releases execution slots and waits for cleanup before shutdown", async () => {
-    await checkScenarios(gracefulShutdown, failedDriverConstruction);
-  });
 
   async function gracefulShutdown() {
     const driver = new SnapshotDriver(true), { service, auth, sessionId } = await setup(driver);
@@ -251,7 +245,11 @@ describe("extensions API", () => {
 });
 
 describe("host committed results", () => {
-  it("preserves project and session revisions in replay and accepts only valid journal cursors", async () => {
+  it("checks committed revisions cursors and attachment contents on replay", async () => {
+    await checkScenarios(replayRevisions, keyedAttachmentReplay);
+  }, 30_000);
+
+  async function replayRevisions() {
     const { service, auth, config, sessionId, projectId } = await setup();
     const firstParams = { projectId, label: "Alpha", context: { requestId: "first", idempotencyKey: "first" } };
     const firstProject = await service.handle("project/update", firstParams, auth) as { project: { label: string } };
@@ -283,9 +281,9 @@ describe("host committed results", () => {
     }
     await expect(service.handle("events/subscribe", { scope: "host", after: current }, auth))
       .resolves.toMatchObject({ starting: current, replayComplete: true, replay: [] });
-  });
+  }
 
-  it("revalidates attachment contents before acknowledging a keyed completion retry", async () => {
+  async function keyedAttachmentReplay() {
     const { service, auth, config, sessionId } = await setup();
     const bytes = Buffer.from("fixture image");
     const sha256 = createHash("sha256").update(bytes).digest("hex");
@@ -302,5 +300,5 @@ describe("host committed results", () => {
     await expect(service.handle("attachment/complete", params, auth)).rejects.toMatchObject({ code: "CONFLICT" });
     await writeFile(path, bytes);
     await expect(service.handle("attachment/complete", params, auth)).resolves.toEqual(first);
-  });
+  }
 });

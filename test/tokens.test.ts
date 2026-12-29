@@ -12,9 +12,16 @@ async function makeStore() {
 }
 
 describe("token store", () => {
-  it("scopes device authentication and enforces single-use pairing, expiry, storage and revocation", async () => {
-    await checkScenarios(pairOnce, expiryAndRevocation, readOnlyAuthentication, concurrentPairAndRevoke, independentStores);
-  });
+  it("authenticates only valid device generations through pairing rotation and restart", async () => {
+    await checkScenarios(
+      pairOnce,
+      expiryAndRevocation,
+      readOnlyAuthentication,
+      concurrentPairAndRevoke,
+      independentStores,
+      rotationOverlap, unconfirmedRotation
+    );
+  }, 30_000);
 
   async function readOnlyAuthentication() {
     const { root, store } = await makeStore();
@@ -94,10 +101,6 @@ describe("token store", () => {
       store.authenticate(paired.deviceToken, new Date("2026-01-01T00:02:00Z"))
     ).rejects.toMatchObject({ code: "UNAUTHORIZED" });
   }
-
-  it("keeps old credentials until confirmed rotation and discards unconfirmed rotation on restart", async () => {
-    await checkScenarios(rotationOverlap, unconfirmedRotation);
-  });
 
   async function pendingRotation() {
     const { root, store } = await makeStore();
