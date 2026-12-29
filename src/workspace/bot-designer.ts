@@ -1,5 +1,4 @@
 import { obj } from "../server/request-params.js";
-import type { Invocation } from "./model.js";
 import { binding, bot, conflict, field, find, invalid, type Board, type BotDesign, type Input } from "./state.js";
 
 export const designInstruction = [
@@ -14,7 +13,7 @@ export const designInstruction = [
   "Do not include credentials, permissions, scripts, model settings, contracts or claims that a bot has been created."
 ].join("\n");
 
-export function botDesignRequest(b: Board, p: Input): Invocation {
+export function botDesignRequest(b: Board, p: Input) {
   const chief = find(b.bots, b.chiefId);
   const topic = find(b.topics, field(p.topicId));
   if (p.teamId || (p.botId && p.botId !== chief.id)) invalid("only the project chief may design a bot");
@@ -37,7 +36,7 @@ export function botDesignRequest(b: Board, p: Input): Invocation {
   }
   if (!messages.some(m => m.role === "user")) invalid("a user message is required");
   const existingNames = [...new Set(b.bots.map(bot => bot.name))].slice(0, 64);
-  return { ...binding(p), bot: structuredClone(chief), kind: "design", limit: 2048, data: { text, messages, existingNames } };
+  return { ...binding(p), bot: structuredClone(chief), kind: "design" as const, limit: 2048, data: { text, messages, existingNames } };
 }
 
 export function parseBotDesign(text: string): { name: string; prompt: string; skill: string } {

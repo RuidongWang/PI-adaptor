@@ -1,5 +1,4 @@
-import { active, terminal, type Board, type Run } from "./state.js";
-import type { Scope } from "./store.js";
+import { active, terminal, type Board, type Run, type Scope } from "./state.js";
 
 const inboxLimit = 80;
 

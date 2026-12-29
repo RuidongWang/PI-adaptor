@@ -3,10 +3,10 @@ import { isDeepStrictEqual } from "node:util";
 import { HostError } from "../errors.js";
 import { HostState, transaction } from "../server/host-state.js";
 import { WorkspaceActivity } from "./activity.js";
-import { budget, conflict, emptyBoard, normalizeBoard, type Board } from "./state.js";
+import { budget, conflict, emptyBoard, normalizeBoard, type Board, type Scope } from "./state.js";
 import { libraryOf, mergeLibraries, withLibrary, type Library } from "./library.js";
 
-export type Scope = { owner: string; projectId: string };
+export type { Scope } from "./state.js";
 export type Receipt = { key: string; digest: string };
 export function scopeKey(s: Scope) { return JSON.stringify([s.owner, s.projectId]); }
 

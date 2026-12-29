@@ -3,6 +3,7 @@ import { uuid } from "../util/id.js";
 import { obj } from "../server/request-params.js";
 
 export type Input = Record<string, unknown>;
+export type Scope = { owner: string; projectId: string };
 export type Binding = { providerId: string; modelId: string; baseUrl: string };
 export type Bot = { id: string; name: string; prompt: string; skill: string; modelId: string; thinking: string; version: number;
   providerId?: string; baseUrl?: string };
