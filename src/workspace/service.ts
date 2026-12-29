@@ -47,9 +47,7 @@ export class Workspace {
   }
   start(existingProjects?: ReadonlySet<string>) {
     this.store.open(existingProjects);
-    for (const scope of this.store.scopes()) {
-      if (existingProjects && !existingProjects.has(scope.projectId)) continue;
-      const board = this.store.read(scope);
+    for (const { scope, board } of this.store.restore(existingProjects)) {
       let changed = interruptReview(board, "主机重启，复盘已中断，未自动重试。");
       if (interruptDesign(board, "主机重启，请重新生成助手。")) changed = true;
       for (const r of board.runs) {
@@ -104,20 +102,14 @@ export class Workspace {
   /** Never send prompts, discussion snippets, file paths or delivery contents into the cross-project cache. */
   private async inbox(owner: string) {
     if (this.stopping || !await this.deps.authorized(owner)) throw new HostError("UNAUTHORIZED");
-    const items = [];
-    for (const scope of this.store.scopes()) {
-      if (scope.owner !== owner) continue;
-      try { await this.deps.project(scope.projectId); } catch { continue; }
+    const visible: string[] = [];
+    for (const projectId of this.store.activity.inboxProjects(owner)) {
+      try { await this.deps.project(projectId); } catch { continue; }
       if (this.stopping) throw unavailable();
-      for (const r of this.store.read(scope).runs) {
-        const { id, createdAt, status, taskRevision, attempt, requests, tokens } = r;
-        items.push({ id, projectId: scope.projectId, createdAt, status, taskRevision, attempt, requests, tokens,
-          routine: !!r.routineId, rank: terminal(r) ? 2 : active(r) ? 1 : 0 });
-      }
+      visible.push(projectId);
     }
     if (!await this.deps.authorized(owner)) throw new HostError("UNAUTHORIZED");
-    items.sort((a, b) => a.rank - b.rank || b.createdAt - a.createdAt || a.id.localeCompare(b.id));
-    return { items: items.slice(0, 80).map(({ rank, ...item }) => item), truncated: items.length > 80 };
+    return this.store.activity.inbox(owner, visible);
   }
   async request(owner: string, method: string, p: Input) {
     if (method === "workspace/inbox") return this.inbox(owner);
@@ -551,10 +543,9 @@ export class Workspace {
         this.store.commit(grant.scope, b);
       });
     }
-    for (const scope of this.store.scopes()) {
+    for (const scope of this.store.activity.due(now)) {
       if (this.stopping) return;
       const due = (r: Routine) => r.enabled && r.nextAt <= now;
-      if (!this.store.read(scope).routines.some(due)) continue;
       await this.gates.run(scope.owner, async () => {
         await this.root(scope);
         const b = this.store.read(scope);

@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { HostError } from "../errors.js";
 import { HostState, transaction } from "../server/host-state.js";
+import { WorkspaceActivity } from "./activity.js";
 import { budget, conflict, emptyBoard, normalizeBoard, type Board } from "./state.js";
 import { libraryOf, mergeLibraries, withLibrary, type Library } from "./library.js";
 
@@ -17,6 +18,7 @@ function checkSize(board: Board) {
  * Their revision sum increases on either kind of write, without invalidating unrelated project work.
  */
 export class SpaceStore {
+  readonly activity = new WorkspaceActivity();
   private readonly state: HostState;
   private db!: DatabaseSync;
   constructor(dataDir: string, private readonly notify: (scope: Scope, revision: number) => Promise<void>) {
@@ -51,6 +53,14 @@ export class SpaceStore {
       const [owner, projectId] = JSON.parse(String(row.scope)) as [string, string];
       return { owner, projectId };
     });
+  }
+  *restore(existingProjects?: ReadonlySet<string>) {
+    for (const scope of this.scopes()) {
+      if (existingProjects && !existingProjects.has(scope.projectId)) continue;
+      const board = this.read(scope);
+      this.activity.update(scope, board);
+      yield { scope, board };
+    }
   }
   private projects(owner: string): Board[] {
     return this.db.prepare("SELECT body FROM spaces WHERE json_extract(scope,'$[0]')=? ORDER BY revision DESC, scope")
@@ -120,7 +130,8 @@ export class SpaceStore {
       if (receipt) this.db.prepare("INSERT INTO space_receipts VALUES(?,?,?)").run(key, receipt.key, receipt.digest);
     });
     board.revision++;
+    this.activity.update(scope, board);
     void this.notify(scope, board.revision).catch(() => undefined);
   }
-  close() { this.state.close(); }
+  close() { this.activity.clear(); this.state.close(); }
 }

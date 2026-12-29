@@ -80,6 +80,10 @@ export class ProviderStore {
     return this.document.load();
   }
 
+  private async draft(): Promise<ProviderFile> {
+    return structuredClone(await this.load());
+  }
+
   private save(value: ProviderFile): Promise<void> {
     return this.document.save(value);
   }
@@ -87,6 +91,7 @@ export class ProviderStore {
   private view(record: ProviderRecord) {
     return {
       ...record,
+      models: structuredClone(record.models),
       apiKey: undefined,
       // The key is not stored server-side, so "has an API key" now means "this
       // provider requires a client-supplied key at turn/start". Keeping it true
@@ -111,7 +116,7 @@ export class ProviderStore {
       if (input.authKind === "none" && input.apiKey) {
         throw new HostError("INVALID_ARGUMENT", "apiKey is forbidden for none provider");
       }
-      const data = await this.load();
+      const data = await this.draft();
       if (data.providers.some((entry) => entry.vendorKey === input.vendorKey)) {
         throw new HostError("CONFLICT", "provider vendorKey already exists");
       }
@@ -133,7 +138,7 @@ export class ProviderStore {
     const input = checkedInput("update", raw);
     return this.writes.run(async () => {
       await assertProviderEndpoint(input.baseUrl, this.endpointPolicy);
-      const data = await this.load();
+      const data = await this.draft();
       const record = data.providers.find((entry) => entry.id === id);
       if (!record) throw new HostError("NOT_FOUND", "provider not found");
       if (data.providers.some(entry => entry.id !== id && entry.vendorKey === input.vendorKey)) {
@@ -152,7 +157,7 @@ export class ProviderStore {
 
   async delete(id: string): Promise<boolean> {
     return this.writes.run(async () => {
-      const data = await this.load();
+      const data = await this.draft();
       const index = data.providers.findIndex((entry) => entry.id === id);
       if (index < 0) throw new HostError("NOT_FOUND", "provider not found");
       data.providers.splice(index, 1);

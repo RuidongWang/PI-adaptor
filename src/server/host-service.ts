@@ -92,6 +92,7 @@ class HostProviderDiscoveryError extends HostError {
 
 type Subscription = {
   id: string;
+  deviceId: string;
   scope: "host" | "session";
   sessionId: string | undefined;
   sink?: EventSink;
@@ -123,6 +124,7 @@ export class HostService {
   private shutdownPromise: Promise<void> | undefined;
   private readonly inFlight = new Set<Promise<unknown>>();
   private readonly subscriptions = new Map<string, Subscription>();
+  private catalogRevision = 0;
   private fileRequests = 0;
   private readonly idempotency: IdempotencyStore;
   private readonly turnStore: TurnStore;
@@ -214,7 +216,9 @@ export class HostService {
         return root;
       },
       authorized: async owner => (await this.tokens.listDevices()).some(d => d.deviceId === owner && !d.revokedAt && d.role === "owner"),
-      notify: async (_, revision) => { await this.trackWork(this.emit("host", "host.changed", { entities: ["workspace"], revision })); }
+      notify: async ({ owner }, revision) => {
+        await this.trackWork(this.emit("host", "host.changed", { entities: ["workspace"], revision }, {}, owner));
+      }
     });
   }
 
@@ -464,7 +468,7 @@ export class HostService {
           return this.idempotency.run(key, method, digest, () => branch(), auth.device.deviceId, undefined, () => branch(true));
         }
         const recover = method === "session/delete" ? () => this.sessionService.deleteSession(params)
-          : method === "project/delete" ? () => this.sessionService.deleteProject(params, true)
+          : method === "project/delete" ? () => this.deleteProject(params, true)
           : undefined;
         return this.idempotency.run<unknown>(
           key,
@@ -480,6 +484,19 @@ export class HostService {
       }
     }
     return this.dispatch(method, params, auth, effects);
+  }
+
+  private async publishCatalogChange<Result>(entity: "projects" | "providers", result: Result): Promise<Result> {
+    this.catalogRevision = Math.max(this.catalogRevision + 1, Date.now());
+    await this.emit("host", "host.changed", { entities: [entity], revision: this.catalogRevision })
+      .catch(() => console.warn("Could not publish catalog change", entity));
+    return result;
+  }
+
+  private async deleteProject(params: Record<string, unknown>, recoverOnly = false) {
+    const result = await this.sessionService.deleteProject(params, recoverOnly);
+    await this.workspace.invalidate(scope => scope.projectId === result.projectId);
+    return this.publishCatalogChange("projects", result);
   }
 
   private async dispatch(
@@ -544,7 +561,7 @@ export class HostService {
       case "project/register": {
         const path = await this.sessionService.projectDirectory(str(params.path, "path"));
         const label = typeof params.label === "string" ? params.label : path.split("/").pop() ?? path;
-        return { project: await this.meta.registerProject(path, label) };
+        return this.publishCatalogChange("projects", { project: await this.meta.registerProject(path, label) });
       }
       case "project/update": {
         const changes: { label?: string; archived?: boolean } = {};
@@ -552,13 +569,10 @@ export class HostService {
         if (typeof params.archived === "boolean") changes.archived = params.archived;
         const project = await this.meta.updateProject(str(params.projectId, "projectId"), changes);
         if (project.archived) await this.workspace.invalidate(s => s.projectId === project.id);
-        return { project };
+        return this.publishCatalogChange("projects", { project });
       }
-      case "project/delete": {
-        const result = await this.sessionService.deleteProject(params);
-        await this.workspace.invalidate(s => s.projectId === result.projectId);
-        return result;
-      }
+      case "project/delete":
+        return this.deleteProject(params);
       case "session/list":
         return this.sessionService.listPage(params, auth.device.deviceId);
       case "session/search":
@@ -589,7 +603,7 @@ export class HostService {
       case "session/delete":
         return this.sessionService.deleteSession(params);
       case "events/subscribe":
-        return this.subscribe(params);
+        return this.subscribe(params, auth.device.deviceId);
       case "events/unsubscribe":
         str(params.subscriptionId, "subscriptionId");
         return { unsubscribed: true };
@@ -637,17 +651,17 @@ export class HostService {
       case "provider/list":
         return { providers: await this.providers.list(), revision: 1 };
       case "provider/create":
-        return { provider: await this.providers.create(params.provider) };
+        return this.publishCatalogChange("providers", { provider: await this.providers.create(params.provider) });
       case "provider/update":
-        return {
+        return this.publishCatalogChange("providers", {
           provider: await this.providers.update(str(params.providerId, "providerId"), params.provider)
-        };
+        });
       case "provider/delete": {
         const providerId = str(params.providerId, "providerId");
         if (str(params.confirmProviderId, "confirmProviderId") !== providerId) {
           throw new HostError("INVALID_ARGUMENT", "provider confirmation does not match");
         }
-        return { deleted: await this.providers.delete(providerId) };
+        return this.publishCatalogChange("providers", { deleted: await this.providers.delete(providerId) });
       }
       case "provider/test": {
         const providerId = str(params.providerId, "providerId");
@@ -837,14 +851,14 @@ export class HostService {
     }
   }
 
-  private subscribe(params: Record<string, unknown>) {
+  private subscribe(params: Record<string, unknown>, deviceId: string) {
     const scope = params.scope === "host" ? "host" : "session";
     const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
     const after = (params.after ?? null) as Cursor | null;
     const starting = this.journal.currentCursor();
-    const replay = this.journal.replay(scope, sessionId, after);
+    const replay = this.journal.replay(scope, sessionId, after, deviceId);
     const id = uuid();
-    this.subscriptions.set(id, { id, scope, sessionId, buffer: [], bufferedBytes: 0 });
+    this.subscriptions.set(id, { id, deviceId, scope, sessionId, buffer: [], bufferedBytes: 0 });
     return { subscriptionId: id, starting, replayComplete: true, replay };
   }
 
@@ -867,12 +881,14 @@ export class HostService {
     scope: "host" | "session",
     kind: string,
     payload: Record<string, unknown>,
-    extra: Partial<HostEvent> = {}
+    extra: Partial<HostEvent> = {},
+    recipient?: string
   ): Promise<HostEvent> {
     if (kind.startsWith("turn.")) this.workspace.foreground();
-    const event = await this.journal.append(scope, kind, payload, extra);
+    const event = await this.journal.append(scope, kind, payload, extra, recipient);
     for (const subscription of this.subscriptions.values()) {
       if (subscription.scope !== scope) continue;
+      if (recipient !== undefined && subscription.deviceId !== recipient) continue;
       if (scope === "session" && subscription.sessionId !== extra.sessionId) continue;
       if (subscription.sink) {
         try { subscription.sink(event); } catch { this.removeSubscription(subscription.id); }

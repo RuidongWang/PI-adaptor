@@ -21,6 +21,7 @@ import {
 import { IdempotencyStore, requestDigest } from "./idempotency.js";
 import { permitted } from "./project-files.js";
 import { obj, str } from "./request-params.js";
+import { SnapshotPages } from "./snapshot-pages.js";
 import type { SessionAccess } from "./session-access.js";
 import { transientApiKey, type TurnCoordinator } from "./turn-coordinator.js";
 
@@ -80,10 +81,7 @@ const PROMPT_ENHANCEMENT_INSTRUCTION = [
 
 export class SessionService {
   private readonly graph = new KeyedMutex();
-  private readonly pages = new Map<string, {
-    deviceId: string; includeArchived: boolean; limit: number; expires: number; offset: number;
-    rows: ReturnType<SessionService["summarize"]>[];
-  }>();
+  private readonly pages = new SnapshotPages<ReturnType<SessionService["summarize"]>>(200, 512 * 1024);
   private readonly enhancingSessions = new Set<string>();
   constructor(private readonly deps: SessionServiceDeps) {}
 
@@ -165,6 +163,7 @@ export class SessionService {
         if (version !== null) cleanup.push({ sessionId, version });
       }
       await this.deps.meta.deleteProject(projectId, new Date(), cleanup);
+      this.pages.invalidate(session => session.projectId === projectId);
       for (const sessionId of sessionIds) this.deps.turns.forgetSession(sessionId);
       await this.cleanProjectDeletion(projectId, cleanup);
       return result;
@@ -198,32 +197,9 @@ export class SessionService {
       }
       return result;
     }
-    if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 200) {
-      throw new HostError("INVALID_ARGUMENT", "limit must be between 1 and 200");
-    }
-    for (const [token, page] of this.pages) if (page.expires <= Date.now()) this.pages.delete(token);
-    const page = cursor === undefined
-      ? { deviceId, includeArchived, limit, rows: (await this.listSessions(includeArchived)).sessions, expires: Date.now() + 60_000, offset: 0 }
-      : this.pages.get(str(cursor, "cursor"));
-    if (!page || page.deviceId !== deviceId || page.includeArchived !== includeArchived || page.limit !== limit) {
-      throw new HostError("CURSOR_EXPIRED", "refresh session catalog");
-    }
-    if (typeof cursor === "string") this.pages.delete(cursor);
-    const start = page.offset;
-    let bytes = 0;
-    while (page.offset < page.rows.length && page.offset - start < limit) {
-      const size = Buffer.byteLength(JSON.stringify(page.rows[page.offset])) + 1;
-      if (bytes + size > 512 * 1024) break;
-      bytes += size;
-      page.offset++;
-    }
-    if (start === page.offset && start < page.rows.length) throw new HostError("PAYLOAD_TOO_LARGE", "session summary exceeds page budget");
-    const result = { sessions: page.rows.slice(start, page.offset), revision: 1, total: page.rows.length };
-    if (page.offset === page.rows.length) return result;
-    if (this.pages.size >= 8) this.pages.delete(this.pages.keys().next().value!);
-    const nextCursor = uuid();
-    this.pages.set(nextCursor, page);
-    return { ...result, nextCursor };
+    const { rows, ...page } = await this.pages.read({ deviceId, includeArchived, limit, cursor },
+      async () => (await this.listSessions(includeArchived)).sessions);
+    return { sessions: rows, revision: 1, ...page };
   }
 
   private async reconcilePath(session: SessionMeta, matches: NativeSession[]) {
@@ -746,6 +722,7 @@ export class SessionService {
   }
 
   private async cleanDeletion(session: SessionMeta): Promise<void> {
+    this.pages.invalidate(row => row.id === session.id);
     if (!session.deletion) return;
     if (session.nativePath && session.deletion.version) await this.deps.catalog.deleteFile(session.nativePath, session.id, session.deletion.version);
     this.deps.turns.clearSessionQueue(session.id);

@@ -21,6 +21,8 @@ export type HostEvent = {
   payload: Record<string, unknown>;
 };
 
+type JournalEntry = HostEvent & { recipient?: string };
+
 export type Subscription = {
   id: string;
   scope: "host" | "session";
@@ -33,7 +35,7 @@ export class EventJournal {
   get epoch(): string { return this.currentEpoch; }
   private replayFloor = 0;
   private readonly path: string;
-  private events: HostEvent[] = [];
+  private events: JournalEntry[] = [];
   private sequence = 0;
   private readonly writes = new SerialQueue();
   /**
@@ -43,6 +45,7 @@ export class EventJournal {
    * instead of silently returning the surviving suffix.
    */
   private droppedHostSequence = 0;
+  private readonly droppedDeviceSequence = new Map<string, number>();
   private readonly droppedSessionSequence = new Map<string, number>();
   /// Disk retention: the active JSONL is rotated once it reaches this size and
   /// only the newest `maxFiles` rotated files are kept.
@@ -99,6 +102,7 @@ export class EventJournal {
     const epochPath = this.path + ".epoch.json";
     let reset = await readJsonFile<{ epoch: string; replaces?: string } | null>(epochPath, null);
     this.droppedHostSequence = 0;
+    this.droppedDeviceSequence.clear();
     this.droppedSessionSequence.clear();
     this.unconfirmedTransitions.clear();
     const saved = await readJsonFile<string[]>(`${this.path}.pending-transitions.json`, []);
@@ -131,7 +135,7 @@ export class EventJournal {
         for await (const line of reader) {
           if (!line.trim()) continue;
           try {
-            const event = JSON.parse(line) as HostEvent;
+            const event = JSON.parse(line) as JournalEntry;
             if (!Number.isSafeInteger(event?.sequence) || event.sequence! <= 0 || !event.payload || typeof event.payload !== "object") {
               damaged = true;
               continue;
@@ -224,9 +228,11 @@ export class EventJournal {
     for (const event of removed) this.noteDropped(event);
   }
 
-  private noteDropped(event: HostEvent): void {
+  private noteDropped(event: JournalEntry): void {
     const sequence = event.sequence ?? 0;
-    if (event.scope === "host") {
+    if (event.scope === "host" && event.recipient !== undefined) {
+      this.droppedDeviceSequence.set(event.recipient, Math.max(this.droppedDeviceSequence.get(event.recipient) ?? 0, sequence));
+    } else if (event.scope === "host") {
       this.droppedHostSequence = Math.max(this.droppedHostSequence, sequence);
     } else if (event.sessionId) {
       this.droppedSessionSequence.set(
@@ -240,7 +246,8 @@ export class EventJournal {
     scope: "host" | "session",
     kind: string,
     payload: Record<string, unknown>,
-    extra: Partial<HostEvent> = {}
+    extra: Partial<HostEvent> = {},
+    recipient?: string
   ): Promise<HostEvent> {
     const snapshot = JSON.parse(JSON.stringify({ ...extra, scope, kind, payload })) as HostEvent;
     return this.writes.run(async () => {
@@ -252,7 +259,8 @@ export class EventJournal {
         epoch: this.epoch,
         sequence: nextSequence
       };
-      const line = `${JSON.stringify(event)}\n`;
+      const entry = recipient === undefined ? event : { ...event, recipient };
+      const line = `${JSON.stringify(entry)}\n`;
       const lineBytes = Buffer.byteLength(line, "utf8");
       if (this.bytesWritten > 0 && this.bytesWritten + lineBytes > this.maxFileBytes) {
         await this.rotate();
@@ -269,14 +277,14 @@ export class EventJournal {
       }
       this.bytesWritten += lineBytes;
       this.sequence = nextSequence;
-      this.events.push(event);
+      this.events.push(entry);
       if (transition) this.unconfirmedTransitions.add(transition);
       this.trim();
       return structuredClone(event);
     });
   }
 
-  replay(scope: "host" | "session", sessionId: string | undefined, after: Cursor | null): HostEvent[] {
+  replay(scope: "host" | "session", sessionId: string | undefined, after: Cursor | null, deviceId?: string): HostEvent[] {
     if (after == null) return [];
     if (after.epoch !== this.epoch) throw new HostError("CURSOR_EXPIRED", "event epoch changed");
     if (!Number.isSafeInteger(after.sequence) || after.sequence < this.replayFloor || after.sequence > this.sequence) {
@@ -285,22 +293,21 @@ export class EventJournal {
     // A cursor below the retention watermark means events that satisfy this
     // subscription were already evicted; the surviving suffix is incomplete.
     if (scope === "host") {
-      if (this.droppedHostSequence > after.sequence) {
+      if (this.droppedHostSequence > after.sequence || (this.droppedDeviceSequence.get(deviceId ?? "") ?? 0) > after.sequence) {
         throw new HostError("CURSOR_EXPIRED", "event journal no longer contains cursor");
       }
     } else if ((this.droppedSessionSequence.get(sessionId ?? "") ?? 0) > after.sequence) {
       throw new HostError("CURSOR_EXPIRED", "event journal no longer contains cursor");
     }
-    const start = this.events.findIndex(
-      (event) =>
-        (event.sequence ?? 0) > after.sequence &&
-        event.scope === scope &&
-        (scope === "host" || event.sessionId === sessionId)
-    );
-    if (start < 0) return [];
-    return this.events.slice(start).filter(
-      (event) => event.scope === scope && (scope === "host" || event.sessionId === sessionId)
-    ).map(event => structuredClone({ ...event, epoch: this.epoch }));
+    const replay: HostEvent[] = [];
+    for (const entry of this.events) {
+      if ((entry.sequence ?? 0) <= after.sequence || entry.scope !== scope) continue;
+      if (scope === "session" && entry.sessionId !== sessionId) continue;
+      if (entry.recipient !== undefined && entry.recipient !== deviceId) continue;
+      const { recipient, ...event } = entry;
+      replay.push(structuredClone({ ...event, epoch: this.epoch }));
+    }
+    return replay;
   }
 
   async checkpoint(): Promise<Cursor> {

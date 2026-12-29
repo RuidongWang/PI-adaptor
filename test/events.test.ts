@@ -13,6 +13,23 @@ async function openJournal(prefix: string) {
 }
 
 describe("event journal", () => {
+  it("expires a dropped private event only for the device that needed it", async () => {
+    const root = await makeTempDirectory("pi-device-retention-");
+    const journal = new EventJournal(root, 2);
+    await journal.load();
+    const before = journal.currentCursor();
+    await journal.append("host", "host.changed", { entities: ["workspace"] }, {}, "first");
+    const shared = await journal.append("host", "session.created", { name: "shared" });
+    const personal = await journal.append("host", "host.changed", { entities: ["workspace"] }, {}, "second");
+    for (const source of [journal, new EventJournal(root, 2)]) {
+      if (source !== journal) await source.load();
+      expect(() => source.replay("host", undefined, before, "first")).toThrowError(expect.objectContaining({ code: "CURSOR_EXPIRED" }));
+      expect(source.replay("host", undefined, before, "second")).toEqual([shared, personal]);
+      expect(source.replay("host", undefined, before, "third")).toEqual([shared]);
+      expect(source.replay("host", undefined, before)).toEqual([shared]);
+    }
+  });
+
   it("preserves committed sequences and replay boundaries across failures and rotation", async () => {
     await checkScenarios(
       immutableAppend, sequenceExhaustion, suffixRepair, failedDirectorySync,

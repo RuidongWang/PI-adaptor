@@ -4,9 +4,10 @@ import type { HostConfig } from "../config.js";
 import { HostError } from "../errors.js";
 import type { MetaStore, SessionMeta } from "../meta/store.js";
 import type { TokenStore } from "../security/tokens.js";
-import { sha256, uuid } from "../util/id.js";
+import { sha256 } from "../util/id.js";
 import { readJsonFile, writeJsonFileAtomic } from "../util/json-file.js";
 import { str } from "./request-params.js";
+import { SnapshotPages } from "./snapshot-pages.js";
 import { TaskNotifications, type TaskNotice } from "./task-notifications.js";
 import { TurnEvidence, type TurnReport } from "./turn-report.js";
 import { MAX_TERMINAL_TURNS, type TurnRecord } from "./turn-store.js";
@@ -27,14 +28,12 @@ function summary(turn: TurnRecord, source: TurnSource) {
   };
 }
 
-type Page = { deviceId: string; limit: number; expires: number; offset: number; rows: ReturnType<typeof summary>[] };
-
 export class TaskDelivery {
   private readonly directory: string;
   private readonly evidence = new Map<string, TurnEvidence>();
   private readonly pending = new Map<string, Promise<void>>();
   private readonly finishing = new Map<string, Promise<void>>();
-  private readonly pages = new Map<string, Page>();
+  private readonly pages = new SnapshotPages<ReturnType<typeof summary>>(100, 768 * 1024);
   private readonly reminders?: TaskNotifications;
 
   constructor(private readonly config: HostConfig, private readonly meta: MetaStore, tokens: TokenStore,
@@ -122,49 +121,20 @@ export class TaskDelivery {
 
   remove(id: string) {
     this.evidence.delete(id);
-    this.pages.clear();
+    this.pages.invalidate(row => row.id === id);
     void Promise.resolve(this.pending.get(id)).then(() => rm(this.file(id))).catch(() => undefined);
   }
 
   async page(params: Record<string, unknown>, deviceId: string) {
-    const limit = params.limit === undefined ? 50 : params.limit;
-    if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 100) throw new HostError("INVALID_ARGUMENT", "invalid limit");
-    const projects = new Set((await this.meta.listProjects(true)).map(project => project.id));
-    const sessions = new Set((await this.meta.listSessions(true)).filter(session => !session.nativePathConflict &&
-      (!session.projectId || projects.has(session.projectId))).map(session => session.id));
-    const now = Date.now();
-    for (const [key, value] of this.pages) if (value.expires <= now) this.pages.delete(key);
+    const { limit = 50, cursor } = params;
+    const sessions = await this.meta.taskSessionIds();
     const source = this.source;
-    let page: Page;
-    if (params.cursor !== undefined) {
-      const key = str(params.cursor, "cursor");
-      const saved = this.pages.get(key);
-      if (!saved || saved.deviceId !== deviceId || saved.limit !== limit || saved.rows.some(row => !sessions.has(row.sessionId))) {
-        throw new HostError("CURSOR_EXPIRED", "refresh task history");
-      }
-      this.pages.delete(key);
-      page = saved;
-    } else {
-      const rows = Array.from(source.turns.values()).filter(turn => sessions.has(turn.sessionId))
+    const { rows, ...page } = await this.pages.read({ deviceId, limit, cursor }, () =>
+      Array.from(source.turns.values()).filter(turn => sessions.has(turn.sessionId))
         .map(turn => summary(turn, source)).sort((left, right) => Number(!!left.settledAt) - Number(!!right.settledAt) ||
-          (right.settledAt ?? right.createdAt).localeCompare(left.settledAt ?? left.createdAt) || right.id.localeCompare(left.id));
-      page = { deviceId, limit, rows, expires: now + 60_000, offset: 0 };
-    }
-    // A full page of checkpoints can exceed the client's 1 MiB receive limit.
-    const turns: Page["rows"] = [];
-    let bytes = 0;
-    for (const row of page.rows.slice(page.offset, page.offset + limit)) {
-      bytes += Buffer.byteLength(JSON.stringify(row)) + 1;
-      if (turns.length && bytes > 768 * 1024) break;
-      turns.push(row);
-    }
-    page.offset += turns.length;
-    const result = { turns, total: page.rows.length, retention: MAX_TERMINAL_TURNS };
-    if (page.offset === page.rows.length) return result;
-    if (this.pages.size >= 8) this.pages.delete(this.pages.keys().next().value!);
-    const nextCursor = uuid();
-    this.pages.set(nextCursor, page);
-    return { ...result, nextCursor };
+          (right.settledAt ?? right.createdAt).localeCompare(left.settledAt ?? left.createdAt) || right.id.localeCompare(left.id)),
+      row => sessions.has(row.sessionId));
+    return { turns: rows, retention: MAX_TERMINAL_TURNS, ...page };
   }
 
   async detail(turnId: string, sessionId?: string) {

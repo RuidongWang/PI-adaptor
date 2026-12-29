@@ -69,7 +69,7 @@
 {
   "client": {
     "name": "PI-IOS",
-    "version": "0.4.0",
+    "version": "0.4.1",
     "capabilities": {
       "attachments": true,
       "imageOutput": true,
@@ -89,7 +89,7 @@
   "protocolVersion": "2.0.0",
   "server": {
     "name": "pi-adaptor",
-    "version": "0.4.0",
+    "version": "0.4.1",
     "hostId": "uuid",
     "piVersion": "1.11.0"
   },
@@ -677,7 +677,7 @@ ACK 仅推进本连接对应订阅的已投递游标。回放和实时事件共�
 | `session.created` | host | `{session}` |
 | `session.activity.changed` | host | `{status,activeTurnId}`，事件顶层含 `sessionId` |
 | `session.deleted` | host | `{sessionId}` |
-| `host.changed` | host | `{revision,entities}` |
+| `host.changed` | host | `{revision,entities}`，项目和模型服务变更使用 `projects` 和 `providers`。工作空间变更使用 `workspace`，仅向对应配对设备实时发送及重放。 |
 | `resync.required` | host | `{reason}` |
 
 事件示例：

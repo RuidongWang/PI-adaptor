@@ -179,6 +179,18 @@ export class MetaStore {
     return structuredClone(sessions);
   }
 
+  async taskSessionIds(): Promise<Set<string>> {
+    const catalog = await this.load();
+    const projects = new Set(catalog.projects.filter(project => !project.deletedAt).map(project => project.id));
+    const sessions = new Set<string>();
+    for (const session of catalog.sessions) {
+      if (!session.deletedAt && !session.nativePathConflict && (!session.projectId || projects.has(session.projectId))) {
+        sessions.add(session.id);
+      }
+    }
+    return sessions;
+  }
+
   async importDiscoveredSessions(input: SessionMeta[], named: Set<string>, titles: Map<string, string>): Promise<void> {
     if (input.length === 0) return;
     const sessions = structuredClone(input);

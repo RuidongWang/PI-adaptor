@@ -11,6 +11,7 @@ import { WorkerAgentDriver } from "../src/agent/worker-driver.js";
 import { ensureHostDirectories, loadHostConfig, parseHostConfig } from "../src/config.js";
 import type { ProviderDiscoveryRequest, ProviderDiscoveryTestOnly } from "../src/providers/discovery.js";
 import { ProviderStore, type ProviderModel } from "../src/providers/store.js";
+import * as storage from "../src/util/json-file.js";
 import { HostService, type AuthContext } from "../src/server/host-service.js";
 
 afterEach(() => {
@@ -86,6 +87,34 @@ it.skipIf(gatewayAddress === undefined)("uses a configured remote HTTP origin fo
 });
 
 describe("provider store", () => {
+  it("keeps uncommitted provider changes and returned model arrays out of live routing", async () => {
+    const root = await makeTempDirectory("provider-publication-");
+    const store = new ProviderStore(root, { allowPrivateHosts: true });
+    const input = { name: "Local", vendorKey: "local", type: "openai_compatible", protocol: "openai_compatible",
+      baseUrl: "https://local.invalid/v1", authKind: "none", models: [{ id: "local", displayName: "First",
+        contextWindow: 4096, maxTokens: 1024, thinkingLevels: ["low"], defaultThinkingLevel: "low", supportsImages: false }] };
+    const created = await store.create(input);
+    created.models[0]!.thinkingLevels.push("unpublished");
+    const initial = await store.list();
+    expect.soft(initial[0]?.models).toEqual(input.models);
+    initial[0]!.models.length = 0;
+    expect.soft((await store.list())[0]?.models).toEqual(input.models);
+    const disk = vi.spyOn(storage, "writeJsonFileAtomic");
+    for (const change of [() => store.update(created.id, { ...input, baseUrl: "https://local.invalid/v2" }),
+      () => store.delete(created.id), () => store.create({ ...input, vendorKey: "new" })]) {
+      disk.mockImplementationOnce(async () => {
+        const live = await store.list();
+        expect.soft(live.map(provider => provider.baseUrl)).toEqual([input.baseUrl]);
+        throw Error("fixture write failed");
+      });
+      await expect(change()).rejects.toThrow("fixture write failed");
+      expect((await store.list()).map(provider => provider.baseUrl)).toEqual([input.baseUrl]);
+    }
+    const saved = await store.update(created.id, { ...input, baseUrl: "https://local.invalid/v2" });
+    saved.models.length = 0;
+    expect((await store.list())[0]).toMatchObject({ baseUrl: "https://local.invalid/v2", models: input.models });
+  });
+
   it("serializes metadata updates and validates authentication without persisting keys", async () => {
     await checkScenarios(deletionAndCreation, apiKeyRedaction, modelUpdates, invalidAuth);
   });
