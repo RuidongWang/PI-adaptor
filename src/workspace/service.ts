@@ -6,7 +6,7 @@ import { uuid } from "../util/id.js";
 import { original, ProjectWriters, publish, validatePath } from "./delivery.js";
 import type { Ask } from "./model.js";
 import { block, execute, resetProduct, TaskDeadline } from "./runner.js";
-import { active, binding, brief, budget, conflict, credentials, discussionContext, draft, field, find, increasesBudget, integer, invalid, manage, strings,
+import { active, binding, brief, budget, canRepair, conflict, credentials, discussionContext, draft, field, find, increasesBudget, integer, invalid, manage, strings,
   keyFor, resolvedModel, usedModel, teamPlan, terminal, type Board, type ProviderKeys, type Input, type Routine, type Run } from "./state.js";
 import type { ProviderStore } from "../providers/store.js";
 import { validateModelAccess } from "./model-routing.js";
@@ -88,7 +88,7 @@ export class Workspace {
   private snapshot(scope: Scope) {
     const b = this.store.read(scope);
     return { ...b, supportsUnlimitedReview: true, supportsBotDesign: true, supportsBotModels: true,
-      supportsUnlimitedTaskTokens: true, supportsUnlimitedTaskBudget: true, sharedLibrary: true,
+      supportsUnlimitedTaskTokens: true, supportsUnlimitedTaskBudget: true, supportsUnlimitedRepairs: true, sharedLibrary: true,
       idleReview: this.reviews.policy(scope), reviewStorageLimited: this.reviews.limited(b), delegations: b.routines.flatMap(r => {
       const grant = this.grants.get(r.id);
       return grant && grant.until > Date.now() && (grant.remaining || b.runs.some(job => job.routineId === r.id && job.automatic && active(job))) ? [{ id: r.id, until: grant.until, remaining: grant.remaining }] : [];
@@ -115,6 +115,12 @@ export class Workspace {
     if (method === "workspace/inbox") return this.inbox(owner);
     const projectId = projectScope(p.projectId);
     if (method === "workspace/read") return this.read(owner, projectId);
+    if (method === "workspace/steps") {
+      if (!projectId) invalid("a project is required");
+      const scope = { owner, projectId };
+      await this.root(scope);
+      return this.store.earlierSteps(scope, field(p.runId), integer(p.before, 1, Number.MAX_SAFE_INTEGER));
+    }
     if (method === "workspace/apply") return this.apply(owner, p);
     if (method === "workspace/preview") { await this.root({ owner, projectId }); return preview(p); }
     if (method === "workspace/export") return { manifest: portable(await this.read(owner, projectId), field(p.teamId)) };
@@ -177,11 +183,10 @@ export class Workspace {
         } finally { release?.(); }
       } else {
         const after = this.change(scope, board, p, keys);
-        if (Buffer.byteLength(JSON.stringify(board)) > 670000 && !(["idleReview", "reviewSetting"].includes(String(p.action)) && p.enabled === false) &&
-            !["cancel", "remove", "pause", "revoke", "discardBotDesign"].includes(String(p.action))) {
-          throw new HostError("PAYLOAD_TOO_LARGE", "remove old topics or runs before continuing");
-        }
-        this.store.commit(scope, board, receipt);
+        const cleanup = (["idleReview", "reviewSetting"].includes(String(p.action)) && p.enabled === false) ||
+          ["cancel", "remove", "pause", "revoke", "discardBotDesign"].includes(String(p.action));
+        this.store.commit(scope, board, receipt, { maxBytes: cleanup ? 920000 : 670000,
+          ...(p.action === "remove" && p.target === "run" ? { removedRun: field(p.id) } : {}) });
         after?.();
       }
       return this.snapshot(scope);
@@ -190,7 +195,7 @@ export class Workspace {
   private change(scope: Scope, b: Board, p: Input, keys: ProviderKeys): (() => void) | undefined {
     switch (p.action) {
       case "taskBudgetDefaults": {
-        if (!Object.keys(b.taskBudgetDefaults).some(key => p[key] != null)) invalid("missing task budget");
+        if (p.unlimitedRepairs === undefined && !Object.keys(b.taskBudgetDefaults).some(key => p[key] != null)) invalid("missing task budget");
         b.taskBudgetDefaults = budget(p, b.taskBudgetDefaults);
         return;
       }
@@ -227,7 +232,7 @@ export class Workspace {
           const result = await this.root(scope).then(() => {
             timeout.throwIfAborted();
             return this.deps.ask({ ...settings, bot: member, kind: "chat", chiefChat: topic.botId === b.chiefId,
-              data, limit: 2048 }, timeout, key);
+              data, limit: 2048 }, timeout, key, scope.owner);
           }).catch(() => null);
           await this.gates.run(scope.owner, async () => {
             if (this.stopping) return;
@@ -256,7 +261,7 @@ export class Workspace {
       case "revise": {
         const r = find(b.runs, p.id);
         authorizedDelivery(r, p.digest);
-        if (r.repairs >= r.maxRepairs) conflict("repair budget exhausted");
+        if (!canRepair(r)) conflict("repair budget exhausted");
         const text = field(p.text, 2048);
         r.steps.push({ id: uuid(), author: "user", kind: "revise", taskRevision: r.taskRevision, attempt: r.attempt,
           digest: r.digest, at: Date.now(), passed: false, text, evidence: [], tokens: 0 });
@@ -312,6 +317,7 @@ export class Workspace {
           if (active(r) && r.automatic && increasesBudget(r, nextBudget)) {
             conflict("pause a delegated run before increasing its budget");
           }
+          if (!nextBudget.unlimitedRepairs) delete r.unlimitedRepairs;
           Object.assign(r, nextBudget);
           const configure = p.teamId || p.providerId || p.dispatch || p.botId;
           if (goal === r.goal && JSON.stringify(criteria) === JSON.stringify(r.criteria) && !configure) {
@@ -320,7 +326,7 @@ export class Workspace {
           }
           if (configure) {
             if (p.topicId && p.topicId !== r.topicId) invalid("cannot move a task to another discussion");
-            const next = teamPlan(b, { ...binding(p), ...budget(p, r), goal, criteria, teamId: p.teamId,
+            const next = teamPlan(b, { ...binding(p), ...nextBudget, goal, criteria, teamId: p.teamId,
               dispatch: p.dispatch, botId: p.botId, topicId: p.topicId,
               path: p.path ?? r.path, parallel: p.parallel ?? r.parallel });
             validatePath(next.path);
@@ -387,7 +393,7 @@ export class Workspace {
       const timeout = AbortSignal.any([signal, AbortSignal.timeout(120000)]);
       const reply = await this.root(scope).then(() => {
         timeout.throwIfAborted();
-        return this.deps.ask(request, timeout, key);
+        return this.deps.ask(request, timeout, key, scope.owner);
       }).catch(() => null);
       await this.gates.run(scope.owner, async () => {
         if (this.stopping || signal.aborted) return;
@@ -508,11 +514,10 @@ export class Workspace {
         await permitted();
         const { board, run } = current();
         fn(run);
-        if (Buffer.byteLength(JSON.stringify(board)) > 860000) throw new HostError("PAYLOAD_TOO_LARGE");
-        this.store.commit(scope, board);
+        this.store.commit(scope, board, undefined, { maxBytes: 860000 });
       });
       try {
-        await execute({ update, read: async () => {
+        await execute({ owner: scope.owner, update, read: async () => {
           const root = await permitted();
           return { ...current(), root };
         } }, this.deps.ask, lease, keys, deadline);

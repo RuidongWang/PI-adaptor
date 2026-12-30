@@ -14,8 +14,8 @@ import type { ImageContent } from "@earendil-works/pi-ai";
 import { PersistentEngine } from "../persistent/engine.js";
 import type { PersistentState, PersistentUpdate } from "../persistent/state.js";
 import { HostError } from "../errors.js";
-import { providerApi } from "../providers/protocol.js";
-import { createProviderRuntime, publicAssistantMessage } from "../providers/runtime.js";
+import type { ProviderModel } from "../providers/store.js";
+import { createProviderRuntime, publicAssistantMessage, runtimeConfig } from "../providers/runtime.js";
 import { messageText, openNativeSessionForWrite } from "../pi/session-catalog.js";
 import { compactionItemFromEntry } from "../pi/session-item-projection.js";
 import { observeMessageCommits } from "../pi/message-commit.js";
@@ -59,15 +59,7 @@ export type AgentTurnRequest = {
     authKind?: "api_key" | "none";
     /** Wire protocol selected by the client; unknown values fall back to OpenAI Chat Completions. */
     protocol?: string | undefined;
-    models: Array<{
-      id: string;
-      displayName: string;
-      contextWindow: number;
-      maxTokens: number;
-      thinkingLevels: string[];
-      defaultThinkingLevel: string | null;
-      supportsImages: boolean;
-    }>;
+    models: ProviderModel[];
   } | undefined;
   modelId?: string | undefined;
   thinkingLevel?: string | undefined;
@@ -238,30 +230,16 @@ export class PiAgentDriver implements AgentDriver {
         if (request.provider.authKind !== "none" && !request.provider.apiKey) {
           throw new HostError("PROVIDER_SECRET_MISSING", "provider secret is missing");
         }
-        const api = providerApi(request.provider.protocol);
         const { provider, modelId } = request;
-        const runtime = await createProviderRuntime(provider.id, {
-          name: request.provider.name,
-          baseUrl: request.provider.baseUrl,
-          api,
-          models: request.provider.models.map((model) => ({
-            id: model.id,
-            name: model.displayName,
-            api,
-            input: model.supportsImages ? ["text", "image"] : ["text"],
-            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-            contextWindow: model.contextWindow,
-            maxTokens: model.maxTokens,
-            reasoning: model.thinkingLevels.length > 0
-          }))
-        }, provider.apiKey ?? "none", request.allowedHttpProviderOrigins, (registry, guarded) => {
-          const metered = monitor.metered(guarded);
-          if (!request.persistent) return metered;
-          persistent = new PersistentEngine(request.persistent, registry, provider.id, modelId,
-            provider.models.find(candidate => candidate.id === modelId)?.thinkingLevels ?? [],
-            monitor, request.budget ?? {}, checkpoint, metered);
-          return persistent.executionStream();
-        });
+        const runtime = await createProviderRuntime(provider.id, runtimeConfig(provider, provider.models, "session"),
+          provider.apiKey ?? "none", request.allowedHttpProviderOrigins, (registry, guarded) => {
+            const metered = monitor.metered(guarded);
+            if (!request.persistent) return metered;
+            persistent = new PersistentEngine(request.persistent, registry, provider.id, modelId,
+              provider.models.find(candidate => candidate.id === modelId)?.thinkingLevels ?? [],
+              monitor, request.budget ?? {}, checkpoint, metered);
+            return persistent.executionStream();
+          });
         const model = runtime.getModel(provider.id, modelId);
         if (!model) throw new HostError("PROVIDER_NOT_CONFIGURED", "model is not configured");
         const settings = SettingsManager.inMemory({
@@ -329,7 +307,9 @@ export class PiAgentDriver implements AgentDriver {
             const conflict = /conflict|already registered|duplicate/i.test(error.error);
             addDiagnostic(entry.diagnostics, diagnostic("load", conflict ? "REGISTRATION_CONFLICT" : "EXTENSION_LOAD_FAILED", conflict ? "SDK reported a registration conflict for this entry." : "SDK could not load this entry; raw error details were withheld."));
           }
-          for (const warning of (loaded.warnings ?? []).filter(warning => warning.path === path)) addDiagnostic(entry.diagnostics, diagnostic("load", "EXTENSION_LOAD_WARNING", "SDK reported a load warning for this entry.", "warning"));
+          if (loaded.warnings?.some(warning => warning.path === path)) {
+            addDiagnostic(entry.diagnostics, diagnostic("load", "EXTENSION_LOAD_WARNING", "SDK reported a load warning for this entry.", "warning"));
+          }
           if (!actual && entry.diagnostics.length === 0) addDiagnostic(entry.diagnostics, diagnostic("load", "EXTENSION_LOAD_FAILED", "SDK did not return a loaded instance for this entry."));
         }
         const approval = loaded.extensions.find(extension => extension.path === HOST_APPROVAL_PATH);

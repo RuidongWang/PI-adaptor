@@ -26,7 +26,6 @@ function encodeEvent(event: HostEvent) {
 }
 
 const V2_PROTOCOL = "pi-racp.v2.jsonrpc";
-type RacpProtocol = typeof V2_PROTOCOL;
 type ListenerKind = "loopback" | "direct";
 type DirectHandshake = { stage: "initialize" | "initialized" | "ready" };
 
@@ -50,7 +49,6 @@ type RegistryEntry = {
 /** One registry instance must be shared by both listeners of a HostService. */
 export class SocketDeviceRegistry {
   private readonly bySocket = new Map<WebSocket, RegistryEntry>();
-  private readonly byIdentity = new Map<string, RegistryEntry>();
   private readonly releasedSockets = new WeakSet<WebSocket>();
 
   constructor(private readonly service: HostService) {}
@@ -72,7 +70,6 @@ export class SocketDeviceRegistry {
       subscriptions: new Map()
     };
     this.bySocket.set(socket, entry);
-    this.byIdentity.set(entry.identity, entry);
     return entry;
   }
 
@@ -127,9 +124,7 @@ export class SocketDeviceRegistry {
     this.releasedSockets.add(socket);
     const entry = this.bySocket.get(socket);
     if (!entry) return;
-    // Identity comparison makes a delayed close harmless if an entry was replaced.
     this.bySocket.delete(socket);
-    if (this.byIdentity.get(entry.identity) === entry) this.byIdentity.delete(entry.identity);
     for (const id of entry.subscriptions.keys()) this.service.removeSubscription(id);
     entry.subscriptions.clear();
   }
@@ -221,7 +216,7 @@ export async function startWebSocketServer(
   server.on("connection", (socket, request) => {
     if (sockets.size >= 64) { socket.terminate(); return; }
     sockets.add(socket);
-    attachConnection(service, registry, socket, request, "loopback", undefined, { count: 240, windowMs: 10_000 });
+    attachConnection(service, registry, socket, tokenFrom(request), "loopback", { count: 240, windowMs: 10_000 });
     socket.on("close", () => sockets.delete(socket));
   });
   return {
@@ -292,12 +287,10 @@ function validWebSocketKey(value: string | undefined): boolean {
   return Buffer.from(value, "base64").length === 16;
 }
 
-function requestedProtocol(request: IncomingMessage): RacpProtocol | null {
+function supportsProtocol(request: IncomingMessage): boolean {
   const raw = request.headers["sec-websocket-protocol"];
-  if (!raw) return null;
-  const values = raw.split(",").map((value) => value.trim()).filter(Boolean);
-  if (values.length !== 1) return null;
-  return values[0] === V2_PROTOCOL ? values[0] : null;
+  const values = raw?.split(",").map(value => value.trim()).filter(Boolean);
+  return values?.length === 1 && values[0] === V2_PROTOCOL;
 }
 
 function trustFrom(identity: DirectTlsIdentity): DirectTrustMetadata {
@@ -384,7 +377,6 @@ export async function startDirectWebSocketServer(
   const authenticatedRaw = new Map<string, Duplex>();
   const rateLimit = { count: config.messageRateCount, windowMs: config.messageRateWindowMs };
   const preAuthLimiter = new DirectPreAuthRateLimiter(rateLimit);
-  const upgrades = new WeakMap<IncomingMessage, { protocol: RacpProtocol; deviceId: string }>();
   const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
   const clearTimer = (state: DirectConnectionState) => {
     if (state.timeout) clearTimeout(state.timeout);
@@ -470,22 +462,6 @@ export async function startDirectWebSocketServer(
     // N is rejected by the explicit upgrade handler once an HTTP response is safe.
   });
   httpsServer.on("clientError", (_error, socket) => socket.destroy());
-  wss.on("connection", (socket, request) => {
-    const upgrade = upgrades.get(request);
-    if (!upgrade) {
-      socket.close(1008);
-      return;
-    }
-    sockets.add(socket);
-    const key = connectionKey(request.socket);
-    socket.once("close", () => {
-      if (authenticatedRaw.get(key) === request.socket) authenticatedRaw.delete(key);
-    });
-    registry.authenticate(socket, upgrade.deviceId, "direct", credentialHash(tokenFrom(request)!));
-    attachConnection(service, registry, socket, request, "direct", upgrade.protocol, rateLimit);
-    socket.on("close", () => sockets.delete(socket));
-  });
-
   httpsServer.on("upgrade", (request, socket, head) => {
     void (async () => {
       try {
@@ -504,8 +480,7 @@ export async function startDirectWebSocketServer(
           reject(socket, 426, "UPGRADE_REQUIRED");
           return;
         }
-        const protocol = requestedProtocol(request);
-        if (!protocol) {
+        if (!supportsProtocol(request)) {
           reject(socket, 400, "PROTOCOL_MISMATCH");
           return;
         }
@@ -545,9 +520,14 @@ export async function startDirectWebSocketServer(
         state.socket = socket;
         cleanupConnection(key, state, socket);
         authenticatedRaw.set(key, socket);
-        upgrades.set(request, { protocol, deviceId: device.deviceId });
         wss.handleUpgrade(request, socket, head, (webSocket) => {
-          wss.emit("connection", webSocket, request);
+          sockets.add(webSocket);
+          webSocket.once("close", () => {
+            sockets.delete(webSocket);
+            if (authenticatedRaw.get(key) === socket) authenticatedRaw.delete(key);
+          });
+          registry.authenticate(webSocket, device.deviceId, "direct", credentialHash(token));
+          attachConnection(service, registry, webSocket, token, "direct", rateLimit);
         });
       } catch {
         reject(socket, 503, "INTERNAL");
@@ -601,10 +581,9 @@ function attachConnection(
   service: HostService,
   registry: SocketDeviceRegistry,
   socket: WebSocket,
-  request: IncomingMessage,
+  token: string | null,
   listener: ListenerKind,
-  protocol?: RacpProtocol,
-  rateLimit?: RateLimit
+  rateLimit: RateLimit
 ): void {
   socket.on("error", () => undefined);
   let awaitingPong = false;
@@ -616,9 +595,8 @@ function attachConnection(
   heartbeat.unref();
   socket.on("pong", () => { awaitingPong = false; });
   socket.on("close", () => { clearInterval(heartbeat); registry.release(socket); });
-  const token = tokenFrom(request);
   const handshake = listener === "direct" ? { stage: "initialize" } as DirectHandshake : undefined;
-  const window = rateLimit ? { startedAt: Date.now(), count: 0 } : undefined;
+  const window: FixedWindow = { startedAt: Date.now(), count: 0 };
   const mediaWindow: MediaWindow = { startedAt: Date.now(), count: 0, bytes: 0, active: 0 };
   socket.on("message", (raw, isBinary) => {
     if (isBinary) {
@@ -628,38 +606,36 @@ function attachConnection(
     const text = raw.toString();
     let frame: RequestFrame | undefined;
     try { frame = JSON.parse(text) as RequestFrame; } catch { /* handled as a parse error below */ }
-    if (rateLimit && window) {
-      const method = frame?.jsonrpc === "2.0" && (!handshake || handshake.stage === "ready") ? frame.method : undefined;
-      const params = frame?.params as { textRange?: unknown; length?: unknown } | undefined;
-      const isHistoryChunk = method === "approval/read" || (method === "session/history" && params?.textRange !== undefined);
-      const isMedia = isHistoryChunk || method === "attachment/read" || method === "attachment/chunk";
-      if (isMedia) {
-        const now = Date.now();
-        if (now - mediaWindow.startedAt >= rateLimit.windowMs) mediaWindow.bytes = 0;
-        const budget = consumeFixedWindow(mediaWindow, { count: Math.max(384, rateLimit.count), windowMs: rateLimit.windowMs }, now);
-        const length = params?.length ?? 262_144;
-        let bytes = MAX_READ_CHUNK_BYTES;
-        if (isHistoryChunk) bytes = HISTORY_TEXT_CHUNK_BYTES;
-        else if (method === "attachment/chunk") bytes = Buffer.byteLength(text);
-        else if (typeof length === "number" && Number.isSafeInteger(length) && length > 0) bytes = Math.min(length, MAX_READ_CHUNK_BYTES);
-        if (!budget.allowed || mediaWindow.bytes + bytes > 4 * MAX_IMAGE_BYTES || mediaWindow.active >= 4) {
-          send(socket, new HostError("RATE_LIMITED", "transfer budget exceeded", { retryAfterMs: budget.retryAfterMs }).toJSONRPC(frame?.id ?? null));
-          return;
-        }
-        mediaWindow.bytes += bytes;
-        mediaWindow.active++;
-        void handleMessage(service, registry, socket, token, frame, listener, protocol, handshake).finally(() => { mediaWindow.active--; });
+    const method = frame?.jsonrpc === "2.0" && (!handshake || handshake.stage === "ready") ? frame.method : undefined;
+    const params = frame?.params as { textRange?: unknown; length?: unknown } | undefined;
+    const isHistoryChunk = method === "approval/read" || (method === "session/history" && params?.textRange !== undefined);
+    const isMedia = isHistoryChunk || method === "attachment/read" || method === "attachment/chunk";
+    if (isMedia) {
+      const now = Date.now();
+      if (now - mediaWindow.startedAt >= rateLimit.windowMs) mediaWindow.bytes = 0;
+      const budget = consumeFixedWindow(mediaWindow, { count: Math.max(384, rateLimit.count), windowMs: rateLimit.windowMs }, now);
+      const length = params?.length ?? 262_144;
+      let bytes = MAX_READ_CHUNK_BYTES;
+      if (isHistoryChunk) bytes = HISTORY_TEXT_CHUNK_BYTES;
+      else if (method === "attachment/chunk") bytes = Buffer.byteLength(text);
+      else if (typeof length === "number" && Number.isSafeInteger(length) && length > 0) bytes = Math.min(length, MAX_READ_CHUNK_BYTES);
+      if (!budget.allowed || mediaWindow.bytes + bytes > 4 * MAX_IMAGE_BYTES || mediaWindow.active >= 4) {
+        send(socket, new HostError("RATE_LIMITED", "transfer budget exceeded", { retryAfterMs: budget.retryAfterMs }).toJSONRPC(frame?.id ?? null));
         return;
       }
-      const rate = consumeFixedWindow(window, rateLimit);
-      if (!rate.allowed) {
-        const id = typeof frame?.id === "string" || typeof frame?.id === "number" ? frame.id : null;
-        const response = new HostError("RATE_LIMITED", "rate limited", { retryAfterMs: rate.retryAfterMs }).toJSONRPC(id);
-        if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(response), () => socket.close(1008, "rate limited"));
-        return;
-      }
+      mediaWindow.bytes += bytes;
+      mediaWindow.active++;
+      void handleMessage(service, registry, socket, token, frame, listener, handshake).finally(() => { mediaWindow.active--; });
+      return;
     }
-    void handleMessage(service, registry, socket, token, frame, listener, protocol, handshake);
+    const rate = consumeFixedWindow(window, rateLimit);
+    if (!rate.allowed) {
+      const id = typeof frame?.id === "string" || typeof frame?.id === "number" ? frame.id : null;
+      const response = new HostError("RATE_LIMITED", "rate limited", { retryAfterMs: rate.retryAfterMs }).toJSONRPC(id);
+      if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(response), () => socket.close(1008, "rate limited"));
+      return;
+    }
+    void handleMessage(service, registry, socket, token, frame, listener, handshake);
   });
 }
 
@@ -670,7 +646,6 @@ async function handleMessage(
   token: string | null,
   frame: RequestFrame | undefined,
   listener: ListenerKind,
-  protocol?: RacpProtocol,
   handshake?: DirectHandshake
 ): Promise<void> {
   if (frame === undefined) {

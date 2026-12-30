@@ -23,13 +23,6 @@ export type HostEvent = {
 
 type JournalEntry = HostEvent & { recipient?: string };
 
-export type Subscription = {
-  id: string;
-  scope: "host" | "session";
-  sessionId?: string;
-  cursor: Cursor | null;
-};
-
 export class EventJournal {
   private currentEpoch = uuid();
   get epoch(): string { return this.currentEpoch; }

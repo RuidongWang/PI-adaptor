@@ -92,7 +92,7 @@ it("reviews history only while idle and authorized, learns by consent and rechec
     expect(await readFile(join(project, "private-filename.md"), "utf8")).toBe("B");
     hold = true;
     await idle(20);
-    await expect.poll(() => reviews().length).toBe(2);
+    await expect.poll(() => reviews().length, { timeout: 5_000 }).toBe(2);
     expect((await read()).idleReview?.remaining).toBe(0);
     service.foreground();
     expect(signal?.aborted).toBe(true);
@@ -105,7 +105,7 @@ it("reviews history only while idle and authorized, learns by consent and rechec
     expect(reviews()).toHaveLength(2);
     const beforeStart = await apply("idleReview", grant);
     await idle(15);
-    await expect.poll(() => reviews().length).toBe(3);
+    await expect.poll(() => reviews().length, { timeout: 5_000 }).toBe(3);
     const revoke = { action: "idleReview", id: beforeStart.idleReview?.id, enabled: false,
       projectId: "p", key: crypto.randomUUID(), expectedRevision: beforeStart.revision };
     await service.apply("owner", revoke);

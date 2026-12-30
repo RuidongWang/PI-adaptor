@@ -13,7 +13,7 @@ export type Message = UsedModel & { id: string; text: string; author: string; at
 export type Topic = { id: string; name: string; botId: string; teamId: string; members: Bot[]; coordinator: string;
   messages: Message[]; pending?: string; error?: string };
 export type Memory = { id: string; text: string; scope: "personal" | "bot" | "topic" | "project"; target: string; source: string; enabled: boolean };
-export type Budget = { maxRequests: number; maxTokens: number; maxSeconds: number; maxRepairs: number };
+export type Budget = { maxRequests: number; maxTokens: number; maxSeconds: number; maxRepairs: number; unlimitedRepairs?: boolean };
 export type Assignment = { writers: { botId: string; task: string }[]; testerId: string; reviewerId: string };
 export type ReviewPreference = { review: boolean; evolution: boolean };
 export type ReviewSettings = { bots: Record<string, ReviewPreference>; teams: Record<string, ReviewPreference> };
@@ -33,7 +33,7 @@ export type Run = Plan & { id: string; originalGoal: string; originalCriteria: s
   requests: number; tokens: number; elapsed: number; repairs: number; status: Status; stage: Stage; steps: Step[];
   routineId: string; createdAt: number; startedAt: number; note: string; artifact: string; digest: string; baseline: string;
   plan: string; feedback: string; automatic: boolean; planOnly: boolean; confirmation?: string; assignment?: Assignment;
-  reflection?: Reflection; sourceRunId?: string };
+  reflection?: Reflection; sourceRunId?: string; archivedStepCount?: number };
 export type Board = { projectId: string; chiefId: string; revision: number; bots: Bot[]; teams: Team[]; topics: Topic[]; runs: Run[];
   memories: Memory[]; routines: Routine[]; reviewSettings: ReviewSettings; taskBudgetDefaults: Budget; botDesign?: BotDesign };
 
@@ -65,14 +65,21 @@ export function binding(p: Input): Binding {
 export function budget(p: Input, current?: Budget): Budget {
   const tokens = p.maxTokens ?? current?.maxTokens ?? 64000;
   const seconds = p.maxSeconds ?? current?.maxSeconds ?? 900;
+  if (p.unlimitedRepairs !== undefined && typeof p.unlimitedRepairs !== "boolean") invalid("invalid repair setting");
+  const unlimitedRepairs = p.unlimitedRepairs ?? (p.maxRepairs === undefined && current?.unlimitedRepairs);
   return { maxRequests: integer(p.maxRequests ?? current?.maxRequests ?? 15, 0, 100),
     maxTokens: tokens === 0 ? 0 : integer(tokens, 1024, 1000000),
     maxSeconds: seconds === 0 ? 0 : integer(seconds, 10, 86400),
-    maxRepairs: integer(p.maxRepairs ?? current?.maxRepairs ?? 2, 0, 5) };
+    maxRepairs: integer(p.maxRepairs ?? current?.maxRepairs ?? 2, 0, 5),
+    ...(unlimitedRepairs ? { unlimitedRepairs: true } : {}) };
+}
+export function canRepair(run: Run) {
+  return run.unlimitedRepairs === true || run.repairs < run.maxRepairs;
 }
 export function increasesBudget(previous: Budget, next: Budget) {
   const limits = ["maxRequests", "maxTokens", "maxSeconds"] as const;
-  return next.maxRepairs > previous.maxRepairs || limits.some(key =>
+  const raisesRepairs = !previous.unlimitedRepairs && (next.unlimitedRepairs === true || next.maxRepairs > previous.maxRepairs);
+  return raisesRepairs || limits.some(key =>
     previous[key] > 0 && (next[key] === 0 || next[key] > previous[key]));
 }
 export function bot(p: Input, id = uuid(), version = 1): Bot {

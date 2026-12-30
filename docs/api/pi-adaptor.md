@@ -69,7 +69,7 @@
 {
   "client": {
     "name": "PI-IOS",
-    "version": "0.4.1",
+    "version": "0.4.2",
     "capabilities": {
       "attachments": true,
       "imageOutput": true,
@@ -89,7 +89,7 @@
   "protocolVersion": "2.0.0",
   "server": {
     "name": "pi-adaptor",
-    "version": "0.4.1",
+    "version": "0.4.2",
     "hostId": "uuid",
     "piVersion": "1.11.0"
   },
@@ -430,7 +430,7 @@ Host 只持久化令牌 SHA-256 哈希，不保存明文。设备记录至少包
 | `turn/report` | owner | 否 | `taskReports`：按会话及轮次读取证据 |
 | `task/notifications` | owner | 否 | `taskNotifications`：查询或设置已绑定设备的提醒开关 |
 | `task/resolve` | owner | 否 | `taskNotifications`：核对无授权能力的定位符 |
-| `usage/tokens` | owner | 否 | `tokenUsage`：按结算顺序增量同步本机模型用量 |
+| `usage/tokens` | owner | 否 | `tokenUsage`：按结算顺序增量同步会话用量，支持 `botsTokenUsage` 的主机可单独同步当前设备的 Bots 用量 |
 | `turn/interrupt` | owner | 是 | 中断运行中 turn |
 | `turn/cancel` | owner | 是 | 取消排队 turn |
 | `approval/respond` | owner | 是 | 审批 |
@@ -740,6 +740,7 @@ ACK 仅推进本连接对应订阅的已投递游标。回放和实时事件共�
 只有 `connection/initialize` 宣告相应能力时才使用。客户端还须核对认证 `connection/ping` 的 `hostId`、配对和本次连接。任务由 Host、会话与轮次共同定位，不用会话标题、文本、目录空闲状态推断。终态不被较早的活动事件覆盖。以下方法均需已认证 owner；任务历史是该 owner 可读的 Host 目录，回执和通知另按设备隔离。
 
 - `usage/tokens {epoch?,after?}` → `{epoch,after,entries,hasMore}`。首次传空对象。每页至多 250 条，保存后以响应的 epoch 和 after 加条数继续。账本变更或游标超出范围时从 0 重放。每条仅含轮次 ID 原始 UTF-8 的 SHA-256 小写十六进制摘要、结算时间、部分上报标记和可选的本轮 Token 数。按服务器和摘要去重，缺少 tokens 代表未上报。独立保存，删除会话、项目或清理任务历史后仍保留用量。
+- `botsTokenUsage` 为 true 时，可用 `usage/tokens {source:"bots",epoch?,after?}` 同步当前认证设备在所有项目的 Bots 用量。使用独立游标，每条含 `source:"bots"` 和稳定随机摘要，其他字段和分页方式与会话相同。每次模型响应按收到时间记一次，含讨论、助手设计、分工、例行任务、返工和复盘。未获有效用量时省略 `tokens` 并标记 `partial:true`。不计预算预留或字节估算，不回填缺少可靠来源的旧记录。删除工作空间内容不会删除账本。账本不含消息、提示词、项目路径或密钥。
 - `turn/list {limit?:1..100,cursor?:string}` → `{turns,total,retention,nextCursor?}`。默认 50，活动轮次优先，随后按结算时间倒序，保留最近 1000 项普通终态。`waiting_approval` 取当前审批状态。游标绑定请求设备、页大小与快照，单次使用、60 秒失效，最多 8 份快照。`CURSOR_EXPIRED` 需从头读，不能用未收齐或有重复轮次的分页覆盖缓存。已删除项目、会话和路径冲突的会话不可读。
 - `turn/lookup {sessionId,idempotencyKey}` → `{turn:Turn|null}`。只查询该设备同一会话最近 24 小时内写入完成的 `turn/start` 回执，不触发提交。无可靠回执返回 `null`；过期或被删除的轮次也可能返回 `NOT_FOUND`。二者均不代表没有执行。原提交是否可重试仍受 §3.1 约束。
 - `turn/report {sessionId,turnId}` → `{turn,state,evidence?}`。活动中或采集未完成为 `pending`，没有可信报告为 `unavailable`；`ready` 含 `{coverage,files,verification}`。报告不改变终态。`startedAt` 是可选执行起点，排队不计时。`progress.missingUsage:true` 表示至少一条模型响应没有有效用量；无有效用量显示未上报，有缺项显示部分统计，不能用 `sessionTokens` 替代。
@@ -867,6 +868,7 @@ RACP 2.0 的可选能力 `workspace`，仅限已授权的 owner。服务端根�
 | --- | --- |
 | `workspace/inbox` | 空参数。返回最多 80 个任务摘要及是否截断，待决定项优先。不含目标、正文、文件名、密钥或批准凭据。 |
 | `workspace/read` | `projectId` → 含 `revision` 的项目快照。收到 `host.changed` 的 workspace 变化提示后重新读取；事件不承载正文。 |
+| `workspace/steps` | `projectId`、`runId`、`before` → 同名参数和按时间正序排列的 `steps`。仅限当前配对设备与可访问的项目。首次传任务的 `archivedStepCount`，每页取该位置之前最多 10 条，下一页传原位置减去本页条数，减至 0 时结束。 |
 | `workspace/apply` | `projectId`、`key`、`expectedRevision`、`action` 及动作字段 → 最新快照。客户端每次新操作生成新键，重试保留原键和原参数。仅在实际调用模型或显式委托时提供临时密钥及服务绑定。 |
 | `workspace/preview` | `projectId`、Base64 的 `archive` 和可选 `language` → v3 角色、团队、警告。预览不落盘；确认后以 `import` 提交相同内容。 |
 | `workspace/export` | `projectId`、`teamId` → `manifest` 文本，排除执行记录与授权。 |
@@ -887,7 +889,9 @@ RACP 2.0 的可选能力 `workspace`，仅限已授权的 owner。服务端根�
 - `sharedLibrary=true` 表示角色、团队及模型取自共享库，项目快照版本随共享库或该项目任一写入递增。旧角色按 ID 和配置内容合并，ID 相同但内容不同的助手和团队分别保留并重映射引用。话题记录、任务快照、私有记忆、复盘开关及已授权的计划不随角色库共享。
 - 主机声明 `workspaceTaskBudget` 时，`workspace/read` 在共享库和项目中均返回 `supportsUnlimitedTaskBudget=true` 和 `taskBudgetDefaults`。在 `projectId=""` 范围提交 `workspace/apply` 的 `action="taskBudgetDefaults"`，至少提供一个顶层预算字段，未提供的字段保留原值。变更按当前配对设备持久保存，遵守共享库版本和请求去重规则，不启动任务或模型调用。
 - `draft` 和 `routine` 逐项继承默认值，显式字段仅覆盖本次任务或例行计划。`edit` 未传的值取自已有任务。既有任务、例行计划及从历史任务衍生的改进草稿保留原预算。初始值为 `maxRequests=15`、`maxTokens=64000`、`maxSeconds=900`、`maxRepairs=2`。
-- `supportsUnlimitedTaskBudget=true` 时前三项可独立传 0 取消上限。有限请求次数为 1 至 100，Token 为 1,024 至 1,000,000，时长为 10 至 86,400 秒。返工上限为 0 至 5，0 禁止返工。旧主机仅声明 `supportsUnlimitedTaskTokens=true` 时，仅允许 `maxTokens=0`。
+- `supportsUnlimitedTaskBudget=true` 时前三项可独立传 0 取消上限。有限请求次数为 1 至 100，Token 为 1,024 至 1,000,000，时长为 10 至 86,400 秒。旧主机仅声明 `supportsUnlimitedTaskTokens=true` 时，仅允许 `maxTokens=0`。
+- 快照声明 `supportsUnlimitedRepairs=true` 时，`taskBudgetDefaults`、`draft`、`routine` 和 `edit` 可传 `unlimitedRepairs=true`。自动返工和人工退回共用 `repairs` 计数，不受次数限制。`maxRepairs` 仍为 0 至 5，保留为关闭不限后的上限，0 禁止返工。仅传 `maxRepairs` 或显式传 `unlimitedRepairs=false` 均恢复有限模式。省略两项则继承原设置。旧快照缺少标志时按有限次数处理。
+- 多轮返工的较早步骤与当前进度在同一事务内保存。`archivedStepCount` 缺省为 0，已归档的步骤可用 `workspace/steps` 读取，删除任务时一并清理。运行预算与已用次数按完整历史计算。
 - 不限时仍结算用量，模型和委托限制继续生效。运行中编辑时长按累计执行时间重新计时。自动委托中提高预算或将有限值改为不限须先暂停。
 
 - 当项目快照的 `supportsBotModels` 为真，`bot` 可保存 `providerId`、`baseUrl`、`modelId` 和 `thinking`。三项服务和模型字段均传空字符串可恢复跟随默认。旧版仅指定模型 ID 的配置使用对话或任务的默认服务。服务 ID 和地址都需要与目录一致。

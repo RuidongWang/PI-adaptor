@@ -4,6 +4,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { isIP } from "node:net";
 import { Agent, fetch as guardedFetch, type RequestInit } from "undici";
 import { HostError } from "../errors.js";
+import { providerApi } from "./protocol.js";
+import type { ProviderModel } from "./store.js";
 import { endpointHostname, isConfiguredHttpProviderOrigin, parseEndpoint, resolveEndpointAddresses } from "../security/endpoint.js";
 
 const modelEndpoint = new AsyncLocalStorage<{ origin: string; allowedHttpProviderOrigins: readonly string[] }>();
@@ -64,6 +66,30 @@ const emptyCredentials: CredentialStore = {
   async modify(_providerId, update) { return update(undefined); },
   async delete() {}
 };
+
+type TextModel = Pick<ProviderModel, "id" | "displayName" | "contextWindow" | "maxTokens" | "thinkingLevels">;
+
+export function runtimeConfig(
+  provider: { name: string; baseUrl: string; protocol?: string | undefined },
+  models: readonly (TextModel & { supportsImages?: boolean })[],
+  usage: "session" | "text" | "workspace"
+): Omit<Parameters<ModelRuntime["registerProvider"]>[1], "apiKey"> {
+  const api = providerApi(provider.protocol);
+  return {
+    name: provider.name, baseUrl: provider.baseUrl, api,
+    models: models.map(model => ({
+      id: model.id, name: model.displayName, api,
+      input: usage === "session" && model.supportsImages ? ["text", "image"] : ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: model.contextWindow, maxTokens: model.maxTokens,
+      reasoning: model.thinkingLevels.length > 0,
+      ...(usage === "workspace" ? { thinkingLevelMap: {
+        ...(model.thinkingLevels.includes("xhigh") ? { xhigh: "xhigh" } : {}),
+        ...(model.thinkingLevels.includes("max") ? { max: "max" } : {})
+      } } : {})
+    }))
+  };
+}
 
 export async function createProviderRuntime(
   providerId: string,

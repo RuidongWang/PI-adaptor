@@ -33,8 +33,4 @@ export class CachedJsonDocument<T extends { version: number }> {
       throw error;
     }
   }
-
-  invalidate(): void {
-    this.cache = null;
-  }
 }

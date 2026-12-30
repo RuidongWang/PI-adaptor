@@ -67,7 +67,8 @@ export const methodParams = {
   "workspace/apply": "params_workspaceApply",
   "workspace/preview": "params_workspacePreview",
   "workspace/export": "params_workspaceExport",
-  "workspace/inbox": "params_workspaceInbox"
+  "workspace/inbox": "params_workspaceInbox",
+  "workspace/steps": "params_workspaceSteps"
 } as const;
 export const definitions = {
   "params_extensionList": {
@@ -1995,6 +1996,9 @@ export const definitions = {
     "type": "object",
     "additionalProperties": false,
     "properties": {
+      "source": {
+        "const": "bots"
+      },
       "epoch": {
         "type": "string",
         "format": "uuid"
@@ -2282,7 +2286,11 @@ export const definitions = {
       },
       "maxRepairs": {
         "type": "integer",
-        "minimum": 0
+        "minimum": 0,
+        "maximum": 5
+      },
+      "unlimitedRepairs": {
+        "type": "boolean"
       },
       "digest": {
         "type": "string",
@@ -2360,6 +2368,32 @@ export const definitions = {
   },
   "params_workspaceInbox": {
     "$ref": "#/$defs/empty"
+  },
+  "params_workspaceSteps": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "projectId": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 180
+      },
+      "runId": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 180
+      },
+      "before": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9007199254740991
+      }
+    },
+    "required": [
+      "projectId",
+      "runId",
+      "before"
+    ]
   },
   "requestId": {
     "oneOf": [

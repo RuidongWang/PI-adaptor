@@ -3,15 +3,15 @@ import { isDeepStrictEqual } from "node:util";
 import { HostError } from "../errors.js";
 import { HostState, transaction } from "../server/host-state.js";
 import { WorkspaceActivity } from "./activity.js";
-import { budget, conflict, emptyBoard, normalizeBoard, type Board, type Scope } from "./state.js";
+import { budget, conflict, emptyBoard, find, normalizeBoard, type Board, type Scope, type Step } from "./state.js";
 import { libraryOf, mergeLibraries, withLibrary, type Library } from "./library.js";
 
 export type { Scope } from "./state.js";
 export type Receipt = { key: string; digest: string };
 export function scopeKey(s: Scope) { return JSON.stringify([s.owner, s.projectId]); }
 
-function checkSize(board: Board) {
-  if (Buffer.byteLength(JSON.stringify(board)) > 920000) throw new HostError("PAYLOAD_TOO_LARGE", "archive older conversations first");
+function checkSize(board: Board, limit = 920000) {
+  if (Buffer.byteLength(JSON.stringify(board)) > limit) throw new HostError("PAYLOAD_TOO_LARGE", "archive older conversations first");
 }
 
 /** A project snapshot consists of the owner's shared role library and that project's private records.
@@ -31,6 +31,7 @@ export class SpaceStore {
     ));
     // The original workspace migration has already run on existing installations.
     this.db.exec("CREATE TABLE IF NOT EXISTS workspace_libraries (owner TEXT PRIMARY KEY, revision INTEGER NOT NULL, body TEXT NOT NULL) WITHOUT ROWID");
+    this.db.exec("CREATE TABLE IF NOT EXISTS workspace_steps (scope TEXT, run_id TEXT, position INTEGER, body TEXT NOT NULL, PRIMARY KEY(scope,run_id,position)) WITHOUT ROWID");
     transaction(this.db, () => {
       for (const owner of new Set(this.scopes().map(s => s.owner))) {
         if (this.db.prepare("SELECT 1 FROM workspace_libraries WHERE owner=?").get(owner)) continue;
@@ -100,13 +101,38 @@ export class SpaceStore {
     if (existing && existing.digest !== receipt.digest) throw new HostError("IDEMPOTENCY_CONFLICT");
     return !!existing;
   }
-  commit(scope: Scope, board: Board, receipt?: Receipt) {
+  private archiveSteps(key: string, board: Board) {
+    const recentCount = 12;
+    const runs = board.runs.map(run => {
+      if (!run.unlimitedRepairs || run.steps.length <= recentCount) return run;
+      if (run.steps.length <= 128 && Buffer.byteLength(JSON.stringify(run.steps)) <= 256_000) return run;
+      const insert = this.db.prepare("INSERT INTO workspace_steps(scope,run_id,position,body) VALUES(?,?,?,?)");
+      let position = run.archivedStepCount ?? 0;
+      for (const step of run.steps.slice(0, -recentCount)) {
+        insert.run(key, run.id, position++, JSON.stringify(step));
+      }
+      return { ...run, steps: run.steps.slice(-recentCount), archivedStepCount: position };
+    });
+    return runs;
+  }
+  earlierSteps(scope: Scope, runId: string, before: number) {
+    const run = find(this.read(scope).runs, runId);
+    if (before > (run.archivedStepCount ?? 0)) conflict("step history changed");
+    const rows = this.db.prepare("SELECT position,body FROM workspace_steps WHERE scope=? AND run_id=? AND position<? ORDER BY position DESC LIMIT 10")
+      .all(scopeKey(scope), runId, before);
+    if (rows.length !== Math.min(10, before) || rows.some((row, index) => row.position !== before - index - 1)) {
+      conflict("incomplete step history");
+    }
+    return { projectId: scope.projectId, runId, before, steps: rows.reverse().map(row => JSON.parse(String(row.body)) as Step) };
+  }
+  commit(scope: Scope, board: Board, receipt?: Receipt, options: { maxBytes?: number; removedRun?: string } = {}) {
     const key = scopeKey(scope);
-    transaction(this.db, () => {
+    const committedRuns = transaction(this.db, () => {
       const library = this.library(scope.owner);
       const local = scope.projectId && this.db.prepare("SELECT revision FROM spaces WHERE scope=?").get(key);
       const revision = local ? Number(local.revision) : 0;
       if (board.projectId !== scope.projectId || board.revision !== revision + library.revision) conflict("workspace changed");
+      if (options.removedRun) this.db.prepare("DELETE FROM workspace_steps WHERE scope=? AND run_id=?").run(key, options.removedRun);
       const roles = libraryOf(board);
       // Budget-only changes increment the library revision without touching any project record.
       const changed = roles.chiefId !== library.roles.chiefId || !isDeepStrictEqual(roles.bots, library.roles.bots) ||
@@ -123,12 +149,13 @@ export class SpaceStore {
       if (changed || !scope.projectId || !library.exists) {
         this.writeLibrary(scope.owner, roles, library.revision + (changed || !scope.projectId ? 1 : 0));
       }
-      if (scope.projectId) {
-        checkSize(withLibrary(board, roles));
-        this.writeProject(scope.owner, board, revision + (changed ? 0 : 1));
-      }
+      const snapshot = scope.projectId ? withLibrary({ ...board, runs: this.archiveSteps(key, board) }, roles) : board;
+      checkSize(snapshot, options.maxBytes);
+      if (scope.projectId) this.writeProject(scope.owner, snapshot, revision + (changed ? 0 : 1));
       if (receipt) this.db.prepare("INSERT INTO space_receipts VALUES(?,?,?)").run(key, receipt.key, receipt.digest);
+      return snapshot.runs;
     });
+    board.runs = committedRuns;
     board.revision++;
     this.activity.update(scope, board);
     void this.notify(scope, board.revision).catch(() => undefined);

@@ -59,7 +59,7 @@ export class BlobStore {
   private readonly staging: string;
   private readonly blobs: string;
 
-  constructor(private readonly dataDir: string) {
+  constructor(dataDir: string) {
     this.index = join(dataDir, "media", "index.json");
     this.staging = join(dataDir, "staging");
     this.blobs = join(dataDir, "media", "blobs");

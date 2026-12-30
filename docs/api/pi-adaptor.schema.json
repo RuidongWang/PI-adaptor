@@ -3209,6 +3209,7 @@
             "persistentUnlimitedBudget": { "type": "boolean" },
             "taskHistory": { "type": "boolean" },
             "tokenUsage": { "type": "boolean" },
+            "botsTokenUsage": { "type": "boolean" },
             "taskReports": { "type": "boolean" },
             "taskNotifications": { "type": "boolean" },
             "turnBudget": { "type": "boolean" },
@@ -4469,6 +4470,25 @@
       "additionalProperties": false
     },
     "params_workspaceInbox": { "$ref": "#/$defs/empty" },
+    "params_workspaceSteps": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "runId": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "before": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }
+      },
+      "required": ["projectId", "runId", "before"]
+    },
+    "result_workspaceSteps": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "projectId": { "type": "string", "minLength": 1 },
+        "runId": { "type": "string", "minLength": 1 },
+        "before": { "type": "integer", "minimum": 1 },
+        "steps": { "type": "array", "minItems": 1, "maxItems": 10, "items": { "type": "object" } }
+      },
+      "required": ["projectId", "runId", "before", "steps"]
+    },
     "result_workspaceInbox": {
       "type": "object", "additionalProperties": false, "required": ["items", "truncated"],
       "properties": {
@@ -4516,6 +4536,7 @@
         "supportsUnlimitedReview": { "type": "boolean" },
         "supportsUnlimitedTaskTokens": { "type": "boolean" },
         "supportsUnlimitedTaskBudget": { "type": "boolean" },
+        "supportsUnlimitedRepairs": { "type": "boolean" },
         "taskBudgetDefaults": {
           "type": "object", "additionalProperties": false,
           "required": ["maxRequests", "maxTokens", "maxSeconds", "maxRepairs"],
@@ -4523,7 +4544,8 @@
             "maxRequests": { "type": "integer", "minimum": 0, "maximum": 100 },
             "maxTokens": { "type": "integer", "anyOf": [{ "const": 0 }, { "minimum": 1024, "maximum": 1000000 }] },
             "maxSeconds": { "type": "integer", "anyOf": [{ "const": 0 }, { "minimum": 10, "maximum": 86400 }] },
-            "maxRepairs": { "type": "integer", "minimum": 0, "maximum": 5 }
+            "maxRepairs": { "type": "integer", "minimum": 0, "maximum": 5 },
+            "unlimitedRepairs": { "type": "boolean" }
           }
         },
         "sharedLibrary": { "type": "boolean" },
@@ -4824,8 +4846,10 @@
         },
         "maxRepairs": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "maximum": 5
         },
+        "unlimitedRepairs": { "type": "boolean" },
         "digest": {
           "type": "string",
           "maxLength": 180
@@ -4948,7 +4972,7 @@
     },
     "params_usageTokens": {
       "type": "object", "additionalProperties": false,
-      "properties": { "epoch": { "type": "string", "format": "uuid" }, "after": { "type": "integer", "minimum": 0 } }
+      "properties": { "source": { "const": "bots" }, "epoch": { "type": "string", "format": "uuid" }, "after": { "type": "integer", "minimum": 0 } }
     },
     "result_usageTokens": {
       "type": "object", "additionalProperties": false, "required": ["epoch", "after", "entries", "hasMore"],
@@ -4958,6 +4982,7 @@
         "entries": { "type": "array", "maxItems": 250, "items": {
           "type": "object", "additionalProperties": false, "required": ["digest", "settledAt", "partial"],
           "properties": {
+            "source": { "const": "bots" },
             "digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
             "settledAt": { "type": "string", "format": "date-time" }, "partial": { "type": "boolean" },
             "tokens": { "$ref": "#/$defs/turnProgress/properties/tokens" }
@@ -7098,6 +7123,11 @@
           "type": "object", "required": ["jsonrpc", "id", "method", "params"], "additionalProperties": false,
           "properties": { "jsonrpc": { "$ref": "#/$defs/jsonRpc" }, "id": { "$ref": "#/$defs/requestId" },
             "method": { "const": "workspace/inbox" }, "params": { "$ref": "#/$defs/params_workspaceInbox" } }
+        },
+        {
+          "type": "object", "required": ["jsonrpc", "id", "method", "params"], "additionalProperties": false,
+          "properties": { "jsonrpc": { "$ref": "#/$defs/jsonRpc" }, "id": { "$ref": "#/$defs/requestId" },
+            "method": { "const": "workspace/steps" }, "params": { "$ref": "#/$defs/params_workspaceSteps" } }
         }
       ]
     },
@@ -7291,7 +7321,8 @@
             { "$ref": "#/$defs/result_workspaceApply" },
             { "$ref": "#/$defs/result_workspacePreview" },
             { "$ref": "#/$defs/result_workspaceExport" },
-            { "$ref": "#/$defs/result_workspaceInbox" }
+            { "$ref": "#/$defs/result_workspaceInbox" },
+            { "$ref": "#/$defs/result_workspaceSteps" }
           ]
         }
       }

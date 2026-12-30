@@ -144,7 +144,7 @@ export class IdleReviews {
     let result;
     try {
       if (!authorized()) throw new Error("interrupted");
-      const reply = await this.ask(request, signal, grant.credential);
+      const reply = await this.ask(request, signal, grant.credential, scope.owner);
       result = reviewResult(reply, policy.maxTokens, !!request.analysisOnly);
     } catch { result = reviewState("failed", policy.maxTokens, "模型未完成，请检查模型与授权。已发出的请求可能产生费用。"); }
     const settled = result;

@@ -1,11 +1,12 @@
 import { HostError } from "../errors.js";
 import { fingerprint, original, outputName } from "./delivery.js";
 import type { Answer, Ask, Invocation } from "./model.js";
-import { active, brief, find, keyFor, resolvedModel, type Board, type Bot, type ProviderKeys, type Run } from "./state.js";
+import { active, brief, canRepair, find, keyFor, resolvedModel, type Board, type Bot, type ProviderKeys, type Run } from "./state.js";
 import { chiefPlan, roster, validateAssignment } from "./assignment.js";
 import { directChecks, evidence, record } from "./verification.js";
 
 export type Access = {
+  owner: string;
   read: () => Promise<{ board: Board; run: Run; root: string }>;
   update: (fn: (r: Run) => void) => Promise<void>;
 };
@@ -71,7 +72,7 @@ function invocation(board: Board, run: Run, bot: Bot, source: string): Invocatio
 }
 function retry(run: Run, items: string[]) {
   run.feedback = items.join("\n");
-  if (run.repairs >= run.maxRepairs) return block(run, "failed", "已达返工上限，未通过全部检查");
+  if (!canRepair(run)) return block(run, "failed", "已达返工上限，未通过全部检查");
   run.repairs++;
   run.attempt++;
   run.digest = "";
@@ -167,7 +168,7 @@ export async function execute(access: Access, ask: Ask, signal: AbortSignal, key
       if (r.maxTokens === 0) for (const q of requests) q.limit = Number.MAX_SAFE_INTEGER;
     });
     if (!reserved || signal.aborted) return;
-    const results = await Promise.allSettled(requests.map(q => ask(q, combined, keyFor(keys, q))));
+    const results = await Promise.allSettled(requests.map(q => ask(q, combined, keyFor(keys, q), access.owner)));
     if (signal.aborted) return;
     const after = await original(root, run.path);
     await access.update(r => {

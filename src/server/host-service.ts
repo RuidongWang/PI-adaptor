@@ -207,7 +207,7 @@ export class HostService {
     this.workspace = new Workspace({
       dataDir: config.dataDir, writers, providers: this.providers,
       hostBusy: () => this.shuttingDown || [...registry.turns.values()].some(turn => ACTIVE_TURN_STATUSES.has(turn.status)),
-      ask: workspaceModel(this.providers, config.allowedHttpProviderOrigins),
+      ask: workspaceModel(this.providers, config.allowedHttpProviderOrigins, (owner, usage) => this.usage?.recordBots(owner, usage)),
       project: async id => {
         const p = await this.meta.getProject(id);
         if (p.archived) throw new HostError("FORBIDDEN", "project archived");
@@ -390,6 +390,7 @@ export class HostService {
         sessionPagination: true,
         taskHistory: true,
         tokenUsage: true,
+        botsTokenUsage: true,
         taskReports: true,
         taskNotifications: !!this.config.taskNotifications,
         turnSteering: this.driver.supportsSteering === true,
@@ -624,7 +625,7 @@ export class HostService {
         return this.delivery.page(params, auth.device.deviceId);
       case "usage/tokens":
         if (!this.usage) throw new HostError("CAPABILITY_UNAVAILABLE");
-        return this.usage.page(params);
+        return this.usage.page(params, auth.device.deviceId);
       case "turn/lookup": {
         const sessionId = str(params.sessionId, "sessionId"), key = str(params.idempotencyKey, "idempotencyKey");
         if (key.length > 512) throw new HostError("INVALID_ARGUMENT");

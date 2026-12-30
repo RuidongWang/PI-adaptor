@@ -7,8 +7,7 @@ import type { ExtensionSnapshotStore } from "../extensions/snapshot-store.js";
 import type { BlobStore } from "../media/blob-store.js";
 import type { MetaStore, SessionMeta } from "../meta/store.js";
 import type { NativeSession, NativeSessionCatalog } from "../pi/session-catalog.js";
-import { providerApi } from "../providers/protocol.js";
-import { createProviderRuntime, publicAssistantMessage } from "../providers/runtime.js";
+import { createProviderRuntime, publicAssistantMessage, runtimeConfig } from "../providers/runtime.js";
 import type { ProviderStore } from "../providers/store.js";
 import { sha256, uuid } from "../util/id.js";
 import { KeyedMutex } from "../util/keyed-mutex.js";
@@ -497,30 +496,14 @@ export class SessionService {
 
     const apiKey = transientApiKey(params);
     this.deps.turns.assertProviderKey(provider, apiKey, params.providerBinding);
-    const api = providerApi(provider.protocol);
-    const declared = provider.models.find((model) => model.id === modelId);
-    const runtime = await createProviderRuntime(
-      provider.id,
-      {
-        name: provider.name,
-        baseUrl: provider.baseUrl,
-        api,
-        models: [
-          {
-            id: modelId,
-            name: declared?.displayName ?? modelId,
-            api,
-            input: ["text"],
-            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-            contextWindow: declared?.contextWindow ?? 32_768,
-            maxTokens: declared?.maxTokens ?? 4_096,
-            reasoning: declared?.thinkingLevels.length ? true : false
-          }
-        ]
-      },
-      provider.authKind === "api_key" ? apiKey! : "none",
-      this.deps.allowedHttpProviderOrigins
-    );
+    const declared = provider.models.find(model => model.id === modelId);
+    const selected = {
+      id: modelId, displayName: declared?.displayName ?? modelId,
+      contextWindow: declared?.contextWindow ?? 32_768, maxTokens: declared?.maxTokens ?? 4_096,
+      thinkingLevels: declared?.thinkingLevels ?? []
+    };
+    const runtime = await createProviderRuntime(provider.id, runtimeConfig(provider, [selected], "text"),
+      provider.authKind === "api_key" ? apiKey! : "none", this.deps.allowedHttpProviderOrigins);
     const model = runtime.getModel(provider.id, modelId);
     if (!model) throw new HostError("PROVIDER_NOT_CONFIGURED", "model is not configured");
 
@@ -570,18 +553,8 @@ export class SessionService {
       this.deps.turns.assertProviderKey(provider, apiKey, params.providerBinding);
       const signal = AbortSignal.timeout(25_000);
       try {
-        const api = providerApi(provider.protocol);
-        const runtime = await createProviderRuntime(provider.id, {
-          name: provider.name,
-          baseUrl: provider.baseUrl,
-          api,
-          models: [{
-            id: declared.id, name: declared.displayName, api, input: ["text"],
-            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-            contextWindow: declared.contextWindow, maxTokens: declared.maxTokens,
-            reasoning: declared.thinkingLevels.length > 0
-          }]
-        }, provider.authKind === "api_key" ? apiKey! : "none", this.deps.allowedHttpProviderOrigins);
+        const runtime = await createProviderRuntime(provider.id, runtimeConfig(provider, [declared], "text"),
+          provider.authKind === "api_key" ? apiKey! : "none", this.deps.allowedHttpProviderOrigins);
         signal.throwIfAborted();
         const model = runtime.getModel(providerId, modelId);
         if (!model) throw new Error();
