@@ -40,7 +40,7 @@ are adopted incrementally.
 The main listener binds to `127.0.0.1`. Reach it through the SSH `direct-tcpip`
 tunnel; do not expose that port publicly. Optional direct WSS has a separate TLS listener.
 
-PI-adaptor 0.6.0 advertises optional RACP capabilities including
+PI-adaptor 0.5.1 advertises optional RACP capabilities including
 `sessionPagination` for bounded snapshots, `sessionActivity` for live list state, `turnSteering` for text
 that reaches an existing Pi turn (separate from the follow-up queue), and
 `promptEnhancement` for a draft-only completion with the bound model and no
@@ -75,7 +75,7 @@ Since 0.4.0, PI-IOS discovers the optional `workspace` capability. An owner devi
 
 In 0.5.0, paired owners share the Bot library and workspace history for accessible projects. PI-IOS can stream Bot replies, show tool activity and request approval. Text-only tasks use independent drafts, a merge and separate verification and review. Final confirmation applies only to the reviewed content.
 
-In 0.6.0, `workspaceFreeDiscussion` lets the group coordinator select relevant members based on the conversation and their responsibilities. Each invited member can pass or add a new perspective. The coordinator can request checks, assess the result, ask a clarifying question or end quietly. Optional commands and edits always require approval for each operation. They never inherit automatic task grants. Stopping prevents pending approvals and late replies from taking effect. Already executed operations may have changed files. See [group discussions](docs/api/pi-adaptor.md#首席主持的自由讨论).
+In 0.5.1, `workspaceFreeDiscussion` lets the group coordinator select relevant members based on the conversation and their responsibilities. Each invited member can pass or add a new perspective. The coordinator can request checks, assess the result, ask a clarifying question or end quietly. Optional commands and edits always require approval for each operation. They never inherit automatic task grants. Stopping prevents pending approvals and late replies from taking effect. Already executed operations may have changed files. See [group discussions](docs/api/pi-adaptor.md#首席主持的自由讨论).
 
 Choose tool permissions carefully. In direct delivery mode, **full access** lets the agent run commands and change files outside the project with the service account's permissions, without individual approvals. Proposal mode restricts these tools to read-only access.
 
@@ -83,7 +83,7 @@ Team schedules create drafts by default. Optional document-only delegation stays
 
 ## Release and install
 
-Before upgrading to 0.6.0, finish active turns, stop the service and back up the entire data directory. Include any custom session directories. On first startup, the service adds workspace tables and, if necessary, imports previous turn and idempotency records into `data/meta/host-state.sqlite`. The retained JSON files only contain pre-upgrade state. If you roll back, restore the corresponding backup with the service stopped.
+Before upgrading to 0.5.1, finish active turns, stop the service and back up the entire data directory. Include any custom session directories. On first startup, the service adds workspace tables and, if necessary, imports previous turn and idempotency records into `data/meta/host-state.sqlite`. The retained JSON files only contain pre-upgrade state. If you roll back, restore the corresponding backup with the service stopped.
 
 New project registration and directory browsing default to the service account’s home directory. Set `projectRoot` in `config.json` to an absolute path for projects stored elsewhere. Service data and credentials stay private.
 
@@ -93,21 +93,21 @@ The headless Linux packages do not require X11. The bundler removes the TUI’s 
 # Version comes from package.json (single source); the script refuses to build
 # bytes whose runtime version differs from host-release.json.
 scripts/build-release.sh
-# -> release/pi-adaptor-0.6.0-linux-x64.tar.gz(+.sha256)
-# -> release/pi-adaptor-0.6.0-linux-arm64.tar.gz(+.sha256)
+# -> release/pi-adaptor-0.5.1-linux-x64.tar.gz(+.sha256)
+# -> release/pi-adaptor-0.5.1-linux-arm64.tar.gz(+.sha256)
 
 # The immutable release directory includes the full asset SHA-256.
 scripts/install.sh --install \
-  --bundle /absolute/path/pi-adaptor-0.6.0-linux-arm64 \
+  --bundle /absolute/path/pi-adaptor-0.5.1-linux-arm64 \
   --home "$HOME/.pi-adaptor" \
-  --version 0.6.0 \
+  --version 0.5.1 \
   --target linux-arm64 \
   --asset-sha256 <64-lowercase-hex> \
   --manifest-sha256 <64-lowercase-hex>
 ```
 
 `install.sh` publishes into
-`~/.pi-adaptor/releases/0.6.0-<full asset sha256>` and atomically replaces
+`~/.pi-adaptor/releases/0.5.1-<full asset sha256>` and atomically replaces
 `~/.pi-adaptor/current`. It also implements `--verify` and `--rollback` as
 defined in `docs/api/pi-adaptor-install-release.md`. The generated bootstrap
 uses the architecture-specific tarball selected from the server's `uname -m`.
@@ -129,11 +129,11 @@ jq '{step,status,error}' "$HOME/.pi-adaptor/.bootstrap/state.json"
 ```
 
 The expected active directory ends in
-`releases/0.6.0-<full asset sha256>`, the package is
-`@pi-ios/pi-adaptor 0.6.0`, the unit is active, and `ExecStart` contains
+`releases/0.5.1-<full asset sha256>`, the package is
+`@pi-ios/pi-adaptor 0.5.1`, the unit is active, and `ExecStart` contains
 `~/.pi-adaptor/current/dist/main.js`. A successful bootstrap state also has
 `status=ok` and an `error=null`; the app should report RACP
-`server.name=pi-adaptor` and `server.version=0.6.0`.
+`server.name=pi-adaptor` and `server.version=0.5.1`.
 
 ### Publishing
 

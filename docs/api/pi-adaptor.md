@@ -69,7 +69,7 @@
 {
   "client": {
     "name": "PI-IOS",
-    "version": "0.6.0",
+    "version": "0.5.1",
     "capabilities": {
       "attachments": true,
       "imageOutput": true,
@@ -89,7 +89,7 @@
   "protocolVersion": "2.0.0",
   "server": {
     "name": "pi-adaptor",
-    "version": "0.6.0",
+    "version": "0.5.1",
     "hostId": "uuid",
     "piVersion": "1.11.0"
   },
