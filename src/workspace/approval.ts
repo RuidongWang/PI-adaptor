@@ -62,11 +62,15 @@ export type WorkspaceApprovalRequestContext = {
   taskRevision: number;
   signal?: AbortSignal;
   getPolicy?: () => LiveRunPolicy | undefined;
+  /** Server-only guard for one discussion operation. It never creates a task grant. */
+  discussionActive?: () => boolean;
+  expiresAt?: number;
 };
 
 type PendingEntry = {
   approval: WorkspacePendingApproval;
   getPolicy?: (() => LiveRunPolicy | undefined) | undefined;
+  discussionActive?: (() => boolean) | undefined;
   timer: NodeJS.Timeout;
   cleanupAbort?: (() => void) | undefined;
   resolve: (allowed: boolean) => void;
@@ -172,15 +176,14 @@ export class WorkspaceApprovalManager {
       return !ctx.runId || (!!livePolicy?.active && livePolicy.taskRevision === ctx.taskRevision && livePolicy.toolPolicy !== "none");
     }
 
-    // Mutating tools require an active coding run.
-    if (!ctx.runId || !canMutate(livePolicy, ctx.taskRevision)) {
-      return false;
-    }
-    if (effectiveApprovalMode(livePolicy) === "auto") {
-      return true;
-    }
-    if (this.hasTaskGrant(ctx.runId, ctx.taskRevision, ctx.toolName)) {
-      return true;
+    if (!ctx.runId) {
+      if (!ctx.discussionActive?.() || !ctx.topicId || !ctx.signal) return false;
+      // An allow-once decision must cover the exact visible input, never a truncated or masked suffix.
+      const serialized = JSON.stringify(ctx.input, null, 2);
+      if (!serialized || serialized !== formatInputPreview(ctx.input)) return false;
+    } else {
+      if (!canMutate(livePolicy, ctx.taskRevision)) return false;
+      if (effectiveApprovalMode(livePolicy) === "auto" || this.hasTaskGrant(ctx.runId, ctx.taskRevision, ctx.toolName)) return true;
     }
 
     const projectPendingCount = [...this.pending.values()].filter(e => e.approval.projectId === ctx.projectId).length;
@@ -188,6 +191,9 @@ export class WorkspaceApprovalManager {
       return false;
     }
 
+    const now = Date.now();
+    const expiresAt = Math.min(now + APPROVAL_TTL_MS, ctx.expiresAt ?? Infinity);
+    if (expiresAt <= now) return false;
     const approvalId = uuid();
     const revision = ++this.revisionCounter;
     const approval: WorkspacePendingApproval = {
@@ -204,13 +210,13 @@ export class WorkspaceApprovalManager {
       inputPreview: formatInputPreview(ctx.input),
       taskRevision: ctx.taskRevision,
       revision,
-      expiresAt: Date.now() + APPROVAL_TTL_MS
+      expiresAt
     };
 
     return new Promise<boolean>((resolvePromise) => {
       const timer = setTimeout(() => {
         void this.settle(approvalId, "expired");
-      }, APPROVAL_TTL_MS);
+      }, expiresAt - now);
       timer.unref();
 
       let cleanupAbort: (() => void) | undefined;
@@ -230,6 +236,7 @@ export class WorkspaceApprovalManager {
       const entry: PendingEntry = {
         approval,
         getPolicy: ctx.getPolicy,
+        discussionActive: ctx.discussionActive,
         timer,
         cleanupAbort,
         resolve: resolvePromise
@@ -270,6 +277,13 @@ export class WorkspaceApprovalManager {
     }
     if (expectedRevision !== undefined && expectedRevision !== entry.approval.revision) {
       throw new HostError("APPROVAL_STALE", "workspace approval revision mismatch");
+    }
+    if (entry.discussionActive) {
+      if (!entry.discussionActive()) {
+        await this.settle(approvalId, "superseded");
+        throw new HostError("APPROVAL_STALE", "discussion already stopped");
+      }
+      if (decision === "allow_task") invalid("discussion operations require individual approval");
     }
     if (entry.getPolicy) {
       const live = entry.getPolicy();

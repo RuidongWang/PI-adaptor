@@ -41,6 +41,8 @@ import {
   type ActiveActorState,
   type Board,
   type Input,
+  type Message,
+  type Topic,
   type ProviderKeys,
   type Routine,
   type Run,
@@ -55,7 +57,8 @@ import { authorizedDelivery } from "./verification.js";
 import { improvement, interruptReview, loadImprovement } from "./reflection.js";
 import { IdleReviews } from "./idle-review.js";
 import { botDesignRequest, createFromDesign, currentDesign, interruptDesign, parseBotDesign } from "./bot-designer.js";
-import { toolsForStep } from "./tool-guard.js";
+import { Discussion } from "./discussion.js";
+import { isMutatingTool, toolsForStep } from "./tool-guard.js";
 import { WorkspaceApprovalManager } from "./approval.js";
 import { deliverRoutineResult, editRoutine, hasRoutineDestination, makeRoutine, nextFire, routineRun, type RoutineResult } from "./routines.js";
 
@@ -325,7 +328,8 @@ export class Workspace {
       }
       for (const topic of board.topics) if (topic.pending) {
         delete topic.pending;
-        topic.error = "回复中断，未自动重发";
+        topic.error = topic.discussion?.mode === "operate" ? "讨论中断，请核对已允许的操作，主机不会自动重试。" : "回复中断，未自动重发";
+        delete topic.discussion;
         changed = true;
       }
       if (changed) this.store.commit(scope, board, undefined, { archiveResults: true, pendingNotices: interrupted });
@@ -456,16 +460,20 @@ export class Workspace {
         !!p.id && p.id === this.reviews.policy(scope)?.id;
       const reducingReview = p.action === "reviewSetting" && p.enabled === false && rev < board.revision &&
         !!p.grantId && p.grantId === this.reviews.policy(scope)?.id;
-      if (board.revision !== rev && !stoppingReview && !reducingReview) conflict("workspace changed; refresh before confirming");
-      if (p.action === "runRoutineNow" && this.deps.deviceAuthorized && !await this.deps.deviceAuthorized(deviceId)) {
+      // A reply may land between the tap and the stop request. The exact round ID is checked under this gate.
+      const stoppingDiscussion = p.action === "stopDiscussion" && rev < board.revision;
+      if (board.revision !== rev && !stoppingReview && !reducingReview && !stoppingDiscussion) conflict("workspace changed; refresh before confirming");
+      if ((p.action === "runRoutineNow" || p.action === "discuss") && this.deps.deviceAuthorized && !await this.deps.deviceAuthorized(deviceId)) {
         throw new HostError("UNAUTHORIZED");
       }
-      await validateModelAccess(board, p, keys, this.deps.providers);
+      const participants = await validateModelAccess(board, p, keys, this.deps.providers);
       if (p.action !== "reviewSetting") this.reviews.touch();
       const updatedRunIds: string[] = [];
-      const after = this.change(scope, board, p, keys, updatedRunIds, deviceId);
+      const after = p.action === "discuss"
+        ? this.startDiscussion(scope, board, p, keys, deviceId, participants)
+        : this.change(scope, board, p, keys, updatedRunIds, deviceId);
       const cleanup = (["idleReview", "reviewSetting"].includes(String(p.action)) && p.enabled === false) ||
-        ["cancel", "remove", "pause", "revoke", "discardBotDesign"].includes(String(p.action)) ||
+        ["cancel", "remove", "pause", "revoke", "discardBotDesign", "stopDiscussion"].includes(String(p.action)) ||
         (p.action === "routineSettings" && p.enabled !== true);
       this.store.commit(scope, board, receipt, { maxBytes: cleanup ? 920000 : 670000,
         ...(p.action === "remove" && p.target === "topic" ? { removedTopic: field(p.id) } : {}),
@@ -634,6 +642,7 @@ export class Workspace {
         });
         topic.messages.push({ id, text: field(p.text, 8192), author: "user", at: Date.now(), tokens: 0 });
         topic.pending = id;
+        delete topic.discussionStopped;
         delete topic.error;
         const data = { ...discussionContext(b, topic), memory: brief(b, member.id, topic.id, !!topic.botId),
           messages: topic.messages.slice(-12).map(({ id, text, author, at, tokens }) => ({ id, text, author, at, tokens })) };
@@ -758,6 +767,21 @@ export class Workspace {
             this.activeActors.delete(replyMessageId);
           }
         });
+      }
+      case "topicSettings": {
+        if (find(b.topics, p.topicId).discussion) conflict("stop the current discussion before changing tools");
+        manage(b, p);
+        return;
+      }
+      case "stopDiscussion": {
+        const topic = find(b.topics, p.topicId);
+        const id = field(p.id);
+        if (!topic.discussion || topic.pending !== id || topic.messages.at(-1)?.discussionId !== id) conflict("discussion already ended");
+        delete topic.pending;
+        if (topic.discussion.mode === "operate") topic.error = "讨论已停止，请核对已允许的操作。";
+        delete topic.discussion;
+        topic.discussionStopped = true;
+        return () => this.jobs.get(id)?.controller.abort();
       }
       case "draft": {
         const plan = teamPlan(b, p);
@@ -1014,6 +1038,172 @@ export class Workspace {
       }
     }
   }
+  private startDiscussion(scope: Scope, board: Board, p: Input, keys: ProviderKeys, deviceId: string,
+                          participants?: ReadonlySet<string>) {
+    this.capacity(board);
+    const topic = find(board.topics, p.topicId);
+    if (topic.pending) conflict("reply already pending");
+    const fallback = binding(p);
+    const id = uuid();
+    const question: Message = { id, discussionId: id, text: field(p.text, 8192), author: "user", at: Date.now(), tokens: 0 };
+    const permission = parseToolPolicy(p.toolPolicy) ?? "none";
+    if (permission === "full_access" || (permission !== "none" && !effectiveChatReadOnlyTools(board.taskBudgetDefaults, topic))) {
+      invalid("discussion tool access unavailable");
+    }
+    topic.messages.push(question);
+    topic.pending = id;
+    const chair = { botId: topic.coordinator, mode: "chair" as const, toolPolicy: permission };
+    topic.discussion = chair;
+    delete topic.error;
+    delete topic.discussionStopped;
+    const discussion = new Discussion(board, topic, question, permission, participants);
+    const lead = discussion.chief;
+    const chairModel = resolvedModel(lead, fallback);
+    const authorized = async () => !this.deps.deviceAuthorized || await this.deps.deviceAuthorized(deviceId);
+    return () => this.spawn(id, async signal => {
+      const roundEnd = Date.now() + 300000;
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(300000)]);
+      let callsLeft = 20;
+      let issue: string | undefined;
+      let acted = false;
+      // Re-read after every model or approval wait. A late reply cannot own the next discussion.
+      const update = (phase?: Topic["discussion"], message?: Message) => this.gates.run(projectGate(scope), async () => {
+        if (signal.aborted || this.stopping) return false;
+        const latest = this.store.read(scope);
+        const current = latest.topics.find(t => t.id === topic.id);
+        if (current?.pending !== id) return false;
+        if (message && !deadline.aborted) current.messages.push(message);
+        if (phase && !deadline.aborted) current.discussion = phase;
+        else {
+          delete current.pending;
+          delete current.discussion;
+          if (deadline.aborted) issue = "本轮讨论已超时。";
+          if (issue) current.error = issue + (acted ? " 已允许的操作可能生效，请核对项目。" : "");
+        }
+        if (Buffer.byteLength(JSON.stringify(latest)) > 860000 && (message || phase)) {
+          if (message && !deadline.aborted) current.messages.pop();
+          delete current.pending;
+          delete current.discussion;
+          current.error = "工作空间已满，讨论已停止。请先清理历史。";
+        }
+        this.store.commit(scope, latest, undefined, { maxBytes: current.pending ? 920000 : Infinity });
+        return current.pending === id;
+      });
+      const check = async () => {
+        const root = await this.root(scope);
+        if (!await authorized()) throw new HostError("UNAUTHORIZED");
+        deadline.throwIfAborted();
+        return root;
+      };
+      try {
+        while (!deadline.aborted && callsLeft > 0) {
+          await check();
+          const data = discussion.chairInput();
+          if (callsLeft <= 2) { data.eligible = []; data.finalOnly = true; }
+          callsLeft--;
+          const answer = await this.deps.ask({ ...chairModel, bot: lead, kind: "chat", discussionRole: "chair",
+            data, limit: 1536, allowedTools: [] }, AbortSignal.any([deadline, AbortSignal.timeout(60000)]),
+            keyFor(keys, chairModel), scope.owner);
+          const root = await check();
+          const decision = discussion.decide(answer.text);
+          if (decision.action === "quiet") break;
+          if (decision.action === "finish") {
+            await update(undefined, { id: uuid(), author: lead.id, at: Date.now(), tokens: answer.tokens,
+              discussionId: id, outcome: decision.outcome, text: decision.text, replyTo: id, ...usedModel(lead, chairModel) });
+            return;
+          }
+          if (data.finalOnly) invalid("discussion limit reached");
+          const { invitation } = decision;
+          const { bot, focus, mode } = invitation;
+          if (!await update({ mode, focus, botId: bot.id, toolPolicy: permission })) return;
+          const settings = resolvedModel(bot, fallback);
+          const allowedTools = discussion.tools(invitation);
+          const stepId = uuid();
+          const traces = new Map<string, StepToolTrace>();
+          let denied = false;
+          let unavailable = false;
+          let contribution: ReturnType<Discussion["contribution"]>;
+          let tokens = 0;
+          const turn = new AbortController();
+          const timeoutMs = mode === "operate" ? 180000 : 60000;
+          const expiresAt = Date.now() + timeoutMs;
+          const lease = AbortSignal.any([deadline, turn.signal, AbortSignal.timeout(timeoutMs)]);
+          const active = () => !this.stopping && !lease.aborted && !denied;
+          const enabled = async () => {
+            if (!active() || await check() !== root) return false;
+            const latest = this.store.read(scope);
+            const current = latest.topics.find(t => t.id === topic.id);
+            return active() && current?.pending === id && current.discussion?.botId === bot.id &&
+              current.discussion.mode === mode && effectiveChatReadOnlyTools(latest.taskBudgetDefaults, current);
+          };
+          let release: (() => void) | undefined;
+          try {
+            if (mode === "operate") release = await this.writers.enter(root, true);
+            lease.throwIfAborted();
+            callsLeft--;
+            const result = await this.deps.ask({
+              ...settings, bot, kind: "chat", discussionRole: "member",
+              data: { ...discussion.input(bot), focus, mode }, limit: 1024, allowedTools,
+              ...(allowedTools.length ? {
+                cwd: root, ...(this.deps.privateRoots ? { privateRoots: this.deps.privateRoots } : {}),
+                reserveFollowup: async () => {
+                  if (callsLeft <= 1 || lease.aborted) return false;
+                  callsLeft--;
+                  return true;
+                },
+                approveTool: async (toolName: string, input: unknown) => {
+                  if (!await enabled()) { denied = true; return false; }
+                  const granted = await this.approvals.request({
+                    projectId: scope.projectId, runId: "", topicId: topic.id, stepId, botId: bot.id, botName: bot.name,
+                    toolName, input, allowedTools, cwd: root, taskRevision: 0, signal: lease,
+                    expiresAt: Math.min(expiresAt, roundEnd),
+                    ...(this.deps.privateRoots ? { privateRoots: this.deps.privateRoots } : {}),
+                    ...(mode === "operate" ? { discussionActive: active } : {})
+                  });
+                  if (!granted) { denied = true; return false; }
+                  if (!await enabled()) { denied = true; return false; }
+                  if (isMutatingTool(toolName)) acted = true;
+                  return true;
+                },
+                onTool: (event: ActorToolEvent) => {
+                  if (event.status === "running" || lease.aborted) return;
+                  traces.set(event.toolCallId, { id: event.toolCallId, name: event.toolName, status: event.status,
+                    ...(event.inputSummary ? { inputSummary: event.inputSummary } : {}),
+                    ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}) });
+                }
+              } : {})
+            }, lease, keyFor(keys, settings), scope.owner);
+            lease.throwIfAborted();
+            tokens = result.tokens;
+            contribution = discussion.contribution(bot, result.text);
+          } catch {
+            unavailable = true;
+          } finally {
+            turn.abort();
+            release?.();
+          }
+          await check();
+          const tools = [...traces.values()];
+          const notPerformed = mode === "operate" && !tools.some(tool => isMutatingTool(tool.name) && tool.status === "completed");
+          const text = denied ? "操作未获允许，已停止本次操作。" : notPerformed && contribution
+            ? "未取得命令或修改成功的记录。" : contribution?.text ??
+            (tools.some(t => isMutatingTool(t.name)) ? "请核对工具记录，未收到新的说明。" : undefined);
+          const message: Message | undefined = text ? {
+            id: stepId, author: bot.id, at: Date.now(), tokens, discussionId: id,
+            text, replyTo: contribution?.replyTo ?? id, ...usedModel(bot, settings), ...(tools.length ? { tools } : {})
+          } : undefined;
+          discussion.record(invitation, denied ? "denied" : unavailable ? "unavailable" : contribution ? "spoke" : "pass", tools, message);
+          if (!await update(chair, message)) return;
+        }
+        if (discussion.unresolved) issue = "有操作未完成或成员未能参与，首席未确认结果。";
+      } catch {
+        issue = "首席未能完成判断，请核对模型、授权和已收到的意见。";
+      } finally {
+        await update();
+      }
+    }, undefined, deviceId);
+  }
+
   private design(scope: Scope, b: Board, p: Input, keys: ProviderKeys) {
     this.capacity(b);
     if (Buffer.byteLength(JSON.stringify(b)) > 670000 - 32768) {
@@ -1099,7 +1289,14 @@ export class Workspace {
         const board = this.store.read(scope);
         const matching = board.routines.filter(r => r.enabled && r.authorizedBy === deviceId);
         const running = board.runs.filter(r => active(r) && this.jobs.get(r.id)?.authorizedBy === deviceId);
-        if (!matching.length && !running.length) return;
+        const discussions = board.topics.filter(t => t.pending && this.jobs.get(t.pending)?.authorizedBy === deviceId);
+        if (!matching.length && !running.length && !discussions.length) return;
+        for (const topic of discussions) {
+          this.jobs.get(topic.pending!)?.controller.abort();
+          delete topic.pending;
+          delete topic.discussion;
+          topic.error = "发起讨论的设备已取消配对，本轮已停止。";
+        }
         for (const routine of matching) {
           routine.enabled = false;
           routine.issue = "授权设备已取消配对，请重新启用";
@@ -1202,6 +1399,7 @@ export class Workspace {
         }
         for (const topic of board.topics) if (topic.pending) {
           delete topic.pending;
+          delete topic.discussion;
           topic.error = "项目或设备授权已变更";
           changed = true;
         }

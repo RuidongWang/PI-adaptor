@@ -1,6 +1,6 @@
 import { HostError } from "../errors.js";
 import type { ProviderStore } from "../providers/store.js";
-import { binding, conflict, find, invalid, keyFor, resolvedModel, type Binding, type Board, type Bot,
+import { binding, conflict, discussionMembers, find, invalid, keyFor, resolvedModel, type Binding, type Board, type Bot,
   type Input, type Plan, type ProviderKeys, type Run } from "./state.js";
 
 type Provider = Awaited<ReturnType<ProviderStore["list"]>>[number];
@@ -30,6 +30,10 @@ function targets(board: Board, input: Input): Target[] {
       const plan = find(board.routines, input.id).plan;
       if (plan.dispatch !== "direct") invalid("not a solo schedule");
       return [target(find(plan.members, plan.botId), plan)];
+    }
+    case "discuss": {
+      const fallback = binding(input);
+      return discussionMembers(find(board.topics, input.topicId)).map(bot => target(bot, fallback));
     }
     case "send": case "designBot": {
       const topic = find(board.topics, input.topicId);
@@ -81,10 +85,20 @@ export async function validateModelAccess(board: Board, input: Input, keys: Prov
   }
   if (!selected.length) return;
   const catalog = await providers.list();
-  for (const model of selected) {
-    const { provider } = checkModel(catalog, model);
+  const topic = input.action === "discuss" ? find(board.topics, input.topicId) : undefined;
+  const available = new Set<string>();
+  for (const [i, model] of selected.entries()) {
+    const member = topic?.members[i];
     const key = keyFor(keys, model);
-    if (provider.authKind === "api_key" && !key) throw new HostError("PROVIDER_SECRET_MISSING");
-    if (provider.authKind === "none" && key) invalid("credential for unauthenticated provider");
+    try {
+      const { provider } = checkModel(catalog, model);
+      if (provider.authKind === "api_key" && !key) throw new HostError("PROVIDER_SECRET_MISSING");
+      if (provider.authKind === "none" && key) invalid("credential for unauthenticated provider");
+      if (member) available.add(member.id);
+    } catch (error) {
+      // Discussion peers are optional. The chair and every explicit task binding remain mandatory.
+      if (!member || member.id === topic?.coordinator || key || !(error instanceof HostError)) throw error;
+    }
   }
+  return topic ? available : undefined;
 }

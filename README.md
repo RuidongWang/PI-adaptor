@@ -75,6 +75,8 @@ Since 0.4.0, PI-IOS discovers the optional `workspace` capability. An owner devi
 
 In 0.5.0, paired owners share the Bot library and workspace history for accessible projects. PI-IOS can stream Bot replies, show tool activity and request approval. Text-only tasks use independent drafts, a merge and separate verification and review. Final confirmation applies only to the reviewed content.
 
+With `workspaceFreeDiscussion`, the group coordinator selects relevant members based on the conversation and their responsibilities. Each invited member can pass or add a new perspective. The coordinator can request checks, assess the result, ask a clarifying question or end quietly. Optional commands and edits always require approval for each operation. They never inherit automatic task grants. Stopping prevents pending approvals and late replies from taking effect. Already executed operations may have changed files. See [group discussions](docs/api/pi-adaptor.md#首席主持的自由讨论).
+
 Choose tool permissions carefully. In direct delivery mode, **full access** lets the agent run commands and change files outside the project with the service account's permissions, without individual approvals. Proposal mode restricts these tools to read-only access.
 
 Team schedules create drafts by default. Optional document-only delegation stays in memory until expiry, revocation, exhaustion or restart. With `workspaceRoutineEdit`, owners can edit a team or single-Bot schedule while it runs. Changes apply to future runs, keep paused schedules paused and invalidate unused team delegation. See [workspace methods and limits](docs/api/pi-adaptor.md#84-bot-工作空间).

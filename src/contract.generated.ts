@@ -2600,6 +2600,106 @@ export const definitions = {
         "additionalProperties": false,
         "properties": {
           "projectId": {
+            "$ref": "#/$defs/id"
+          },
+          "key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "discuss"
+          },
+          "toolPolicy": {
+            "enum": [
+              "none",
+              "read_only",
+              "coding"
+            ]
+          },
+          "topicId": {
+            "$ref": "#/$defs/id"
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 8192
+          },
+          "providerId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 240
+          },
+          "baseUrl": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          },
+          "modelId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 240
+          },
+          "providerKeys": {
+            "$ref": "#/$defs/workspaceProviderKeys"
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "topicId",
+          "text",
+          "providerId",
+          "baseUrl",
+          "modelId"
+        ]
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "$ref": "#/$defs/id"
+          },
+          "key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "stopDiscussion"
+          },
+          "topicId": {
+            "$ref": "#/$defs/id"
+          },
+          "id": {
+            "$ref": "#/$defs/id"
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "topicId",
+          "id"
+        ]
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
             "type": "string",
             "maxLength": 180
           },
@@ -5071,6 +5171,27 @@ export type ParamsWorkspaceApply =
       apiKey?: string;
       providerBinding?: WorkspaceProviderBinding;
       providerKeys?: WorkspaceProviderKeys;
+    }
+  | {
+      projectId: Id;
+      key: string;
+      expectedRevision: number;
+      action: "discuss";
+      toolPolicy?: "none" | "read_only" | "coding";
+      topicId: Id;
+      text: string;
+      providerId: string;
+      baseUrl: string;
+      modelId: string;
+      providerKeys?: WorkspaceProviderKeys;
+    }
+  | {
+      projectId: Id;
+      key: string;
+      expectedRevision: number;
+      action: "stopDiscussion";
+      topicId: Id;
+      id: Id;
     }
   | {
       projectId: string;

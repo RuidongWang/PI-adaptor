@@ -839,6 +839,7 @@ export class HostService {
         workspaceSoloRoutines: true,
         workspaceRoutineEdit: true,
         workspaceRoutineRunNow: true,
+        workspaceFreeDiscussion: true,
         extensionInventory: true,
         sessionExtensions: true,
         extensionManagement: false,

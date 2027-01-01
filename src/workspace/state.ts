@@ -50,10 +50,14 @@ export type Bot = { id: string; name: string; prompt: string; skill: string; mod
   providerId?: string; baseUrl?: string };
 type UsedModel = { providerId?: string; modelId?: string; thinking?: string };
 export type Team = { id: string; name: string; members: string[]; coordinator: string; version: number };
+export type DiscussionMode = "opinion" | "inspect" | "operate";
+export type DiscussionOutcome = "met" | "partial" | "needsInput";
 export type Message = UsedModel & { id: string; text: string; author: string; at: number; tokens: number;
+  discussionId?: string; replyTo?: string; outcome?: DiscussionOutcome; tools?: StepToolTrace[];
   routineRunId?: string; routineName?: string; routineFailed?: boolean; manualRoutine?: boolean };
 export type Topic = { id: string; name: string; botId: string; teamId: string; members: Bot[]; coordinator: string;
-  messages: Message[]; pending?: string; error?: string; readOnlyTools?: boolean; archivedResultCount?: number };
+  discussion?: { botId: string; mode: DiscussionMode | "chair"; focus?: string; toolPolicy: Exclude<ToolPolicy, "full_access"> };
+  messages: Message[]; pending?: string; discussionStopped?: boolean; error?: string; readOnlyTools?: boolean; archivedResultCount?: number };
 export type Memory = { id: string; text: string; scope: "personal" | "bot" | "topic" | "project"; target: string; source: string; enabled: boolean };
 export type Budget = { maxRequests: number; maxTokens: number; maxSeconds: number; maxRepairs: number; unlimitedRepairs?: boolean };
 export type TaskBudgetDefaults = Budget & {
@@ -297,6 +301,15 @@ export function brief(b: Board, who: string, topicId: string, privateChat = fals
   }
   return order.flatMap(scope => picked[scope]);
 }
+/** Only the existing group's own members can consider a free discussion. */
+export function discussionMembers(topic: Topic): Bot[] {
+  const { members, coordinator } = topic;
+  if (topic.botId || !topic.teamId || members.length < 2 || members.length > 6 ||
+      new Set(members.map(m => m.id)).size !== members.length) invalid("a group discussion requires 2–6 members");
+  find(members, coordinator);
+  return members;
+}
+
 // Give the discussion a small projection of its own task cards. No files, other topics or private prompts.
 export function discussionContext(b: Board, topic: Topic) {
   const members = topic.botId === b.chiefId ? b.bots : topic.members;

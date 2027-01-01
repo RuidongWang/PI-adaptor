@@ -101,6 +101,9 @@ describe("pi-adaptor contract", () => {
       { ...base, action: "import", archive: "e30=", language: "zh" },
       { ...base, action: "remove", id: "run-1", target: "run" },
       { ...base, action: "send", topicId: "t1", text: "hello", ...binding, providerKeys: keys },
+      { ...base, action: "discuss", topicId: "t1", text: "hello", ...binding, providerKeys: keys },
+      { ...base, action: "discuss", topicId: "t1", text: "check", ...binding, toolPolicy: "coding" },
+      { ...base, action: "stopDiscussion", topicId: "t1", id: "round1" },
       { ...base, action: "draft", ...binding, goal: "Write", criteria: [], dispatch: "direct", botId: "dev",
         path: "src/nested/doc.md", toolPolicy: "coding", approvalMode: "auto", deliveryMode: "direct" },
       { ...base, action: "plan", id: "r1", providerKeys: keys },
@@ -142,7 +145,7 @@ describe("pi-adaptor contract", () => {
       { ...base, action: "toggle", id: "rt1" }
     ];
     const coveredActions = new Set<ParamsWorkspaceApply["action"]>(validPayloads.map(payload => payload.action));
-    expect(coveredActions.size).toBe(31);
+    expect(coveredActions.size).toBe(33);
 
     for (const payload of validPayloads) {
       expect.soft(ajvCheck(payload), `${payload.action}: ${JSON.stringify(ajvCheck.errors)}`).toBe(true);
@@ -152,6 +155,10 @@ describe("pi-adaptor contract", () => {
     const solo = { ...base, action: "routine", name: "Solo", dispatch: "direct", ...binding,
       goal: "Report", timeZone: "UTC", intervalMinutes: 1440, nextAt: 1000 };
     const invalidPayloads: Array<{ label: string; payload: Record<string, unknown> }> = [
+      { label: "discussion cannot target a single member", payload: { ...base, action: "discuss", topicId: "t", text: "hello", botId: "dev", ...binding } },
+      { label: "discussion cannot auto-approve", payload: { ...base, action: "discuss", topicId: "t", text: "hello", approvalMode: "auto", ...binding } },
+      { label: "discussion forbids tool escalation", payload: { ...base, action: "discuss", topicId: "t", text: "hello", toolPolicy: "full_access", ...binding } },
+      { label: "discussion stop needs a round", payload: { ...base, action: "stopDiscussion", topicId: "t" } },
       { label: "solo routine missing bot", payload: solo },
       { label: "solo routine with a team", payload: { ...solo, botId: "dev", teamId: "dev" } },
       { label: "solo routine with an invalid schedule", payload: { ...solo, botId: "dev", schedule: "hourly" } },
