@@ -31,17 +31,24 @@ export function interruptReview(b: Board, note: string) {
   const running = b.runs.find(r => r.reflection?.status === "running")?.reflection;
   if (!running) return false;
   running.status = "interrupted";
+  running.tokens = 0;
   running.note = note;
   return true;
 }
 
-// A closed input list keeps messages, live files, role prompts, memories and unrelated versions out of idle work.
-export function reviewRequest(run: Run, policy: ReviewPolicy, evolution: boolean): Invocation {
+// A closed input list keeps messages, live files, memories and unrelated versions out of idle work.
+export function reviewRequest(run: Run, policy: ReviewPolicy, evolution: boolean, board?: Board): Invocation {
   const evidence = run.steps.filter(s => s.taskRevision === run.taskRevision && (s.evidence.length || s.kind === "revise"))
     .slice(-8).map(s => ({ kind: s.kind, passed: s.passed, attempt: s.attempt,
       detail: (s.kind === "revise" ? s.text : s.evidence.join("\n")).slice(0, 1600) }));
   const data = { goal: run.goal, criteria: run.criteria, status: run.status, delivery: run.artifact, evidence };
-  const reviewer = bot({ name: "Pi", prompt: "分析历史任务的得失，给出可核对的改进建议。只使用提供的材料。" }, "pi-chief");
+  const chief = board?.bots.find(b => b.id === board.chiefId);
+  const reviewer = chief ? structuredClone(chief)
+    : bot({ name: "Pi", prompt: "分析历史任务的得失，给出可核对的改进建议。只使用提供的材料。" }, "pi-chief");
+  if (reviewer.providerId && (reviewer.providerId !== policy.providerId || reviewer.modelId !== policy.modelId)) {
+    delete reviewer.providerId;
+    delete reviewer.baseUrl;
+  }
   const request: Invocation = { ...binding(policy), kind: "reflect", bot: reviewer, data, limit: 4096, analysisOnly: !evolution };
   // No user budget cap: let the provider enforce its own output limit and the existing transport size limit.
   request.limit = policy.maxTokens === 0 ? Number.MAX_SAFE_INTEGER :
@@ -81,7 +88,10 @@ export function improvement(b: Board, id: unknown) {
   const run = draft({ ...binding(source), ...budget({}, source), criteria: source.criteria, goal: source.goal,
     path: "", members: source.members, teamId: source.teamId, coordinator: source.coordinator,
     topicId: "", parallel: source.parallel, ...(source.dispatch ? { dispatch: source.dispatch } : {}),
-    ...(source.botId ? { botId: source.botId } : {}) });
+    ...(source.botId ? { botId: source.botId } : {}),
+    ...(source.toolPolicy !== undefined ? { toolPolicy: source.toolPolicy } : {}),
+    ...(source.approvalMode !== undefined ? { approvalMode: source.approvalMode } : {}),
+    ...(source.deliveryMode !== undefined ? { deliveryMode: source.deliveryMode } : {}) });
   run.sourceRunId = source.id;
   loadImprovement(b, run);
   run.note = "基于历史任务的改进草稿，尚未执行或验收。请先核对模型、成员与预算。";

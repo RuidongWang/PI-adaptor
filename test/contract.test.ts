@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { checkScenarios } from "./fixtures/scenarios.js";
-import { validateParams } from "../src/server/contract.js";
+import { validateParams, type MethodParams, type ParamsWorkspaceApply } from "../src/server/contract.js";
 
 type FixtureGroups = {
   requests: Array<{ method: string; params?: unknown }>;
@@ -76,8 +76,119 @@ function compileResponseForMethod(schema: Schema, resultDefinition: string) {
 
 describe("pi-adaptor contract", () => {
   it("validates method fixtures and restricts unlimited budgets to persistent turns", async () => {
-    await checkScenarios(persistentBudgetSchema, goldenFixtures);
+    await checkScenarios(persistentBudgetSchema, workspaceApplySchema, goldenFixtures);
   }, 30_000);
+
+  async function workspaceApplySchema() {
+    const schema = JSON.parse(await readFile(schemaURL, "utf8")) as Schema;
+    const ajv = new Ajv2020({ strict: true, allErrors: true });
+    addFormats(ajv);
+    const ajvCheck = ajv.compile({ $schema: schema.$schema, $defs: schema.$defs, $ref: "#/$defs/params_workspaceApply" });
+    const base = { projectId: "p", key: "k", expectedRevision: 0 };
+    const binding = { providerId: "prov", baseUrl: "https://local.invalid/v1", modelId: "m1" };
+    const keys = [{ providerId: "prov", baseUrl: "https://local.invalid/v1", apiKey: "secret" }];
+
+    // Compile-time verification that MethodParams["workspace/apply"] covers each action.
+    const validPayloads: Array<MethodParams["workspace/apply"]> = [
+      { ...base, action: "bot", name: "Editor", prompt: "Review" },
+      { ...base, action: "bot", id: "dev", modelId: "m2", thinking: "high" },
+      { ...base, action: "team", name: "Team", members: ["dev", "review"], coordinator: "dev" },
+      { ...base, action: "topic", name: "Group", teamId: "dev", readOnlyTools: true },
+      { ...base, action: "topic", name: "Private", botId: "dev", readOnlyTools: false },
+      { ...base, action: "topicSettings", topicId: "t1", readOnlyTools: true },
+      { ...base, action: "topicSettings", topicId: "t1", readOnlyTools: null },
+      { ...base, action: "memory", scope: "project", text: "Always cite sources" },
+      { ...base, action: "import", archive: "e30=", language: "zh" },
+      { ...base, action: "remove", id: "run-1", target: "run" },
+      { ...base, action: "send", topicId: "t1", text: "hello", ...binding, providerKeys: keys },
+      { ...base, action: "draft", ...binding, goal: "Write", criteria: [], dispatch: "direct", botId: "dev",
+        path: "src/nested/doc.md", toolPolicy: "coding", approvalMode: "auto", deliveryMode: "direct" },
+      { ...base, action: "plan", id: "r1", providerKeys: keys },
+      { ...base, action: "start", id: "r1", apiKey: "secret", providerBinding: { providerId: "prov", baseUrl: binding.baseUrl } },
+      { ...base, action: "resume", id: "r1" },
+      { ...base, action: "pause", id: "r1" },
+      { ...base, action: "edit", id: "r1", maxRequests: 0, unlimitedRepairs: true,
+        toolPolicy: "read_only", approvalMode: "ask", deliveryMode: "proposal" },
+      { ...base, action: "edit", id: "r1", toolPolicy: "full_access" },
+      { ...base, action: "draft", ...binding, goal: "Cross-project task", teamId: "dev", toolPolicy: "full_access" },
+      { ...base, action: "taskBudgetDefaults", projectId: "", toolPolicy: "full_access" },
+      { ...base, action: "cancel", id: "r1" },
+      { ...base, action: "accept", id: "r1", digest: "sha-1", applyMode: "direct" },
+      { ...base, action: "revise", id: "r1", digest: "sha-1", text: "fix typos" },
+      { ...base, action: "idleReview", enabled: true, ...binding, minutes: 60, intervalMinutes: 5, count: 2, maxTokens: 64000 },
+      { ...base, action: "idleReview", enabled: false, id: "grant-1" },
+      { ...base, action: "reviewSetting", id: "dev", target: "bot", scope: "review", enabled: true, grantId: "grant-1" },
+      { ...base, action: "designBot", topicId: "t1", ...binding, enabled: true },
+      { ...base, action: "createDesignedBot", id: "d1", name: "Custom" },
+      { ...base, action: "discardBotDesign", id: "d1" },
+      { ...base, action: "taskBudgetDefaults", projectId: "", unlimitedRepairs: true,
+        toolPolicy: "read_only", approvalMode: "ask", deliveryMode: "direct", chatReadOnlyTools: true },
+      { ...base, action: "improve", id: "r1" },
+      { ...base, action: "routine", name: "Daily", teamId: "dev", ...binding, goal: "Report", criteria: [],
+        toolPolicy: "none", approvalMode: "ask", deliveryMode: "proposal",
+        timeZone: "UTC", intervalMinutes: 60, nextAt: 1000 },
+      { ...base, action: "routine", name: "Solo", dispatch: "direct", botId: "dev", ...binding, goal: "Report",
+        schedule: "weekdays", timeZone: "UTC", intervalMinutes: 1440, nextAt: 1000, notifyOnResult: true, providerKeys: keys },
+      { ...base, action: "routineSettings", id: "rt1", enabled: true, providerKeys: keys },
+      { ...base, action: "routineSettings", id: "rt1", notifyOnResult: false },
+      { ...base, action: "editRoutine", id: "rt1", nextAt: 2000, timeZone: "UTC", schedule: "weekly",
+        name: "Weekly", goal: "New report", criteria: ["contains:verified"], toolPolicy: "full_access",
+        approvalMode: "ask", deliveryMode: "direct", notifyOnResult: false, providerKeys: keys },
+      { ...base, action: "editRoutine", id: "rt2", criteria: [] },
+      { ...base, action: "runRoutineNow", id: "rt1" },
+      { ...base, action: "runRoutineNow", id: "rt2", providerKeys: keys },
+      { ...base, action: "delegate", id: "rt1", minutes: 60, count: 1, providerKeys: keys },
+      { ...base, action: "revoke", id: "rt1" },
+      { ...base, action: "toggle", id: "rt1" }
+    ];
+    const coveredActions = new Set<ParamsWorkspaceApply["action"]>(validPayloads.map(payload => payload.action));
+    expect(coveredActions.size).toBe(31);
+
+    for (const payload of validPayloads) {
+      expect.soft(ajvCheck(payload), `${payload.action}: ${JSON.stringify(ajvCheck.errors)}`).toBe(true);
+      expect(() => validateParams("workspace/apply", payload), payload.action).not.toThrow();
+    }
+
+    const solo = { ...base, action: "routine", name: "Solo", dispatch: "direct", ...binding,
+      goal: "Report", timeZone: "UTC", intervalMinutes: 1440, nextAt: 1000 };
+    const invalidPayloads: Array<{ label: string; payload: Record<string, unknown> }> = [
+      { label: "solo routine missing bot", payload: solo },
+      { label: "solo routine with a team", payload: { ...solo, botId: "dev", teamId: "dev" } },
+      { label: "solo routine with an invalid schedule", payload: { ...solo, botId: "dev", schedule: "hourly" } },
+      { label: "empty routine settings", payload: { ...base, action: "routineSettings", id: "rt" } },
+      { label: "empty routine edit", payload: { ...base, action: "editRoutine", id: "rt" } },
+      { label: "run once missing routine", payload: { ...base, action: "runRoutineNow" } },
+      { label: "run once with modified deadline", payload: { ...base, action: "runRoutineNow", id: "rt", nextAt: 0 } },
+      { label: "run once enables paused plan", payload: { ...base, action: "runRoutineNow", id: "rt", enabled: true } },
+      { label: "run once overrides permissions", payload: { ...base, action: "runRoutineNow", id: "rt", toolPolicy: "full_access" } },
+      { label: "routine edit without ID", payload: { ...base, action: "editRoutine", goal: "x" } },
+      { label: "routine edit swaps target", payload: { ...base, action: "editRoutine", id: "rt", goal: "x", botId: "qa" } },
+      { label: "routine edit enables execution", payload: { ...base, action: "editRoutine", id: "rt", goal: "x", enabled: true } },
+      { label: "invalid routine interval", payload: { ...base, action: "editRoutine", id: "rt", intervalMinutes: 14 } },
+      { label: "invalid routine permission", payload: { ...base, action: "editRoutine", id: "rt", toolPolicy: "admin" } },
+      { label: "invalid notification switch", payload: { ...base, action: "routineSettings", id: "rt", notifyOnResult: "yes" } },
+      { label: "bot missing id and prompt", payload: { ...base, action: "bot", name: "Incomplete" } },
+      { label: "bot with unrelated archive field", payload: { ...base, action: "bot", name: "A", prompt: "B", archive: "e30=" } },
+      { label: "topic with both teamId and botId", payload: { ...base, action: "topic", name: "Both", teamId: "dev", botId: "dev" } },
+      { label: "topic with neither teamId nor botId", payload: { ...base, action: "topic", name: "Neither" } },
+      { label: "accept missing digest", payload: { ...base, action: "accept", id: "r1" } },
+      { label: "accept with credentials", payload: { ...base, action: "accept", id: "r1", digest: "d", apiKey: "k" } },
+      { label: "pause missing id", payload: { ...base, action: "pause" } },
+      { label: "pause with unknown field", payload: { ...base, action: "pause", id: "r1", extra: true } },
+      { label: "idleReview enable with id", payload: { ...base, action: "idleReview", enabled: true, id: "g1", ...binding, minutes: 60, intervalMinutes: 5, count: 1, maxTokens: 4096 } },
+      { label: "idleReview disable missing id", payload: { ...base, action: "idleReview", enabled: false } },
+      { label: "taskBudgetDefaults missing budget fields", payload: { ...base, projectId: "", action: "taskBudgetDefaults" } },
+      { label: "remove invalid target", payload: { ...base, action: "remove", id: "x", target: "unknown" } },
+      { label: "reviewSetting invalid scope", payload: { ...base, action: "reviewSetting", id: "dev", target: "bot", scope: "other", enabled: true } },
+      { label: "team with fewer than 2 members", payload: { ...base, action: "team", name: "Solo", members: ["dev"], coordinator: "dev" } },
+      { label: "topicSettings invalid readOnlyTools", payload: { ...base, action: "topicSettings", topicId: "t1", readOnlyTools: "yes" } },
+      { label: "accept invalid applyMode", payload: { ...base, action: "accept", id: "r1", digest: "d", applyMode: "overwrite" } }
+    ];
+    for (const { label, payload } of invalidPayloads) {
+      expect.soft(ajvCheck(payload), `${label} unexpectedly passed ajv`).toBe(false);
+      expect(() => validateParams("workspace/apply", payload), label).toThrow();
+    }
+  }
 
   async function persistentBudgetSchema() {
     const schema = JSON.parse(await readFile(schemaURL, "utf8")) as Schema;

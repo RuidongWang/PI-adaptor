@@ -1,12 +1,94 @@
 import { fork } from "node:child_process";
+import { writeSync } from "node:fs";
 import { PiAgentDriver, type AgentDriver, type AgentEvent, type AgentTurnRequest } from "./driver.js";
 import type { ExtensionSnapshot } from "../extensions/types.js";
+import { redactText, redactValue, type OperationalLogger } from "../util/logger.js";
+
+const MAX_WORKER_STDERR_BYTES = 4 * 1024;
+const MAX_WORKER_STDERR_PENDING_CHARS = 8 * 1024;
+
+class BoundedRedactedStderrSink {
+  private readonly lines: string[] = [];
+  private retainedBytes = 0;
+  private pending = "";
+  private truncated = false;
+
+  append(chunk: string): void {
+    if (this.retainedBytes >= MAX_WORKER_STDERR_BYTES) {
+      this.truncated = true;
+      return;
+    }
+    this.pending += chunk;
+    while (this.pending.includes("\n")) {
+      const idx = this.pending.indexOf("\n");
+      const line = this.pending.slice(0, idx);
+      this.pending = this.pending.slice(idx + 1);
+      this.pushLine(line);
+      if (this.retainedBytes >= MAX_WORKER_STDERR_BYTES) {
+        this.pending = "";
+        this.truncated = true;
+        return;
+      }
+    }
+    if (this.pending.length > MAX_WORKER_STDERR_PENDING_CHARS) {
+      this.pushLine(this.pending.slice(0, MAX_WORKER_STDERR_PENDING_CHARS));
+      this.pending = "";
+      this.truncated = true;
+    }
+  }
+
+  flush(): string {
+    if (this.pending.length > 0 && this.retainedBytes < MAX_WORKER_STDERR_BYTES) {
+      this.pushLine(this.pending);
+    }
+    this.pending = "";
+    const combined = this.lines.join("\n").trim();
+    if (!combined) return "";
+    return this.truncated ? `${combined}\n[truncated]` : combined;
+  }
+
+  private pushLine(raw: string): void {
+    const cleaned = redactText(raw.replace(/\r$/, ""), 1024);
+    if (!cleaned) return;
+    const remaining = MAX_WORKER_STDERR_BYTES - this.retainedBytes;
+    if (remaining <= 0) {
+      this.truncated = true;
+      return;
+    }
+    const separatorBytes = this.lines.length > 0 ? 1 : 0;
+    const budget = remaining - separatorBytes;
+    if (budget <= 0) {
+      this.truncated = true;
+      return;
+    }
+    let slice = cleaned;
+    if (Buffer.byteLength(slice, "utf8") > budget) {
+      slice = Buffer.from(slice, "utf8").subarray(0, budget).toString("utf8");
+      this.truncated = true;
+    }
+    this.lines.push(slice);
+    this.retainedBytes += separatorBytes + Buffer.byteLength(slice, "utf8");
+  }
+}
+
+function reportWorkerCrash(label: string, error: unknown): void {
+  try {
+    const message = error instanceof Error
+      ? `${error.name}: ${error.message}`
+      : String(error);
+    const line = `[agent-worker] ${label}: ${redactText(message, 1024)}\n`;
+    writeSync(2, line);
+  } catch {
+    // Best-effort diagnostic only before exiting.
+  }
+}
 
 type Call =
   { method: "approve"; name: string; input: unknown; taskRevision: number | undefined } | { method: "prepare" } |
   { method: "publish"; snapshot: ExtensionSnapshot } | { method: "readOnly"; reason: string };
 type Message = (Call & { id: number }) | { method: "event"; event: AgentEvent } | { method: "done" }
-  | { method: "steerResult"; id: number; accepted: boolean };
+  | { method: "steerResult"; id: number; accepted: boolean }
+  | { method: "warn"; component: string; message: string; code?: string; details?: Record<string, unknown> };
 type Control = { text: string; event?: string } | { update: import("../persistent/state.js").PersistentUpdate };
 type Reply = { id: number; result?: unknown; failed?: boolean } | { abort: true }
   | { command: Control; id: number; expiresAt: number };
@@ -17,7 +99,10 @@ export class WorkerAgentDriver implements AgentDriver {
   readonly supportsSteering = true;
   readonly supportsTurnControls = true;
   readonly supportsPersistent = true;
-  constructor(private readonly agentDir: string) {}
+  constructor(
+    private readonly agentDir: string,
+    private readonly logger?: OperationalLogger
+  ) {}
 
   start(request: AgentTurnRequest) {
     const { onEvent, onSessionReadOnly, extensions, requestApproval, ...data } = request;
@@ -31,9 +116,13 @@ export class WorkerAgentDriver implements AgentDriver {
       if (process.env[key] !== undefined) env[key] = process.env[key];
     }
     const worker = fork(new URL(import.meta.url), ["--agent-worker"], {
-      env, serialization: "advanced", stdio: ["ignore", "ignore", "ignore", "ipc"],
+      env, serialization: "advanced", stdio: ["ignore", "ignore", "pipe", "ipc"],
       execArgv: import.meta.url.endsWith(".ts") ? ["--import", import.meta.resolve("tsx")] : []
     });
+    const stderrSink = new BoundedRedactedStderrSink();
+    worker.stderr?.setEncoding("utf8");
+    worker.stderr?.on("data", (chunk: string) => stderrSink.append(chunk));
+    worker.stderr?.on("error", () => undefined);
     const terminate = () => { if (worker.exitCode === null && worker.signalCode === null) worker.kill("SIGKILL"); };
     const post = (message: Input | Reply) => {
       if (!worker.connected) return;
@@ -44,22 +133,55 @@ export class WorkerAgentDriver implements AgentDriver {
     let exited = false;
     let nextSteerId = 0;
     const steering = new Map<number, (accepted?: boolean) => void>();
+    const lateRejections = new Map<number, () => void>();
     const closeSteering = () => {
       exited = true;
+      lateRejections.clear();
       for (const finish of steering.values()) finish();
     };
     const wait = new Promise<void>((resolve, reject) => {
       worker.on("error", () => terminate());
       worker.on("disconnect", terminate);
-      worker.once("close", () => {
+      worker.once("close", (exitCode, signal) => {
         closeSteering();
-        if (done) resolve();
-        else reject(new Error("Agent worker stopped before completion"));
+        if (done) {
+          resolve();
+        } else {
+          const stderr = stderrSink.flush();
+          this.logger?.error("worker-driver", "Agent worker stopped before completion", {
+            code: "WORKER_ABNORMAL_EXIT",
+            details: {
+              turnId: request.turnId,
+              sessionId: request.sessionId,
+              exitCode,
+              signal,
+              ...(stderr ? { stderr } : {})
+            }
+          });
+          reject(new Error("Agent worker stopped before completion"));
+        }
       });
       worker.on("message", async (message: Message) => {
         if (message.method === "done") { done = true; terminate(); return; }
         if (message.method === "event") { onEvent(message.event); return; }
-        if (message.method === "steerResult") { steering.get(message.id)?.(message.accepted); return; }
+        if (message.method === "warn") {
+          this.logger?.warn(message.component, message.message, {
+            ...(message.code ? { code: message.code } : {}),
+            ...(message.details ? { details: message.details } : {})
+          });
+          return;
+        }
+        if (message.method === "steerResult") {
+          const pendingSteer = steering.get(message.id);
+          if (pendingSteer) {
+            pendingSteer(message.accepted);
+          } else {
+            const onLateRejection = lateRejections.get(message.id);
+            lateRejections.delete(message.id);
+            if (!message.accepted) onLateRejection?.();
+          }
+          return;
+        }
         try {
           const result = message.method === "approve" ? await requestApproval?.(message.name, message.input, message.taskRevision) === true
             : message.method === "prepare" ? await extensions!.registry.prepare()
@@ -70,7 +192,7 @@ export class WorkerAgentDriver implements AgentDriver {
       });
     });
     post(input);
-    const send = (command: Control) => {
+    const send = (command: Control, onLateRejection?: () => void) => {
       if (done || exited) return Promise.resolve(false);
       const id = ++nextSteerId;
       const timeout = 5_000;
@@ -79,8 +201,13 @@ export class WorkerAgentDriver implements AgentDriver {
         const finish = (accepted?: boolean) => {
           clearTimeout(timer);
           steering.delete(id);
-          if (accepted === undefined) reject(new Error("Steering acknowledgement unavailable"));
-          else resolve(accepted);
+          if (accepted === undefined) {
+            if (!done && !exited && onLateRejection) lateRejections.set(id, onLateRejection);
+            reject(new Error("Steering acknowledgement unavailable"));
+          } else {
+            lateRejections.delete(id);
+            resolve(accepted);
+          }
         };
         const timer = setTimeout(finish, timeout);
         timer.unref();
@@ -99,15 +226,27 @@ export class WorkerAgentDriver implements AgentDriver {
         finally { clearTimeout(deadline); }
       },
       steer: (text: string, event?: string) => send({ text, ...(event ? { event } : {}) }),
-      updatePersistent: (update: import("../persistent/state.js").PersistentUpdate) => send({ update })
+      updatePersistent: (update: import("../persistent/state.js").PersistentUpdate, onLateRejection?: () => void) =>
+        send({ update }, onLateRejection)
     };
   }
 }
 
 if (process.send && process.argv[2] === "--agent-worker") {
+  process.once("uncaughtException", (error) => {
+    reportWorkerCrash("uncaughtException", error);
+    process.exit(1);
+  });
+  process.once("unhandledRejection", (reason) => {
+    reportWorkerCrash("unhandledRejection", reason);
+    process.exit(1);
+  });
   process.once("disconnect", () => process.exit(1));
   process.once("message", (input: Input) => {
-    void execute(input).catch(() => process.exit(1));
+    void execute(input).catch((error) => {
+      reportWorkerCrash("execute", error);
+      process.exit(1);
+    });
   });
 }
 
@@ -124,7 +263,19 @@ async function execute(input: Input) {
       send({ id, ...message });
     });
   }
-  const handle = new PiAgentDriver(input.agentDir).start({ ...input.request,
+  const workerLogger: Pick<OperationalLogger, "warn"> = {
+    warn(component, message, options) {
+      const details = options?.details ? redactValue(options.details) as Record<string, unknown> : undefined;
+      send({
+        method: "warn",
+        component,
+        message,
+        ...(options?.code ? { code: options.code } : {}),
+        ...(details ? { details } : {})
+      });
+    }
+  };
+  const handle = new PiAgentDriver(input.agentDir, workerLogger).start({ ...input.request,
     onEvent: event => send({ method: "event", event }),
     onSessionReadOnly: reason => call({ method: "readOnly", reason }),
     requestApproval: (name, args, taskRevision) => call({ method: "approve", name, input: args, taskRevision }),

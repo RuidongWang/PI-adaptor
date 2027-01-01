@@ -29,7 +29,7 @@ it("designs a text-only PI Bot from bounded private history with the current pro
   manage(board, { action: "bot", name: "Research", prompt: "private instructions", skill: "private skill" });
   const before = structuredClone(board);
   const design = botDesignRequest(board, request);
-  expect(design).toEqual({ ...binding, kind: "design", limit: 2048, bot: board.bots.find(b => b.id === board.chiefId),
+  expect(design).toEqual({ ...binding, kind: "design", limit: 4096, bot: board.bots.find(b => b.id === board.chiefId),
     data: { text: "", existingNames: board.bots.map(b => b.name), messages: [
       { role: "assistant", text: "需要什么助手？" }, { role: "user", text: "整理访谈材料" },
       { role: "assistant", text: "需要附上逐字记录吗？" }, { role: "user", text: "只写摘要" }

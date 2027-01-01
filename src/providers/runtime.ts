@@ -1,14 +1,11 @@
 import type { AssistantMessage, CredentialStore } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { AsyncLocalStorage } from "node:async_hooks";
 import { isIP } from "node:net";
 import { Agent, fetch as guardedFetch, type RequestInit } from "undici";
 import { HostError } from "../errors.js";
 import { providerApi } from "./protocol.js";
 import type { ProviderModel } from "./store.js";
 import { endpointHostname, isConfiguredHttpProviderOrigin, parseEndpoint, resolveEndpointAddresses } from "../security/endpoint.js";
-
-const modelEndpoint = new AsyncLocalStorage<{ origin: string; allowedHttpProviderOrigins: readonly string[] }>();
 
 function modelDispatcher(allowPrivateNetwork: boolean): Agent {
   return new Agent({
@@ -28,17 +25,19 @@ function modelDispatcher(allowPrivateNetwork: boolean): Agent {
 
 const dispatcher = modelDispatcher(false);
 const configuredHttpDispatcher = modelDispatcher(true);
-let fetchGuardInstalled = false;
 
-function installModelFetchGuard(): void {
-  if (fetchGuardInstalled) return;
-  fetchGuardInstalled = true;
-  const fetch = globalThis.fetch;
-  // Gemini does not accept a custom fetch. Scope the shared hook to SDK model
-  // requests so unrelated Host and extension traffic retains platform behavior.
-  globalThis.fetch = async (input, init) => {
-    const endpoint = modelEndpoint.getStore();
-    if (endpoint === undefined) return fetch(input, init);
+/**
+ * Per-provider guarded fetch injected directly into pi-ai request options
+ * (supported by all 4 protocols: openai-completions, openai-responses,
+ * anthropic-messages, and google-generative-ai via ModelRuntime), avoiding any
+ * global mutation of `globalThis.fetch`.
+ */
+export function createGuardedModelFetch(
+  origin: string,
+  allowedHttpProviderOrigins: readonly string[] = []
+): typeof globalThis.fetch {
+  const endpoint = { origin, allowedHttpProviderOrigins };
+  return async (input, init) => {
     const url = parseEndpoint(input instanceof Request ? input.url : String(input), endpoint);
     if (url.origin !== endpoint.origin) throw new HostError("INVALID_ARGUMENT", "model request changed endpoint");
     const hostname = endpointHostname(url);
@@ -99,8 +98,7 @@ export async function createProviderRuntime(
   compose?: (runtime: ModelRuntime, guarded: ModelRuntime["streamSimple"]) => ModelRuntime["streamSimple"]
 ): Promise<ModelRuntime> {
   const origin = parseEndpoint(config.baseUrl ?? "", { allowedHttpProviderOrigins }).origin;
-  const endpoint = { origin, allowedHttpProviderOrigins };
-  installModelFetchGuard();
+  const modelFetch = createGuardedModelFetch(origin, allowedHttpProviderOrigins);
   const runtime = await ModelRuntime.create({ credentials: emptyCredentials, modelsPath: null });
   // The SDK interprets registered key configuration. The runtime credential is literal.
   runtime.registerProvider(providerId, { ...config, apiKey: "none" });
@@ -109,11 +107,15 @@ export async function createProviderRuntime(
   const streamSimple = runtime.streamSimple.bind(runtime);
   const complete = runtime.complete.bind(runtime);
   const completeSimple = runtime.completeSimple.bind(runtime);
-  runtime.stream = (...args) => modelEndpoint.run(endpoint, () => stream(...args));
-  const guarded: ModelRuntime["streamSimple"] = (...args) => modelEndpoint.run(endpoint, () => streamSimple(...args));
+  runtime.stream = (model, context, options) =>
+    stream(model, context, { ...options, fetch: modelFetch } as NonNullable<typeof options>);
+  const guarded: ModelRuntime["streamSimple"] = (model, context, options) =>
+    streamSimple(model, context, { ...options, fetch: modelFetch });
   runtime.streamSimple = compose ? compose(runtime, guarded) : guarded;
-  runtime.complete = (...args) => modelEndpoint.run(endpoint, () => complete(...args));
-  runtime.completeSimple = (...args) => modelEndpoint.run(endpoint, () => completeSimple(...args));
+  runtime.complete = (model, context, options) =>
+    complete(model, context, { ...options, fetch: modelFetch } as NonNullable<typeof options>);
+  runtime.completeSimple = (model, context, options) =>
+    completeSimple(model, context, { ...options, fetch: modelFetch });
   return runtime;
 }
 

@@ -13,7 +13,11 @@ function readLines(stream: NodeJS.ReadableStream): {
   waitFor: (predicate: () => boolean) => Promise<void>;
 } {
   const lines: string[] = [];
+  const waiters = new Set<() => void>();
   let pending = "";
+  const notify = () => {
+    for (const wake of [...waiters]) wake();
+  };
   stream.setEncoding("utf8");
   stream.on("data", (chunk: string) => {
     pending += chunk;
@@ -22,15 +26,27 @@ function readLines(stream: NodeJS.ReadableStream): {
       lines.push(pending.slice(0, index));
       pending = pending.slice(index + 1);
     }
+    notify();
   });
+  stream.on("end", notify);
   return {
     lines,
-    async waitFor(predicate: () => boolean) {
-      const deadline = Date.now() + 8_000;
-      while (!predicate()) {
-        if (Date.now() >= deadline) throw new Error(`timed out waiting for bootstrap output: ${lines.join("\n")}`);
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      }
+    waitFor(predicate: () => boolean) {
+      if (predicate()) return Promise.resolve();
+      return new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          waiters.delete(check);
+          reject(new Error(`timed out waiting for bootstrap output: ${lines.join("\n")}`));
+        }, 8_000);
+        timer.unref();
+        const check = () => {
+          if (!predicate()) return;
+          clearTimeout(timer);
+          waiters.delete(check);
+          resolve();
+        };
+        waiters.add(check);
+      });
     }
   };
 }
@@ -180,11 +196,20 @@ describe("bootstrap stdout", () => {
     } catch (error) {
       throw new Error(`${String(error)}\nhost stderr:\n${stderr}`);
     } finally {
-      child.kill("SIGTERM");
-      await new Promise<void>((resolve) => {
-        child.once("exit", () => resolve());
-        setTimeout(resolve, 2_000);
-      });
+      if (child.exitCode === null && child.signalCode === null) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            child.kill("SIGKILL");
+            resolve();
+          }, 2_000);
+          timer.unref();
+          child.once("exit", () => {
+            clearTimeout(timer);
+            resolve();
+          });
+          child.kill("SIGTERM");
+        });
+      }
     }
   }
 });

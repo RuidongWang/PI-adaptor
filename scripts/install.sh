@@ -21,7 +21,22 @@ PREVIOUS_CURRENT_TARGET=""
 FAILED_INSTALL_DIR=""
 
 json_escape() {
-  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+  local escaped
+  escaped=$(printf '%s.' "$1" | LC_ALL=C awk '
+    BEGIN { for (i = 1; i < 32; i++) ctrl[sprintf("%c", i)] = i }
+    NR > 1 { printf "\\n" }
+    {
+      last = length($0)
+      for (i = 1; i <= last; i++) {
+        c = substr($0, i, 1)
+        if (c == "\\" || c == "\"") printf "\\%s", c
+        else if (c == "\r") printf "\\r"
+        else if (c == "\t") printf "\\t"
+        else if (c in ctrl) printf "\\u%04x", ctrl[c]
+        else printf "%s", c
+      }
+    }')
+  printf '%s' "${escaped%.}"
 }
 
 fail() {
@@ -134,9 +149,9 @@ verify_tree() {
   [[ -f "$tree/scripts/install.sh" ]] || fail "version-mismatch" "$EXIT_VERSION" "scripts/install.sh missing"
   [[ -f "$tree/SHA256SUMS" ]] || fail "manifest-integrity-failed" "$EXIT_MANIFEST" "SHA256SUMS missing"
 
-  found_symlink=$(find "$tree" -type l -print -quit)
-  if [[ -n "$found_symlink" ]]; then
-    fail "manifest-integrity-failed" "$EXIT_MANIFEST" "bundle contains symbolic link: $found_symlink"
+  found_special=$(find "$tree" ! -type d ! -type f -print -quit)
+  if [[ -n "$found_special" ]]; then
+    fail "manifest-integrity-failed" "$EXIT_MANIFEST" "bundle contains non-regular file or symbolic link: $found_special"
   fi
 
   actual_manifest_sha256=$(sha256_of "$tree/SHA256SUMS")
@@ -177,6 +192,46 @@ verify_tree() {
   [[ "$actual_target" == "$TARGET" ]] ||
     fail "version-mismatch" "$EXIT_VERSION" "target architecture mismatch"
 
+  "$node_path" -e '
+    const fs = require("fs");
+    const path = require("path");
+    const root = path.resolve(process.argv[1]);
+    const manifestPath = path.join(root, "SHA256SUMS");
+    const expected = [];
+    const seen = new Set();
+    for (const rawLine of fs.readFileSync(manifestPath, "utf8").split(/\r?\n/)) {
+      if (!rawLine) continue;
+      const match = /^[0-9a-fA-F]{64} [ *](.+)$/.exec(rawLine);
+      if (!match) process.exit(1);
+      const rel = match[1].replace(/^\.\//, "");
+      if (!rel || rel === "SHA256SUMS" || rel.startsWith("/") || rel.split("/").includes("..") || seen.has(rel)) {
+        process.exit(1);
+      }
+      seen.add(rel);
+      expected.push(rel);
+    }
+    const actual = [];
+    const walk = (dir) => {
+      for (const name of fs.readdirSync(dir)) {
+        const full = path.join(dir, name);
+        const st = fs.lstatSync(full);
+        if (st.isSymbolicLink()) process.exit(1);
+        if (st.isDirectory()) { walk(full); continue; }
+        if (!st.isFile()) process.exit(1);
+        const rel = path.relative(root, full).split(path.sep).join("/");
+        if (rel === "SHA256SUMS") continue;
+        actual.push(rel);
+      }
+    };
+    walk(root);
+    expected.sort();
+    actual.sort();
+    if (expected.length !== actual.length) process.exit(1);
+    for (let i = 0; i < expected.length; i += 1) {
+      if (expected[i] !== actual[i]) process.exit(1);
+    }
+  ' "$tree" || fail "manifest-integrity-failed" "$EXIT_MANIFEST" "installed tree file set does not match SHA256SUMS"
+
   if command -v sha256sum >/dev/null 2>&1; then
     (cd "$tree" && sha256sum -c SHA256SUMS >/dev/null) ||
       fail "manifest-integrity-failed" "$EXIT_MANIFEST" "installed files failed checksum verification"
@@ -207,11 +262,13 @@ switch_current() {
 lock_installation() {
   local bootstrap="$HOME_DIR/.bootstrap"
   local lockfile="$bootstrap/install.flock"
+  local lock_node
   command -v flock >/dev/null || fail "filesystem-failed" "$EXIT_FILESYSTEM" "flock unavailable"
+  lock_node=$(command -v node) || fail "version-mismatch" "$EXIT_VERSION" "Node executable unavailable"
   mkdir -p "$bootstrap" && chmod 700 "$bootstrap" ||
     fail "filesystem-failed" "$EXIT_FILESYSTEM" "could not secure bootstrap directory"
   # Bootstrap holds the same open file description across installation and rollback.
-  if ! node -e '
+  if ! "$lock_node" -e '
     const fs = require("node:fs");
     try {
       const held = fs.fstatSync(9, { bigint: true });

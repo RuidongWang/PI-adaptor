@@ -1,4 +1,4 @@
-import { obj } from "../server/request-params.js";
+import { parseReply } from "./assignment.js";
 import { binding, bot, conflict, field, find, invalid, type Board, type BotDesign, type Input } from "./state.js";
 
 export const designInstruction = [
@@ -36,13 +36,13 @@ export function botDesignRequest(b: Board, p: Input) {
   }
   if (!messages.some(m => m.role === "user")) invalid("a user message is required");
   const existingNames = [...new Set(b.bots.map(bot => bot.name))].slice(0, 64);
-  return { ...binding(p), bot: structuredClone(chief), kind: "design" as const, limit: 2048, data: { text, messages, existingNames } };
+  return { ...binding(p), bot: structuredClone(chief), kind: "design" as const, limit: 4096, data: { text, messages, existingNames } };
 }
 
 export function parseBotDesign(text: string): { name: string; prompt: string; skill: string } {
   if (Buffer.byteLength(text) > 32768) invalid("oversized bot design");
   let raw: Input;
-  try { raw = obj(JSON.parse(text)); }
+  try { raw = parseReply(text); }
   catch { return invalid("expected a JSON bot design"); }
   if (Object.keys(raw).length !== 3 || !["name", "prompt", "skill"].every(k => typeof raw[k] === "string")) {
     invalid("expected only name, prompt and skill text");

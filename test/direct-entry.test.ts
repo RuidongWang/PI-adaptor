@@ -193,6 +193,11 @@ function spawnHost(args: string[]): {
   const lines: string[] = [];
   let pending = "";
   let stderr = "";
+  let closedDone = false;
+  const waiters = new Set<() => void>();
+  const notifyWaiters = () => {
+    for (const check of [...waiters]) check();
+  };
   child.stdout!.setEncoding("utf8");
   child.stdout!.on("data", (chunk: string) => {
     pending += chunk;
@@ -201,13 +206,22 @@ function spawnHost(args: string[]): {
       lines.push(pending.slice(0, index));
       pending = pending.slice(index + 1);
     }
+    notifyWaiters();
   });
   child.stderr!.setEncoding("utf8");
-  child.stderr!.on("data", (chunk: string) => { stderr += chunk; });
-  const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+  child.stderr!.on("data", (chunk: string) => {
+    stderr += chunk;
+    notifyWaiters();
+  });
+  const closed = new Promise<void>((resolve) => child.once("close", () => {
+    closedDone = true;
+    notifyWaiters();
+    resolve();
+  }));
   onScenarioFinished(async () => {
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
     const timer = setTimeout(() => child.kill("SIGKILL"), 2_000);
+    timer.unref();
     try {
       await closed;
     } finally {
@@ -218,12 +232,30 @@ function spawnHost(args: string[]): {
     child,
     lines,
     stderr: () => stderr,
-    async waitFor(predicate) {
-      const deadline = Date.now() + 8_000;
-      while (!predicate()) {
-        if (Date.now() >= deadline) throw new Error(`timed out waiting for host output: ${lines.join("\n")}\n${stderr}`);
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      }
+    waitFor(predicate) {
+      if (predicate()) return Promise.resolve();
+      if (closedDone) return Promise.reject(new Error(`host exited before expected output: ${lines.join("\n")}\n${stderr}`));
+      return new Promise<void>((resolve, reject) => {
+        const cleanup = () => {
+          waiters.delete(check);
+          clearTimeout(timer);
+        };
+        const check = () => {
+          if (predicate()) {
+            cleanup();
+            resolve();
+          } else if (closedDone) {
+            cleanup();
+            reject(new Error(`host exited before expected output: ${lines.join("\n")}\n${stderr}`));
+          }
+        };
+        const timer = setTimeout(() => {
+          cleanup();
+          reject(new Error(`timed out waiting for host output: ${lines.join("\n")}\n${stderr}`));
+        }, 8_000);
+        timer.unref();
+        waiters.add(check);
+      });
     }
   };
 }
@@ -603,7 +635,6 @@ describe("direct handshake and credential lifecycle", () => {
     socket.on("message", (raw) => frames.push(JSON.parse(raw.toString()) as Frame));
     notifyInitialized(socket);
     expect((await rpc(socket, 4, "connection/ping")).result.pong).toBe(true);
-    await new Promise((resolve) => setTimeout(resolve, 20));
     expect(frames.filter((frame) => frame.id === null || frame.id === undefined)).toHaveLength(0);
 
     expect((await rpc(socket, 5, "not/a-method")).error.data.code).toBe("INVALID_ARGUMENT");

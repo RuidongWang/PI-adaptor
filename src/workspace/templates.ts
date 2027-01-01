@@ -111,6 +111,7 @@ export function preview(p: Input): Template {
     const teams = doc.groups.map(raw => {
       const g = obj(raw);
       const members = strings(g.members, 6);
+      if (members.length < 2) fail();
       const coordinator = field(g.coordinator);
       checkRequirements(g);
       if (!members.includes(coordinator) || !members.every(ref => bots.some(b => b.id === ref))) fail();

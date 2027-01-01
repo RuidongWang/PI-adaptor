@@ -905,14 +905,19 @@
         "sessionCount": {
           "type": "integer",
           "minimum": 0
+        },
+        "createdAt": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/timestamp"
         }
       },
       "required": [
         "id",
         "label",
         "path",
-        "archived",
-        "sessionCount"
+        "archived"
       ],
       "additionalProperties": false
     },
@@ -1000,6 +1005,18 @@
             "host-created"
           ]
         },
+        "nativePath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "parentSession": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "createdAt": {
           "$ref": "#/$defs/timestamp"
         },
@@ -1020,9 +1037,6 @@
         "revision",
         "activeTurnId",
         "archived",
-        "readOnlyReason",
-        "messageCount",
-        "source",
         "createdAt",
         "updatedAt"
       ],
@@ -2887,6 +2901,11 @@
                   "items": {
                     "type": "string"
                   }
+                },
+                "projectId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 180
                 }
               },
               "required": [
@@ -3011,6 +3030,352 @@
               }
             }
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "scope": { "const": "host" },
+            "kind": { "const": "workspace.actor.started" },
+            "sessionId": { "type": "string" },
+            "epoch": { "type": "string", "minLength": 1 },
+            "sequence": { "type": "integer", "minimum": 0 },
+            "afterSequence": { "type": "integer", "minimum": 0 },
+            "revision": { "type": "integer", "minimum": 0 },
+            "turnId": { "type": "string" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["projectId", "runId", "topicId", "stepId", "botId", "kind", "attempt", "taskRevision", "modelId", "providerId"],
+              "properties": {
+                "projectId": { "type": "string", "minLength": 1, "maxLength": 180 },
+                "runId": { "type": "string", "maxLength": 180 },
+                "topicId": { "type": "string", "maxLength": 180 },
+                "stepId": { "type": "string", "minLength": 1, "maxLength": 180 },
+                "botId": { "type": "string", "minLength": 1, "maxLength": 180 },
+                "kind": { "enum": ["plan", "write", "merge", "test", "review", "chat"] },
+                "attempt": { "type": "integer", "minimum": 0 },
+                "taskRevision": { "type": "integer", "minimum": 0 },
+                "startedAt": { "type": "integer", "minimum": 0 },
+                "assignedTask": { "type": "string" },
+                "modelId": { "type": "string" },
+                "providerId": { "type": "string" }
+              }
+            }
+          },
+          "required": ["scope", "kind", "payload"],
+          "additionalProperties": false,
+          "anyOf": [
+            {
+              "required": ["epoch", "sequence"],
+              "properties": {
+                "epoch": { "type": "string", "minLength": 1 },
+                "sequence": { "type": "integer", "minimum": 0 }
+              }
+            },
+            {
+              "required": ["afterSequence"],
+              "properties": {
+                "afterSequence": { "type": "integer", "minimum": 0 }
+              }
+            }
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "scope": { "const": "host" },
+            "kind": { "const": "workspace.actor.delta" },
+            "sessionId": { "type": "string" },
+            "epoch": { "type": "string", "minLength": 1 },
+            "sequence": { "type": "integer", "minimum": 0 },
+            "afterSequence": { "type": "integer", "minimum": 0 },
+            "revision": { "type": "integer", "minimum": 0 },
+            "turnId": { "type": "string" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["projectId", "runId", "topicId", "stepId", "botId", "delta"],
+              "properties": {
+                "projectId": { "type": "string", "minLength": 1, "maxLength": 180 },
+                "runId": { "type": "string", "maxLength": 180 },
+                "topicId": { "type": "string", "maxLength": 180 },
+                "stepId": { "type": "string", "minLength": 1, "maxLength": 180 },
+                "botId": { "type": "string", "minLength": 1, "maxLength": 180 },
+                "delta": { "type": "string" }
+              }
+            }
+          },
+          "required": ["scope", "kind", "payload"],
+          "additionalProperties": false,
+          "anyOf": [
+            {
+              "required": ["epoch", "sequence"],
+              "properties": {
+                "epoch": { "type": "string", "minLength": 1 },
+                "sequence": { "type": "integer", "minimum": 0 }
+              }
+            },
+            {
+              "required": ["afterSequence"],
+              "properties": {
+                "afterSequence": { "type": "integer", "minimum": 0 }
+              }
+            }
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "scope": { "const": "host" },
+            "kind": { "const": "workspace.actor.tool" },
+            "sessionId": { "type": "string" },
+            "epoch": { "type": "string", "minLength": 1 },
+            "sequence": { "type": "integer", "minimum": 0 },
+            "afterSequence": { "type": "integer", "minimum": 0 },
+            "revision": { "type": "integer", "minimum": 0 },
+            "turnId": { "type": "string" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["projectId", "runId", "topicId", "stepId", "botId", "toolCallId", "toolName", "status"],
+              "properties": {
+                "projectId": { "type": "string", "minLength": 1, "maxLength": 180 },
+                "runId": { "type": "string", "maxLength": 180 },
+                "topicId": { "type": "string", "maxLength": 180 },
+                "stepId": { "type": "string", "minLength": 1, "maxLength": 180 },
+                "botId": { "type": "string", "minLength": 1, "maxLength": 180 },
+                "toolCallId": { "type": "string", "minLength": 1 },
+                "toolName": { "type": "string", "minLength": 1 },
+                "status": { "enum": ["running", "completed", "failed"] },
+                "inputSummary": { "type": "string", "maxLength": 256 },
+                "outputPreview": { "type": "string", "maxLength": 1024 },
+                "durationMs": { "type": "integer", "minimum": 0 }
+              }
+            }
+          },
+          "required": ["scope", "kind", "payload"],
+          "additionalProperties": false,
+          "anyOf": [
+            {
+              "required": ["epoch", "sequence"],
+              "properties": {
+                "epoch": { "type": "string", "minLength": 1 },
+                "sequence": { "type": "integer", "minimum": 0 }
+              }
+            },
+            {
+              "required": ["afterSequence"],
+              "properties": {
+                "afterSequence": { "type": "integer", "minimum": 0 }
+              }
+            }
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "scope": { "const": "host" },
+            "kind": { "const": "workspace.actor.completed" },
+            "sessionId": { "type": "string" },
+            "epoch": { "type": "string", "minLength": 1 },
+            "sequence": { "type": "integer", "minimum": 0 },
+            "afterSequence": { "type": "integer", "minimum": 0 },
+            "revision": { "type": "integer", "minimum": 0 },
+            "turnId": { "type": "string" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["projectId", "runId", "topicId", "stepId", "botId", "kind", "summary", "text", "tokens", "durationMs"],
+              "properties": {
+                "projectId": { "type": "string", "minLength": 1, "maxLength": 180 },
+                "runId": { "type": "string", "maxLength": 180 },
+                "topicId": { "type": "string", "maxLength": 180 },
+                "stepId": { "type": "string", "minLength": 1, "maxLength": 180 },
+                "botId": { "type": "string", "minLength": 1, "maxLength": 180 },
+                "kind": { "enum": ["plan", "write", "merge", "test", "review", "chat"] },
+                "passed": { "type": "boolean" },
+                "summary": { "type": "string" },
+                "text": { "type": "string" },
+                "evidence": { "type": "array", "items": { "type": "string" } },
+                "tools": { "type": "array", "maxItems": 24, "items": { "$ref": "#/$defs/workspaceToolTrace" } },
+                "tokens": { "type": "integer", "minimum": 0 },
+                "durationMs": { "type": "integer", "minimum": 0 }
+              }
+            }
+          },
+          "required": ["scope", "kind", "payload"],
+          "additionalProperties": false,
+          "anyOf": [
+            {
+              "required": ["epoch", "sequence"],
+              "properties": {
+                "epoch": { "type": "string", "minLength": 1 },
+                "sequence": { "type": "integer", "minimum": 0 }
+              }
+            },
+            {
+              "required": ["afterSequence"],
+              "properties": {
+                "afterSequence": { "type": "integer", "minimum": 0 }
+              }
+            }
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "scope": { "const": "host" },
+            "kind": { "const": "workspace.approval.requested" },
+            "sessionId": { "type": "string" },
+            "epoch": { "type": "string", "minLength": 1 },
+            "sequence": { "type": "integer", "minimum": 0 },
+            "afterSequence": { "type": "integer", "minimum": 0 },
+            "revision": { "type": "integer", "minimum": 0 },
+            "turnId": { "type": "string" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["projectId", "runId", "topicId", "botId", "approval"],
+              "properties": {
+                "projectId": { "type": "string", "minLength": 1, "maxLength": 180 },
+                "runId": { "type": "string", "maxLength": 180 },
+                "topicId": { "type": "string", "maxLength": 180 },
+                "botId": { "type": "string", "minLength": 1, "maxLength": 180 },
+                "approval": { "$ref": "#/$defs/workspacePendingApproval" }
+              }
+            }
+          },
+          "required": ["scope", "kind", "payload"],
+          "additionalProperties": false,
+          "anyOf": [
+            {
+              "required": ["epoch", "sequence"],
+              "properties": {
+                "epoch": { "type": "string", "minLength": 1 },
+                "sequence": { "type": "integer", "minimum": 0 }
+              }
+            },
+            {
+              "required": ["afterSequence"],
+              "properties": {
+                "afterSequence": { "type": "integer", "minimum": 0 }
+              }
+            }
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "scope": { "const": "host" },
+            "kind": { "const": "workspace.approval.resolved" },
+            "sessionId": { "type": "string" },
+            "epoch": { "type": "string", "minLength": 1 },
+            "sequence": { "type": "integer", "minimum": 0 },
+            "afterSequence": { "type": "integer", "minimum": 0 },
+            "revision": { "type": "integer", "minimum": 0 },
+            "turnId": { "type": "string" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["projectId", "runId", "topicId", "botId", "approvalId", "status"],
+              "properties": {
+                "projectId": { "type": "string", "minLength": 1, "maxLength": 180 },
+                "runId": { "type": "string", "maxLength": 180 },
+                "topicId": { "type": "string", "maxLength": 180 },
+                "botId": { "type": "string", "minLength": 1, "maxLength": 180 },
+                "approvalId": { "type": "string", "minLength": 1, "maxLength": 180 },
+                "status": { "enum": ["allowed", "denied", "superseded", "expired"] }
+              }
+            }
+          },
+          "required": ["scope", "kind", "payload"],
+          "additionalProperties": false,
+          "anyOf": [
+            {
+              "required": ["epoch", "sequence"],
+              "properties": {
+                "epoch": { "type": "string", "minLength": 1 },
+                "sequence": { "type": "integer", "minimum": 0 }
+              }
+            },
+            {
+              "required": ["afterSequence"],
+              "properties": {
+                "afterSequence": { "type": "integer", "minimum": 0 }
+              }
+            }
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "scope": { "const": "host" },
+            "kind": { "const": "workspace.run.updated" },
+            "sessionId": { "type": "string" },
+            "epoch": { "type": "string", "minLength": 1 },
+            "sequence": { "type": "integer", "minimum": 0 },
+            "afterSequence": { "type": "integer", "minimum": 0 },
+            "revision": { "type": "integer", "minimum": 0 },
+            "turnId": { "type": "string" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["projectId", "runId", "topicId", "status", "stage", "note", "requests", "tokens", "elapsed", "repairs", "revision"],
+              "properties": {
+                "projectId": { "type": "string", "minLength": 1, "maxLength": 180 },
+                "runId": { "type": "string", "minLength": 1, "maxLength": 180 },
+                "topicId": { "type": "string", "maxLength": 180 },
+                "status": { "enum": ["draft", "planning", "planned", "running", "paused", "budget", "approval", "conflict", "uncertain", "failed", "completed", "accepted", "canceled"] },
+                "stage": { "enum": ["plan", "write", "merge", "test", "review"] },
+                "note": { "type": "string" },
+                "requests": { "type": "integer", "minimum": 0 },
+                "tokens": { "type": "integer", "minimum": 0 },
+                "elapsed": { "type": "integer", "minimum": 0 },
+                "repairs": { "type": "integer", "minimum": 0 },
+                "assignment": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["writers", "testerId", "reviewerId"],
+                  "properties": {
+                    "writers": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["botId", "task"],
+                        "properties": {
+                          "botId": { "type": "string" },
+                          "task": { "type": "string" }
+                        }
+                      }
+                    },
+                    "testerId": { "type": "string" },
+                    "reviewerId": { "type": "string" }
+                  }
+                },
+                "changedFiles": { "type": "array", "items": { "type": "string" } },
+                "deliveryDiff": { "type": "string" },
+                "revision": { "type": "integer", "minimum": 0 }
+              }
+            }
+          },
+          "required": ["scope", "kind", "payload"],
+          "additionalProperties": false,
+          "anyOf": [
+            {
+              "required": ["epoch", "sequence"],
+              "properties": {
+                "epoch": { "type": "string", "minLength": 1 },
+                "sequence": { "type": "integer", "minimum": 0 }
+              }
+            },
+            {
+              "required": ["afterSequence"],
+              "properties": {
+                "afterSequence": { "type": "integer", "minimum": 0 }
+              }
+            }
+          ]
         }
       ]
     },
@@ -3044,6 +3409,11 @@
         "INTERNAL",
         "PAIRING_FAILED",
         "PAIRING_TOKEN_EXPIRED",
+        "ENDPOINT_REJECTED",
+        "REDIRECT_FORBIDDEN",
+        "UPSTREAM_RESPONSE_INVALID",
+        "UPSTREAM_TIMEOUT",
+        "UPSTREAM_UNAVAILABLE",
         "CAPABILITY_UNAVAILABLE",
         "QUEUE_FULL"
       ]
@@ -3099,7 +3469,8 @@
               "$ref": "#/$defs/id"
             },
             "piVersion": {
-              "const": "1.3.0"
+              "type": "string",
+              "minLength": 1
             }
           },
           "required": [
@@ -3221,6 +3592,13 @@
             "workspace": { "type": "boolean" },
             "workspaceLibrary": { "type": "boolean" },
             "workspaceTaskBudget": { "type": "boolean" },
+            "workspaceHostShared": { "type": "boolean" },
+            "workspaceStreaming": { "type": "boolean" },
+            "workspaceTools": { "type": "boolean" },
+            "workspaceFullAccess": { "type": "boolean" },
+            "workspaceSoloRoutines": { "type": "boolean" },
+            "workspaceRoutineEdit": { "type": "boolean" },
+            "workspaceRoutineRunNow": { "type": "boolean" },
             "promptEnhancement": {
               "type": "boolean"
             }
@@ -3255,6 +3633,15 @@
       "properties": {
         "pong": {
           "const": true
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "serverTime": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "hostId": {
+          "$ref": "#/$defs/id"
         }
       },
       "required": [
@@ -4223,12 +4610,26 @@
     },
     "result_sessionCompact": { "$ref": "#/$defs/result_turnStart" },
     "params_projectFiles": {
-      "type": "object",
-      "properties": {
-        "sessionId": { "$ref": "#/$defs/id" },
-        "query": { "type": "string", "maxLength": 256 }
-      },
-      "required": ["sessionId", "query"], "additionalProperties": false
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "sessionId": { "$ref": "#/$defs/id" },
+            "query": { "type": "string", "maxLength": 256 }
+          },
+          "required": ["sessionId", "query"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "projectId": { "$ref": "#/$defs/id" },
+            "query": { "type": "string", "maxLength": 256 }
+          },
+          "required": ["projectId", "query"],
+          "additionalProperties": false
+        }
+      ]
     },
     "result_projectFiles": {
       "type": "object",
@@ -4239,12 +4640,26 @@
       "required": ["paths", "truncated"], "additionalProperties": false
     },
     "params_projectPreview": {
-      "type": "object",
-      "properties": {
-        "sessionId": { "$ref": "#/$defs/id" },
-        "path": { "type": "string", "minLength": 1, "maxLength": 1024 }
-      },
-      "required": ["sessionId", "path"], "additionalProperties": false
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "sessionId": { "$ref": "#/$defs/id" },
+            "path": { "type": "string", "minLength": 1, "maxLength": 1024 }
+          },
+          "required": ["sessionId", "path"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "projectId": { "$ref": "#/$defs/id" },
+            "path": { "type": "string", "minLength": 1, "maxLength": 1024 }
+          },
+          "required": ["projectId", "path"],
+          "additionalProperties": false
+        }
+      ]
     },
     "result_projectPreview": {
       "type": "object",
@@ -4469,7 +4884,109 @@
       ],
       "additionalProperties": false
     },
+    "workspaceToolTrace": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "status"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "status": { "enum": ["completed", "failed"] },
+        "inputSummary": { "type": "string", "maxLength": 256 },
+        "outputPreview": { "type": "string", "maxLength": 1024 },
+        "durationMs": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "workspaceActiveActorTool": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["toolCallId", "toolName", "status"],
+      "properties": {
+        "toolCallId": { "type": "string", "minLength": 1 },
+        "toolName": { "type": "string", "minLength": 1 },
+        "status": { "enum": ["running", "completed", "failed"] },
+        "inputSummary": { "type": "string", "maxLength": 256 },
+        "outputPreview": { "type": "string", "maxLength": 1024 },
+        "durationMs": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "workspaceActiveActor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["projectId", "runId", "topicId", "stepId", "botId", "kind", "attempt", "taskRevision", "modelId", "providerId", "startedAt", "text", "tools"],
+      "properties": {
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "runId": { "type": "string", "maxLength": 180 },
+        "topicId": { "type": "string", "maxLength": 180 },
+        "stepId": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "botId": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "kind": { "enum": ["plan", "write", "merge", "test", "review", "chat"] },
+        "attempt": { "type": "integer", "minimum": 0 },
+        "taskRevision": { "type": "integer", "minimum": 0 },
+        "assignedTask": { "type": "string" },
+        "modelId": { "type": "string" },
+        "providerId": { "type": "string" },
+        "startedAt": { "type": "integer", "minimum": 0 },
+        "text": { "type": "string" },
+        "tools": { "type": "array", "maxItems": 24, "items": { "$ref": "#/$defs/workspaceActiveActorTool" } }
+      }
+    },
+    "workspacePendingApproval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["approvalId", "projectId", "runId", "topicId", "stepId", "botId", "botName", "toolName", "risk", "summary", "inputPreview", "taskRevision", "revision", "expiresAt"],
+      "properties": {
+        "approvalId": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "runId": { "type": "string", "maxLength": 180 },
+        "topicId": { "type": "string", "maxLength": 180 },
+        "stepId": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "botId": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "botName": { "type": "string", "maxLength": 64 },
+        "toolName": { "type": "string", "minLength": 1 },
+        "risk": { "enum": ["low", "medium", "high"] },
+        "summary": { "type": "string", "maxLength": 256 },
+        "inputPreview": { "type": "string", "maxLength": 2048 },
+        "taskRevision": { "type": "integer", "minimum": 0 },
+        "revision": { "type": "integer", "minimum": 0 },
+        "expiresAt": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "params_workspaceApprove": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["projectId", "approvalId", "decision"],
+      "properties": {
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "approvalId": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "decision": { "enum": ["deny", "allow_once", "allow_task"] },
+        "expectedRevision": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+      }
+    },
+    "result_workspaceApprove": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["resolved", "alreadyResolved"],
+      "properties": {
+        "resolved": { "type": "boolean" },
+        "alreadyResolved": { "type": "boolean" }
+      }
+    },
     "params_workspaceInbox": { "$ref": "#/$defs/empty" },
+    "params_workspaceResults": {
+      "oneOf": [
+        { "type": "object", "additionalProperties": false, "required": ["projectId", "topicId", "before"],
+          "properties": { "projectId": { "$ref": "#/$defs/id" }, "topicId": { "$ref": "#/$defs/id" }, "before": { "type": "integer", "minimum": 1 } } },
+        { "type": "object", "additionalProperties": false, "required": ["projectId", "runId"],
+          "properties": { "projectId": { "$ref": "#/$defs/id" }, "runId": { "$ref": "#/$defs/id" } } }
+      ]
+    },
+    "result_workspaceResults": {
+      "type": "object", "additionalProperties": false, "required": ["projectId", "topicId", "messages"],
+      "properties": { "projectId": { "$ref": "#/$defs/id" }, "topicId": { "$ref": "#/$defs/id" },
+        "before": { "type": "integer", "minimum": 1 }, "run": { "type": "object" },
+        "messages": { "type": "array", "minItems": 1, "maxItems": 10, "items": { "type": "object" } } }
+    },
     "params_workspaceSteps": {
       "type": "object", "additionalProperties": false,
       "properties": {
@@ -4492,6 +5009,7 @@
     "result_workspaceInbox": {
       "type": "object", "additionalProperties": false, "required": ["items", "truncated"],
       "properties": {
+        "observedAt": { "type": "integer", "minimum": 0 },
         "truncated": { "type": "boolean" },
         "items": { "type": "array", "maxItems": 80, "items": {
           "type": "object", "additionalProperties": false,
@@ -4499,6 +5017,8 @@
           "properties": {
             "id": { "$ref": "#/$defs/id" }, "projectId": { "$ref": "#/$defs/id" },
             "status": { "type": "string" }, "routine": { "type": "boolean" },
+            "resultTopicId": { "$ref": "#/$defs/id" }, "notifyOnResult": { "type": "boolean" },
+            "resultAt": { "type": "integer", "minimum": 0 },
             "createdAt": { "type": "integer", "minimum": 0 }, "taskRevision": { "type": "integer", "minimum": 0 },
             "attempt": { "type": "integer", "minimum": 0 }, "requests": { "type": "integer", "minimum": 0 },
             "tokens": { "type": "integer", "minimum": 0 }
@@ -4545,7 +5065,11 @@
             "maxTokens": { "type": "integer", "anyOf": [{ "const": 0 }, { "minimum": 1024, "maximum": 1000000 }] },
             "maxSeconds": { "type": "integer", "anyOf": [{ "const": 0 }, { "minimum": 10, "maximum": 86400 }] },
             "maxRepairs": { "type": "integer", "minimum": 0, "maximum": 5 },
-            "unlimitedRepairs": { "type": "boolean" }
+            "unlimitedRepairs": { "type": "boolean" },
+            "toolPolicy": { "enum": ["none", "read_only", "coding", "full_access"] },
+            "approvalMode": { "enum": ["ask", "auto"] },
+            "deliveryMode": { "enum": ["direct", "proposal"] },
+            "chatReadOnlyTools": { "type": "boolean" }
           }
         },
         "sharedLibrary": { "type": "boolean" },
@@ -4631,6 +5155,14 @@
           "items": {
             "type": "object"
           }
+        },
+        "activeActors": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/workspaceActiveActor" }
+        },
+        "pendingApprovals": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/workspacePendingApproval" }
         }
       },
       "required": [
@@ -4645,77 +5177,48 @@
         "delegations"
       ]
     },
-    "params_workspaceApply": {
+    "workspaceProviderKey": {
       "type": "object",
       "additionalProperties": false,
+      "required": [
+        "providerId",
+        "baseUrl",
+        "apiKey"
+      ],
       "properties": {
-        "projectId": {
+        "providerId": {
           "type": "string",
-          "maxLength": 180
-        },
-        "key": {
-          "type": "string",
+          "minLength": 1,
           "maxLength": 240
         },
-        "expectedRevision": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "action": {
-          "enum": [
-            "bot",
-            "team",
-            "topic",
-            "memory",
-            "import",
-            "remove",
-            "send",
-            "draft",
-            "plan",
-            "start",
-            "resume",
-            "pause",
-            "edit",
-            "cancel",
-            "accept",
-            "revise",
-            "idleReview",
-            "reviewSetting",
-            "designBot",
-            "createDesignedBot",
-            "discardBotDesign",
-            "taskBudgetDefaults",
-            "improve",
-            "routine",
-            "delegate",
-            "revoke",
-            "toggle"
-          ]
-        },
-        "dispatch": { "enum": ["direct", "chief"] },
-        "grantId": { "type": "string", "minLength": 1, "maxLength": 180 },
-        "providerKeys": {
-          "type": "array", "minItems": 1, "maxItems": 64,
-          "items": {
-            "type": "object", "additionalProperties": false,
-            "required": ["providerId", "baseUrl", "apiKey"],
-            "properties": {
-              "providerId": { "type": "string", "minLength": 1, "maxLength": 240 },
-              "baseUrl": { "type": "string", "minLength": 1, "maxLength": 2048 },
-              "apiKey": { "type": "string", "minLength": 1, "maxLength": 16384 }
-            }
-          }
-        },
-        "archive": {
+        "baseUrl": {
           "type": "string",
-          "maxLength": 524288
+          "minLength": 1,
+          "maxLength": 2048
         },
-        "language": {
-          "enum": [
-            "zh",
-            "en"
-          ]
-        },
+        "apiKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16384
+        }
+      }
+    },
+    "workspaceProviderKeys": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+        "$ref": "#/$defs/workspaceProviderKey"
+      }
+    },
+    "workspaceProviderBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "providerId",
+        "baseUrl"
+      ],
+      "properties": {
         "providerId": {
           "type": "string",
           "maxLength": 240
@@ -4723,163 +5226,702 @@
         "baseUrl": {
           "type": "string",
           "maxLength": 2048
-        },
-        "modelId": {
-          "type": "string",
-          "maxLength": 240
-        },
-        "apiKey": {
-          "type": "string",
-          "maxLength": 16384
-        },
-        "providerBinding": {
+        }
+      }
+    },
+    "params_workspaceApply": {
+      "oneOf": [
+        {
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "providerId": {
-              "type": "string",
-              "maxLength": 240
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "bot" },
+            "name": { "type": "string", "maxLength": 80 },
+            "prompt": { "type": "string", "maxLength": 8192 },
+            "skill": { "type": "string", "maxLength": 16384 },
+            "thinking": { "type": "string", "maxLength": 12 },
+            "providerId": { "type": "string", "maxLength": 240 },
+            "baseUrl": { "type": "string", "maxLength": 2048 },
+            "modelId": { "type": "string", "maxLength": 240 }
+          },
+          "required": ["projectId", "key", "expectedRevision", "action", "name", "prompt"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "bot" },
+            "id": { "type": "string", "maxLength": 180 },
+            "name": { "type": "string", "maxLength": 80 },
+            "prompt": { "type": "string", "maxLength": 8192 },
+            "skill": { "type": "string", "maxLength": 16384 },
+            "thinking": { "type": "string", "maxLength": 12 },
+            "providerId": { "type": "string", "maxLength": 240 },
+            "baseUrl": { "type": "string", "maxLength": 2048 },
+            "modelId": { "type": "string", "maxLength": 240 }
+          },
+          "required": ["projectId", "key", "expectedRevision", "action", "id"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "team" },
+            "id": { "type": "string", "maxLength": 180 },
+            "name": { "type": "string", "maxLength": 80 },
+            "members": {
+              "type": "array",
+              "items": { "type": "string", "maxLength": 180 },
+              "minItems": 2,
+              "maxItems": 6
             },
-            "baseUrl": {
-              "type": "string",
-              "maxLength": 2048
-            }
+            "coordinator": { "type": "string", "maxLength": 180 }
+          },
+          "required": ["projectId", "key", "expectedRevision", "action", "name", "members", "coordinator"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "topic" },
+            "name": { "type": "string", "maxLength": 80 },
+            "teamId": { "type": "string", "maxLength": 180 },
+            "readOnlyTools": { "type": "boolean" }
+          },
+          "required": ["projectId", "key", "expectedRevision", "action", "name", "teamId"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "topic" },
+            "name": { "type": "string", "maxLength": 80 },
+            "botId": { "type": "string", "maxLength": 180 },
+            "readOnlyTools": { "type": "boolean" }
+          },
+          "required": ["projectId", "key", "expectedRevision", "action", "name", "botId"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "topicSettings" },
+            "topicId": { "type": "string", "minLength": 1, "maxLength": 180 },
+            "readOnlyTools": { "type": ["boolean", "null"] }
+          },
+          "required": ["projectId", "key", "expectedRevision", "action", "topicId", "readOnlyTools"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "memory" },
+            "id": { "type": "string", "maxLength": 180 },
+            "scope": { "enum": ["personal", "bot", "topic", "project"] },
+            "target": { "type": "string", "maxLength": 180 },
+            "text": { "type": "string", "maxLength": 8192 },
+            "source": { "type": "string", "maxLength": 200 },
+            "enabled": { "type": "boolean" }
+          },
+          "required": ["projectId", "key", "expectedRevision", "action", "scope", "text"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "import" },
+            "archive": { "type": "string", "maxLength": 524288 },
+            "language": { "enum": ["zh", "en"] }
+          },
+          "required": ["projectId", "key", "expectedRevision", "action", "archive"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "remove" },
+            "id": { "type": "string", "maxLength": 180 },
+            "target": { "enum": ["bot", "team", "topic", "memory", "routine", "run"] }
+          },
+          "required": ["projectId", "key", "expectedRevision", "action", "id", "target"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "send" },
+            "topicId": { "type": "string", "maxLength": 180 },
+            "botId": { "type": "string", "maxLength": 180 },
+            "text": { "type": "string", "maxLength": 8192 },
+            "providerId": { "type": "string", "maxLength": 240 },
+            "baseUrl": { "type": "string", "maxLength": 2048 },
+            "modelId": { "type": "string", "maxLength": 240 },
+            "apiKey": { "type": "string", "maxLength": 16384 },
+            "providerBinding": { "$ref": "#/$defs/workspaceProviderBinding" },
+            "providerKeys": { "$ref": "#/$defs/workspaceProviderKeys" }
+          },
+          "required": ["projectId", "key", "expectedRevision", "action", "topicId", "text", "providerId", "baseUrl", "modelId"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "draft" },
+            "providerId": { "type": "string", "maxLength": 240 },
+            "baseUrl": { "type": "string", "maxLength": 2048 },
+            "modelId": { "type": "string", "maxLength": 240 },
+            "goal": { "type": "string", "maxLength": 8192 },
+            "criteria": {
+              "type": "array",
+              "items": { "type": "string", "maxLength": 512 },
+              "minItems": 0,
+              "maxItems": 10
+            },
+            "teamId": { "type": "string", "maxLength": 180 },
+            "topicId": { "type": "string", "maxLength": 180 },
+            "botId": { "type": "string", "maxLength": 180 },
+            "dispatch": { "enum": ["direct", "chief"] },
+            "path": { "type": "string", "maxLength": 240 },
+            "parallel": { "type": "boolean" },
+            "maxRequests": { "type": "integer", "minimum": 0 },
+            "maxTokens": { "type": "integer", "minimum": 0 },
+            "maxSeconds": { "type": "integer", "minimum": 0 },
+            "maxRepairs": { "type": "integer", "minimum": 0, "maximum": 5 },
+            "unlimitedRepairs": { "type": "boolean" },
+            "toolPolicy": { "enum": ["none", "read_only", "coding", "full_access"] },
+            "approvalMode": { "enum": ["ask", "auto"] },
+            "deliveryMode": { "enum": ["direct", "proposal"] }
+          },
+          "required": ["projectId", "key", "expectedRevision", "action", "providerId", "baseUrl", "modelId", "goal"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "plan" },
+            "id": { "type": "string", "maxLength": 180 },
+            "apiKey": { "type": "string", "maxLength": 16384 },
+            "providerBinding": { "$ref": "#/$defs/workspaceProviderBinding" },
+            "providerKeys": { "$ref": "#/$defs/workspaceProviderKeys" }
+          },
+          "required": ["projectId", "key", "expectedRevision", "action", "id"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "start" },
+            "id": { "type": "string", "maxLength": 180 },
+            "apiKey": { "type": "string", "maxLength": 16384 },
+            "providerBinding": { "$ref": "#/$defs/workspaceProviderBinding" },
+            "providerKeys": { "$ref": "#/$defs/workspaceProviderKeys" }
+          },
+          "required": ["projectId", "key", "expectedRevision", "action", "id"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "resume" },
+            "id": { "type": "string", "maxLength": 180 },
+            "apiKey": { "type": "string", "maxLength": 16384 },
+            "providerBinding": { "$ref": "#/$defs/workspaceProviderBinding" },
+            "providerKeys": { "$ref": "#/$defs/workspaceProviderKeys" }
+          },
+          "required": ["projectId", "key", "expectedRevision", "action", "id"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "pause" },
+            "id": { "type": "string", "maxLength": 180 }
+          },
+          "required": ["projectId", "key", "expectedRevision", "action", "id"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "edit" },
+            "id": { "type": "string", "maxLength": 180 },
+            "goal": { "type": "string", "maxLength": 8192 },
+            "criteria": {
+              "type": "array",
+              "items": { "type": "string", "maxLength": 512 },
+              "minItems": 0,
+              "maxItems": 10
+            },
+            "providerId": { "type": "string", "maxLength": 240 },
+            "baseUrl": { "type": "string", "maxLength": 2048 },
+            "modelId": { "type": "string", "maxLength": 240 },
+            "teamId": { "type": "string", "maxLength": 180 },
+            "topicId": { "type": "string", "maxLength": 180 },
+            "botId": { "type": "string", "maxLength": 180 },
+            "dispatch": { "enum": ["direct", "chief"] },
+            "path": { "type": "string", "maxLength": 240 },
+            "parallel": { "type": "boolean" },
+            "maxRequests": { "type": "integer", "minimum": 0 },
+            "maxTokens": { "type": "integer", "minimum": 0 },
+            "maxSeconds": { "type": "integer", "minimum": 0 },
+            "maxRepairs": { "type": "integer", "minimum": 0, "maximum": 5 },
+            "unlimitedRepairs": { "type": "boolean" },
+            "toolPolicy": { "enum": ["none", "read_only", "coding", "full_access"] },
+            "approvalMode": { "enum": ["ask", "auto"] },
+            "deliveryMode": { "enum": ["direct", "proposal"] }
+          },
+          "required": ["projectId", "key", "expectedRevision", "action", "id"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "cancel" },
+            "id": { "type": "string", "maxLength": 180 }
+          },
+          "required": ["projectId", "key", "expectedRevision", "action", "id"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "accept" },
+            "id": { "type": "string", "maxLength": 180 },
+            "digest": { "type": "string", "maxLength": 180 },
+            "applyMode": { "enum": ["direct", "proposal"] }
+          },
+          "required": ["projectId", "key", "expectedRevision", "action", "id", "digest"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "revise" },
+            "id": { "type": "string", "maxLength": 180 },
+            "digest": { "type": "string", "maxLength": 180 },
+            "text": { "type": "string", "maxLength": 8192 }
+          },
+          "required": ["projectId", "key", "expectedRevision", "action", "id", "digest", "text"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "idleReview" },
+            "enabled": { "const": true },
+            "providerId": { "type": "string", "maxLength": 240 },
+            "baseUrl": { "type": "string", "maxLength": 2048 },
+            "modelId": { "type": "string", "maxLength": 240 },
+            "minutes": { "type": "integer", "minimum": 0 },
+            "intervalMinutes": { "type": "integer", "minimum": 0 },
+            "count": { "type": "integer", "minimum": 0 },
+            "maxTokens": { "type": "integer", "minimum": 0 },
+            "apiKey": { "type": "string", "maxLength": 16384 },
+            "providerBinding": { "$ref": "#/$defs/workspaceProviderBinding" },
+            "providerKeys": { "$ref": "#/$defs/workspaceProviderKeys" }
           },
           "required": [
+            "projectId",
+            "key",
+            "expectedRevision",
+            "action",
+            "enabled",
             "providerId",
-            "baseUrl"
+            "baseUrl",
+            "modelId",
+            "minutes",
+            "intervalMinutes",
+            "count",
+            "maxTokens"
           ]
         },
-        "id": {
-          "type": "string",
-          "maxLength": 180
-        },
-        "teamId": {
-          "type": "string",
-          "maxLength": 180
-        },
-        "topicId": {
-          "type": "string",
-          "maxLength": 180
-        },
-        "botId": {
-          "type": "string",
-          "maxLength": 180
-        },
-        "scope": {
-          "type": "string",
-          "maxLength": 180
-        },
-        "name": {
-          "type": "string",
-          "maxLength": 80
-        },
-        "text": {
-          "type": "string",
-          "maxLength": 8192
-        },
-        "skill": {
-          "type": "string",
-          "maxLength": 16384
-        },
-        "prompt": {
-          "type": "string",
-          "maxLength": 8192
-        },
-        "thinking": {
-          "type": "string",
-          "maxLength": 12
-        },
-        "target": {
-          "type": "string",
-          "maxLength": 180
-        },
-        "source": {
-          "type": "string",
-          "maxLength": 200
-        },
-        "enabled": {
-          "type": "boolean"
-        },
-        "members": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "maxLength": 180
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "idleReview" },
+            "enabled": { "const": false },
+            "id": { "type": "string", "maxLength": 180 }
           },
-          "maxItems": 6
+          "required": ["projectId", "key", "expectedRevision", "action", "enabled", "id"]
         },
-        "coordinator": {
-          "type": "string",
-          "maxLength": 180
-        },
-        "goal": {
-          "type": "string",
-          "maxLength": 8192
-        },
-        "criteria": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "maxLength": 512
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "reviewSetting" },
+            "id": { "type": "string", "maxLength": 180 },
+            "target": { "enum": ["bot", "team"] },
+            "scope": { "enum": ["review", "evolution"] },
+            "enabled": { "type": "boolean" },
+            "grantId": { "type": "string", "minLength": 1, "maxLength": 180 }
           },
-          "maxItems": 10
+          "required": ["projectId", "key", "expectedRevision", "action", "id", "target", "scope", "enabled"]
         },
-        "path": {
-          "type": "string",
-          "maxLength": 160
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "designBot" },
+            "id": { "type": "string", "maxLength": 180 },
+            "topicId": { "type": "string", "maxLength": 180 },
+            "botId": { "type": "string", "maxLength": 180 },
+            "text": { "type": "string", "maxLength": 8192 },
+            "enabled": { "type": "boolean" },
+            "providerId": { "type": "string", "maxLength": 240 },
+            "baseUrl": { "type": "string", "maxLength": 2048 },
+            "modelId": { "type": "string", "maxLength": 240 },
+            "apiKey": { "type": "string", "maxLength": 16384 },
+            "providerBinding": { "$ref": "#/$defs/workspaceProviderBinding" },
+            "providerKeys": { "$ref": "#/$defs/workspaceProviderKeys" }
+          },
+          "required": ["projectId", "key", "expectedRevision", "action", "topicId", "providerId", "baseUrl", "modelId"]
         },
-        "parallel": {
-          "type": "boolean"
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "createDesignedBot" },
+            "id": { "type": "string", "maxLength": 180 },
+            "name": { "type": "string", "maxLength": 80 },
+            "prompt": { "type": "string", "maxLength": 8192 },
+            "skill": { "type": "string", "maxLength": 16384 }
+          },
+          "required": ["projectId", "key", "expectedRevision", "action", "id"]
         },
-        "maxRequests": {
-          "type": "integer",
-          "minimum": 0
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "discardBotDesign" },
+            "id": { "type": "string", "maxLength": 180 }
+          },
+          "required": ["projectId", "key", "expectedRevision", "action", "id"]
         },
-        "maxTokens": {
-          "type": "integer",
-          "minimum": 0
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 5,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "taskBudgetDefaults" },
+            "maxRequests": { "type": "integer", "minimum": 0 },
+            "maxTokens": { "type": "integer", "minimum": 0 },
+            "maxSeconds": { "type": "integer", "minimum": 0 },
+            "maxRepairs": { "type": "integer", "minimum": 0, "maximum": 5 },
+            "unlimitedRepairs": { "type": "boolean" },
+            "toolPolicy": { "enum": ["none", "read_only", "coding", "full_access"] },
+            "approvalMode": { "enum": ["ask", "auto"] },
+            "deliveryMode": { "enum": ["direct", "proposal"] },
+            "chatReadOnlyTools": { "type": "boolean" }
+          },
+          "required": ["projectId", "key", "expectedRevision", "action"]
         },
-        "maxSeconds": {
-          "type": "integer",
-          "minimum": 0
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "improve" },
+            "id": { "type": "string", "maxLength": 180 }
+          },
+          "required": ["projectId", "key", "expectedRevision", "action", "id"]
         },
-        "maxRepairs": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 5
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "routine" },
+            "name": { "type": "string", "maxLength": 80 },
+            "teamId": { "type": "string", "maxLength": 180 },
+            "schedule": { "enum": ["interval", "daily", "weekdays", "weekly"] },
+            "topicId": { "type": "string", "maxLength": 180 },
+            "providerId": { "type": "string", "maxLength": 240 },
+            "baseUrl": { "type": "string", "maxLength": 2048 },
+            "modelId": { "type": "string", "maxLength": 240 },
+            "goal": { "type": "string", "maxLength": 8192 },
+            "criteria": {
+              "type": "array",
+              "items": { "type": "string", "maxLength": 512 },
+              "minItems": 0,
+              "maxItems": 10
+            },
+            "path": { "type": "string", "maxLength": 240 },
+            "parallel": { "type": "boolean" },
+            "maxRequests": { "type": "integer", "minimum": 0 },
+            "maxTokens": { "type": "integer", "minimum": 0 },
+            "maxSeconds": { "type": "integer", "minimum": 0 },
+            "maxRepairs": { "type": "integer", "minimum": 0, "maximum": 5 },
+            "unlimitedRepairs": { "type": "boolean" },
+            "toolPolicy": { "enum": ["none", "read_only", "coding", "full_access"] },
+            "approvalMode": { "enum": ["ask", "auto"] },
+            "deliveryMode": { "enum": ["direct", "proposal"] },
+            "timeZone": { "type": "string", "maxLength": 80 },
+            "intervalMinutes": { "type": "integer", "minimum": 0 },
+            "nextAt": { "type": "integer", "minimum": 0 }
+          },
+          "required": [
+            "projectId",
+            "key",
+            "expectedRevision",
+            "action",
+            "name",
+            "teamId",
+            "providerId",
+            "baseUrl",
+            "modelId",
+            "goal",
+            "timeZone",
+            "intervalMinutes",
+            "nextAt"
+          ]
         },
-        "unlimitedRepairs": { "type": "boolean" },
-        "digest": {
-          "type": "string",
-          "maxLength": 180
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "routine" },
+            "name": { "type": "string", "maxLength": 80 },
+            "dispatch": { "const": "direct" },
+            "botId": { "type": "string", "minLength": 1, "maxLength": 180 },
+            "notifyOnResult": { "type": "boolean" },
+            "schedule": { "enum": ["interval", "daily", "weekdays", "weekly"] },
+            "providerKeys": { "$ref": "#/$defs/workspaceProviderKeys" },
+            "providerBinding": { "$ref": "#/$defs/workspaceProviderBinding" },
+            "apiKey": { "type": "string", "maxLength": 16384 },
+            "topicId": { "type": "string", "maxLength": 180 },
+            "providerId": { "type": "string", "maxLength": 240 },
+            "baseUrl": { "type": "string", "maxLength": 2048 },
+            "modelId": { "type": "string", "maxLength": 240 },
+            "goal": { "type": "string", "maxLength": 8192 },
+            "criteria": {
+              "type": "array",
+              "items": { "type": "string", "maxLength": 512 },
+              "minItems": 0,
+              "maxItems": 10
+            },
+            "path": { "const": "" },
+            "parallel": { "const": false },
+            "maxRequests": { "type": "integer", "minimum": 0 },
+            "maxTokens": { "type": "integer", "minimum": 0 },
+            "maxSeconds": { "type": "integer", "minimum": 0 },
+            "maxRepairs": { "type": "integer", "minimum": 0, "maximum": 5 },
+            "unlimitedRepairs": { "type": "boolean" },
+            "toolPolicy": { "enum": ["none", "read_only", "coding", "full_access"] },
+            "approvalMode": { "enum": ["ask", "auto"] },
+            "deliveryMode": { "enum": ["direct", "proposal"] },
+            "timeZone": { "type": "string", "maxLength": 80 },
+            "intervalMinutes": { "type": "integer", "minimum": 0 },
+            "nextAt": { "type": "integer", "minimum": 0 }
+          },
+          "required": [
+            "projectId",
+            "key",
+            "expectedRevision",
+            "action",
+            "name",
+            "dispatch",
+            "botId",
+            "providerId",
+            "baseUrl",
+            "modelId",
+            "goal",
+            "timeZone",
+            "intervalMinutes",
+            "nextAt"
+          ]
         },
-        "timeZone": {
-          "type": "string",
-          "maxLength": 80
+        {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "minLength": 1, "maxLength": 180 },
+            "key": { "type": "string", "minLength": 1, "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "runRoutineNow" },
+            "id": { "type": "string", "minLength": 1, "maxLength": 180 },
+            "providerKeys": { "$ref": "#/$defs/workspaceProviderKeys" }
+          },
+          "required": ["projectId", "key", "expectedRevision", "action", "id"]
         },
-        "nextAt": {
-          "type": "integer",
-          "minimum": 0
+        {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "minLength": 1, "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "editRoutine" },
+            "id": { "type": "string", "minLength": 1, "maxLength": 180 },
+            "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+            "goal": { "type": "string", "minLength": 1, "maxLength": 8192 },
+            "criteria": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 512 }, "maxItems": 10 },
+            "schedule": { "enum": ["interval", "daily", "weekdays", "weekly"] },
+            "timeZone": { "type": "string", "minLength": 1, "maxLength": 80 },
+            "intervalMinutes": { "type": "integer", "minimum": 15, "maximum": 525600 },
+            "nextAt": { "type": "integer", "minimum": 0 },
+            "notifyOnResult": { "type": "boolean" },
+            "toolPolicy": { "enum": ["none", "read_only", "coding", "full_access"] },
+            "approvalMode": { "enum": ["ask", "auto"] },
+            "deliveryMode": { "enum": ["direct", "proposal"] },
+            "maxRequests": { "type": "integer", "minimum": 0, "maximum": 100 },
+            "maxTokens": { "type": "integer", "minimum": 0, "maximum": 1000000 },
+            "maxSeconds": { "type": "integer", "minimum": 0, "maximum": 86400 },
+            "maxRepairs": { "type": "integer", "minimum": 0, "maximum": 5 },
+            "unlimitedRepairs": { "type": "boolean" },
+            "providerKeys": { "$ref": "#/$defs/workspaceProviderKeys" }
+          },
+          "required": ["projectId", "key", "expectedRevision", "action", "id"],
+          "anyOf": [
+            { "required": ["name"] }, { "required": ["goal"] }, { "required": ["criteria"] },
+            { "required": ["schedule"] }, { "required": ["timeZone"] }, { "required": ["intervalMinutes"] },
+            { "required": ["nextAt"] }, { "required": ["notifyOnResult"] }, { "required": ["toolPolicy"] },
+            { "required": ["approvalMode"] }, { "required": ["deliveryMode"] }, { "required": ["maxRequests"] },
+            { "required": ["maxTokens"] }, { "required": ["maxSeconds"] }, { "required": ["maxRepairs"] },
+            { "required": ["unlimitedRepairs"] }
+          ]
         },
-        "intervalMinutes": {
-          "type": "integer",
-          "minimum": 0
+        {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "routineSettings" },
+            "id": { "type": "string", "maxLength": 180 },
+            "notifyOnResult": { "type": "boolean" },
+            "enabled": { "type": "boolean" },
+            "providerKeys": { "$ref": "#/$defs/workspaceProviderKeys" },
+            "providerBinding": { "$ref": "#/$defs/workspaceProviderBinding" },
+            "apiKey": { "type": "string", "maxLength": 16384 }
+          },
+          "required": ["projectId", "key", "expectedRevision", "action", "id"],
+          "anyOf": [{ "required": ["enabled"] }, { "required": ["notifyOnResult"] }]
         },
-        "count": {
-          "type": "integer",
-          "minimum": 0
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "delegate" },
+            "id": { "type": "string", "maxLength": 180 },
+            "minutes": { "type": "integer", "minimum": 0 },
+            "count": { "type": "integer", "minimum": 0 },
+            "apiKey": { "type": "string", "maxLength": 16384 },
+            "providerBinding": { "$ref": "#/$defs/workspaceProviderBinding" },
+            "providerKeys": { "$ref": "#/$defs/workspaceProviderKeys" }
+          },
+          "required": ["projectId", "key", "expectedRevision", "action", "id", "minutes", "count"]
         },
-        "minutes": {
-          "type": "integer",
-          "minimum": 0
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "revoke" },
+            "id": { "type": "string", "maxLength": 180 }
+          },
+          "required": ["projectId", "key", "expectedRevision", "action", "id"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "projectId": { "type": "string", "maxLength": 180 },
+            "key": { "type": "string", "maxLength": 240 },
+            "expectedRevision": { "type": "integer", "minimum": 0 },
+            "action": { "const": "toggle" },
+            "id": { "type": "string", "maxLength": 180 }
+          },
+          "required": ["projectId", "key", "expectedRevision", "action", "id"]
         }
-      },
-      "required": [
-        "projectId",
-        "key",
-        "expectedRevision",
-        "action"
       ]
     },
     "result_workspaceApply": {
@@ -5049,6 +6091,18 @@
       "type": "object", "additionalProperties": false, "required": ["locator"], "properties": { "locator": { "type": "string", "format": "uuid" } }
     },
     "result_taskResolve": {
+      "oneOf": [
+        { "$ref": "#/$defs/resolvedTurnNotice" },
+        { "type": "object", "additionalProperties": false, "required": ["workspace"], "properties": {
+          "workspace": { "type": "object", "additionalProperties": false,
+            "required": ["projectId", "topicId", "runId"], "properties": {
+              "projectId": { "$ref": "#/$defs/id" }, "topicId": { "$ref": "#/$defs/id" }, "runId": { "$ref": "#/$defs/id" }
+            }
+          }
+        } }
+      ]
+    },
+    "resolvedTurnNotice": {
       "type": "object", "additionalProperties": false, "required": ["turn", "notice", "actionable"],
       "properties": {
         "turn": { "$ref": "#/$defs/turn" }, "actionable": { "type": "boolean" },
@@ -7128,6 +8182,16 @@
           "type": "object", "required": ["jsonrpc", "id", "method", "params"], "additionalProperties": false,
           "properties": { "jsonrpc": { "$ref": "#/$defs/jsonRpc" }, "id": { "$ref": "#/$defs/requestId" },
             "method": { "const": "workspace/steps" }, "params": { "$ref": "#/$defs/params_workspaceSteps" } }
+        },
+        {
+          "type": "object", "required": ["jsonrpc", "id", "method", "params"], "additionalProperties": false,
+          "properties": { "jsonrpc": { "$ref": "#/$defs/jsonRpc" }, "id": { "$ref": "#/$defs/requestId" },
+            "method": { "const": "workspace/approve" }, "params": { "$ref": "#/$defs/params_workspaceApprove" } }
+        },
+        {
+          "type": "object", "required": ["jsonrpc", "id", "method", "params"], "additionalProperties": false,
+          "properties": { "jsonrpc": { "$ref": "#/$defs/jsonRpc" }, "id": { "$ref": "#/$defs/requestId" },
+            "method": { "const": "workspace/results" }, "params": { "$ref": "#/$defs/params_workspaceResults" } }
         }
       ]
     },
@@ -7322,7 +8386,9 @@
             { "$ref": "#/$defs/result_workspacePreview" },
             { "$ref": "#/$defs/result_workspaceExport" },
             { "$ref": "#/$defs/result_workspaceInbox" },
-            { "$ref": "#/$defs/result_workspaceSteps" }
+            { "$ref": "#/$defs/result_workspaceSteps" },
+            { "$ref": "#/$defs/result_workspaceApprove" },
+            { "$ref": "#/$defs/result_workspaceResults" }
           ]
         }
       }
@@ -7422,7 +8488,14 @@
                     -32023,
                     -32024,
                     -32025,
-                    -32026
+                    -32026,
+                    -32027,
+                    -32028,
+                    -32029,
+                    -32030,
+                    -32031,
+                    -32032,
+                    -32033
                   ]
                 },
                 "message": {
@@ -7439,6 +8512,14 @@
                     },
                     "field": {
                       "type": "string"
+                    },
+                    "reason": {
+                      "type": "string"
+                    },
+                    "upstreamStatus": {
+                      "type": "integer",
+                      "minimum": 100,
+                      "maximum": 599
                     },
                     "currentRevision": {
                       "type": "integer",

@@ -1,7 +1,7 @@
 import type { KeyedMutex } from "../util/keyed-mutex.js";
 import type { Ask, Invocation } from "./model.js";
 import { interruptReview, reviewGrant, reviewPreference, reviewRequest, reviewResult, reviewState, type ReviewGrant } from "./reflection.js";
-import { conflict, field, invalid, type Board, type Credential, type Input } from "./state.js";
+import { conflict, field, invalid, type Board, type Credential, type Input, type Reflection } from "./state.js";
 import { scopeKey, type Scope, type SpaceStore } from "./store.js";
 
 type ReviewJob = { grant: ReviewGrant; controller: AbortController; work: Promise<void>; id: string; analysisOnly: boolean };
@@ -10,6 +10,8 @@ function valid(grant: ReviewGrant, now = Date.now()) {
   return !grant.expiry.aborted && (!grant.policy.until || grant.policy.until > now);
 }
 function hasCalls(grant: ReviewGrant) { return grant.policy.unlimitedCount || grant.policy.remaining > 0; }
+
+function projectGate(scope: Scope) { return `project:${scope.owner}:${scope.projectId}`; }
 
 // At most one idle call on the host. Grants live only in this process. Each result stays on its source run.
 export class IdleReviews {
@@ -60,11 +62,15 @@ export class IdleReviews {
     if (!job || job.grant.scope.owner !== scope.owner) return;
     if (job.grant.scope.projectId === scope.projectId) return this.stopIfDisabled(scope, board);
     // Deleting a shared role in Settings can affect a review running in another project.
-    return () => {
+    return () => this.gates.run(projectGate(job.grant.scope), async () => {
+      if (this.job !== job) return;
       const current = this.store.read(job.grant.scope);
       const stop = this.stopIfDisabled(job.grant.scope, current);
-      if (stop) { this.store.commit(job.grant.scope, current); stop(); }
-    };
+      if (stop) {
+        this.store.commit(job.grant.scope, current, undefined, { maxBytes: Infinity });
+        stop();
+      }
+    });
   }
   stopIfDisabled(scope: Scope, board: Board) {
     const job = this.job;
@@ -87,7 +93,7 @@ export class IdleReviews {
       invalid("select at least one assistant or group");
     }
     const grant = reviewGrant(scope, p, key);
-    return () => this.grants.set(scopeKey(scope), grant);
+    return () => { this.grants.set(scopeKey(scope), grant); };
   }
   async due(now: number) {
     if (this.stopped || !this.grants.size) return;
@@ -102,7 +108,7 @@ export class IdleReviews {
         valid(grant) && !this.busy() &&
         now - Math.max(this.lastActive, grant.lastRun) >= policy.intervalMinutes * 60000;
       if (!idle()) continue;
-      await this.gates.run(scope.owner, async () => {
+      await this.gates.run(projectGate(scope), async () => {
         if (!idle()) return;
         try { await this.authorize(scope); }
         catch { this.revoke(scope); return; }
@@ -117,7 +123,7 @@ export class IdleReviews {
           r.reflection?.status !== "running" && ["completed", "accepted", "failed"].includes(r.status));
         const run = eligible.find(r => !r.reflection) ?? eligible[0];
         if (!run) return;
-        const request = reviewRequest(run, policy, reviewPreference(b, run)!.evolution);
+        const request = reviewRequest(run, policy, reviewPreference(b, run)!.evolution, b);
         grant.attempted.add(run.id);
         grant.lastRun = now;
         if (request.limit < 128) {
@@ -125,7 +131,7 @@ export class IdleReviews {
           this.store.commit(scope, b);
           return;
         }
-        run.reflection = reviewState("running", policy.maxTokens, policy.maxTokens ? "正在分析，暂按上限预留额度。" : "正在分析，等待模型返回用量。");
+        run.reflection = reviewState("running", 0, "正在分析，等待模型返回用量。");
         this.store.commit(scope, b);
         if (!policy.unlimitedCount) policy.remaining--;
         const controller = new AbortController();
@@ -141,14 +147,20 @@ export class IdleReviews {
     const key = scopeKey(scope);
     const signal = AbortSignal.any([controller.signal, grant.expiry, AbortSignal.timeout(120000)]);
     const authorized = () => !signal.aborted && !this.stopped && this.grants.get(key) === grant && valid(grant) && !this.busy();
-    let result;
+    let result: Reflection;
+    let reportedTokens = 0;
     try {
       if (!authorized()) throw new Error("interrupted");
-      const reply = await this.ask(request, signal, grant.credential, scope.owner);
-      result = reviewResult(reply, policy.maxTokens, !!request.analysisOnly);
-    } catch { result = reviewState("failed", policy.maxTokens, "模型未完成，请检查模型与授权。已发出的请求可能产生费用。"); }
+      if (this.limited(this.store.read(scope))) {
+        result = reviewState("failed", 0, "工作空间已满，未保存复盘结果。");
+      } else {
+        const reply = await this.ask(request, signal, grant.credential, scope.owner);
+        reportedTokens = reply.tokens;
+        result = reviewResult(reply, policy.maxTokens, !!request.analysisOnly);
+      }
+    } catch { result = reviewState("failed", 0, "模型未完成，请检查模型与授权。已发出的请求可能产生费用。"); }
     const settled = result;
-    await this.gates.run(scope.owner, async () => {
+    await this.gates.run(projectGate(scope), async () => {
       const allowed = authorized() && !!await this.authorize(scope).catch(() => null) && authorized();
       if (!hasCalls(grant) && this.grants.get(key) === grant) this.grants.delete(key);
       const b = this.store.read(scope);
@@ -156,8 +168,8 @@ export class IdleReviews {
       if (run?.reflection?.status !== "running") return;
       const prefs = reviewPreference(b, run);
       run.reflection = allowed && prefs?.review && (prefs.evolution || request.analysisOnly) ? settled :
-        reviewState("interrupted", settled.tokens, "前台工作开始、调用超时或授权结束，复盘中断。");
-      if (Buffer.byteLength(JSON.stringify(b)) > 640000) run.reflection = reviewState("failed", settled.tokens, "工作空间已满，未保存复盘结果。");
+        reviewState("interrupted", reportedTokens, "前台工作开始、调用超时或授权结束，复盘中断。");
+      if (Buffer.byteLength(JSON.stringify(b)) > 640000) run.reflection = reviewState("failed", reportedTokens, "工作空间已满，未保存复盘结果。");
       this.store.commit(scope, b);
     });
   }

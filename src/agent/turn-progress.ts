@@ -1,5 +1,6 @@
 import type { AgentSession, AgentSessionEvent, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { HostError } from "../errors.js";
+import type { OperationalLogger } from "../util/logger.js";
 
 const limits = { maxRequests: 1000, maxTokens: 100_000_000, maxSeconds: 86_400 };
 export type TurnBudget = Partial<typeof limits>;
@@ -42,7 +43,8 @@ export class TurnMonitor {
   constructor(
     private readonly budget: TurnBudget | undefined,
     private readonly publish: (progress: TurnProgress) => void,
-    private allowMissingUsage = false
+    private allowMissingUsage = false,
+    private readonly logger?: Pick<OperationalLogger, "warn">
   ) {}
 
   updateBudget(budget: TurnBudget, implicitTokenLimit: boolean) {
@@ -119,7 +121,9 @@ export class TurnMonitor {
         this.progress.context = { tokens, contextWindow: context.contextWindow };
       }
     } catch {
-      console.warn("Pi usage statistics unavailable for this history");
+      this.logger?.warn("turn-progress", "Pi usage statistics unavailable for this history", {
+        code: "USAGE_STATS_UNAVAILABLE"
+      });
     }
     this.publish(structuredClone(this.progress));
   }

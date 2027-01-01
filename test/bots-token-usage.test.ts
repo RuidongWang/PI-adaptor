@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { expect, it, vi } from "vitest";
 import { DeterministicAgentDriver } from "../src/agent/driver.js";
@@ -63,13 +64,20 @@ it("keeps contiguous per-device Bots pages across restarts and never substitutes
   expect(db).not.toMatch(/private-device|private-turn|private-session/);
 });
 
-it("attributes one Bots model receipt to the authenticated owner after replay and chat deletion", async () => {
+it("shares host-level Bots model receipts across paired devices after replay and chat deletion", async () => {
   const { project, config } = await projectFixture("bots-usage-host-");
   const host = new HostService(config, new DeterministicAgentDriver());
-  const complete = vi.spyOn(ModelRuntime.prototype, "completeSimple").mockResolvedValue({
-    role: "assistant", api: "openai-completions", provider: "private-service", model: "private-model", timestamp: Date.now(),
-    content: [{ type: "text", text: "private-reply" }], stopReason: "stop",
-    usage: { ...counts, reasoning: 3, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }
+  const complete = vi.spyOn(ModelRuntime.prototype, "streamSimple").mockImplementation(() => {
+    const message: AssistantMessage = {
+      role: "assistant", api: "openai-completions", provider: "private-service", model: "private-model", timestamp: Date.now(),
+      content: [{ type: "text", text: "private-reply" }], stopReason: "stop",
+      usage: { ...counts, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }
+    };
+    const stream = createAssistantMessageEventStream();
+    stream.push({ type: "text_delta", contentIndex: 0, delta: "private-reply", partial: message });
+    stream.push({ type: "done", reason: "stop", message });
+    stream.end(message);
+    return stream;
   });
   try {
     await host.init();
@@ -80,10 +88,12 @@ it("attributes one Bots model receipt to the authenticated owner after replay an
       baseUrl: "http://127.0.0.1:18001/v1", models: [{ id: "private-model", displayName: "Private", contextWindow: 32000,
         maxTokens: 2048, thinkingLevels: [], defaultThinkingLevel: null, supportsImages: false }]
     });
-    expect((await host.initialize({ protocolVersion: "2.0.0" })).capabilities).toMatchObject({ tokenUsage: true, botsTokenUsage: true });
+    expect((await host.initialize({ protocolVersion: "2.0.0" })).capabilities).toMatchObject({
+      tokenUsage: true, botsTokenUsage: true, workspaceHostShared: true, workspaceStreaming: true, workspaceTools: true
+    });
     const read = () => host.handle("workspace/read", { projectId }, owner) as Promise<Board>;
     const topic = await host.handle("workspace/apply", { projectId, key: uuid(), expectedRevision: (await read()).revision,
-      action: "topic", botId: "dev", name: "private-topic" }, owner) as Board;
+      action: "topic", botId: "dev", name: "private-topic", readOnlyTools: false }, owner) as Board;
     const topicId = topic.topics[0]!.id;
     const send = { projectId, key: uuid(), expectedRevision: topic.revision, action: "send", topicId,
       text: "private-prompt", providerId, baseUrl, modelId: "private-model" };
@@ -98,7 +108,7 @@ it("attributes one Bots model receipt to the authenticated owner after replay an
     expect(page).toMatchObject({ after: 0, hasMore: false, entries: [{ source: "bots", partial: false,
       digest: expect.stringMatching(/^[0-9a-f]{64}$/), settledAt: expect.any(String),
       tokens: { input: 10, output: 4, cacheRead: 2, cacheWrite: 1, total: 17 } }] });
-    expect(await host.handle("usage/tokens", bots, other)).toMatchObject({ entries: [] });
+    expect(await host.handle("usage/tokens", bots, other)).toEqual(page);
     expect(await host.handle("usage/tokens", {}, owner)).toMatchObject({ entries: [] });
     await expect(host.handle("usage/tokens", bots, null)).rejects.toMatchObject({ code: "UNAUTHORIZED" });
     for (const params of [{ ...bots, owner: owner.device.deviceId }, { source: "all" }, { ...bots, after: -1 }]) {

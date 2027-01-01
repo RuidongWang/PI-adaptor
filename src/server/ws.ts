@@ -7,13 +7,19 @@ import type { DirectConfig } from "../config.js";
 import { HostError, asHostError } from "../errors.js";
 import { validateParams, validRequestId } from "./contract.js";
 import { loadDirectTlsIdentity, type DirectTlsIdentity } from "../security/direct-tls.js";
+import type { DeviceRecord } from "../security/tokens.js";
 import { HISTORY_TEXT_CHUNK_BYTES, HostService, SUBSCRIPTION_BYTE_LIMIT, SUBSCRIPTION_EVENT_LIMIT } from "./host-service.js";
 import { MAX_IMAGE_BYTES, MAX_READ_CHUNK_BYTES } from "../media/blob-store.js";
 import type { Cursor, HostEvent } from "../events/journal.js";
 
 const RACP_PATH = "/v1/racp/ws";
 // Keep one bounded lane for media in addition to each subscription's ACK window.
-const SOCKET_BYTE_LIMIT = SUBSCRIPTION_BYTE_LIMIT + 4 * Math.ceil(MAX_READ_CHUNK_BYTES * 4 / 3) + 64 * 1024;
+export const SOCKET_BYTE_LIMIT = SUBSCRIPTION_BYTE_LIMIT + 4 * Math.ceil((MAX_READ_CHUNK_BYTES * 4) / 3) + 64 * 1024;
+const SOCKET_HARD_BYTE_LIMIT = SOCKET_BYTE_LIMIT * 2;
+const SLOW_CLOSE_TERMINATE_MS = 1_000;
+export const MAX_INFLIGHT_RPCS = 16;
+
+const slowCloseTimers = new WeakMap<WebSocket, NodeJS.Timeout>();
 const encodedEvents = new WeakMap<HostEvent, { text: string; bytes: number }>();
 function encodeEvent(event: HostEvent) {
   let frame = encodedEvents.get(event);
@@ -40,11 +46,22 @@ type RegistryEntry = {
   identity: string;
   socket: WebSocket;
   deviceId: string;
+  device?: DeviceRecord;
   listener: ListenerKind;
   credentialHash: string;
+  credentialGeneration?: number;
+  validUntilMs?: number | null;
   subscriptions: Map<string, { safe: Cursor; frames: Array<{ sequence: number; bytes: number }>; bytes: number }>;
 };
 
+function credentialValidUntilMs(device: DeviceRecord, tokenHash: string): number | null {
+  if (device.tokenHash === tokenHash) return null;
+  if (device.previousTokenHash === tokenHash && device.previousValidUntil) {
+    const parsed = Date.parse(device.previousValidUntil);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 0;
+}
 
 /** One registry instance must be shared by both listeners of a HostService. */
 export class SocketDeviceRegistry {
@@ -53,12 +70,23 @@ export class SocketDeviceRegistry {
 
   constructor(private readonly service: HostService) {}
 
-  authenticate(socket: WebSocket, deviceId: string, listener: ListenerKind, credentialHash: string): RegistryEntry | null {
+  authenticate(
+    socket: WebSocket,
+    deviceId: string,
+    listener: ListenerKind,
+    credentialHash: string,
+    device?: DeviceRecord,
+    credentialGeneration?: number
+  ): RegistryEntry | null {
     if (this.releasedSockets.has(socket)) return null;
+    const validUntilMs = device ? credentialValidUntilMs(device, credentialHash) : undefined;
     const existing = this.bySocket.get(socket);
     if (existing) {
       existing.deviceId = deviceId;
       existing.credentialHash = credentialHash;
+      if (device !== undefined) existing.device = device;
+      if (credentialGeneration !== undefined) existing.credentialGeneration = credentialGeneration;
+      if (validUntilMs !== undefined) existing.validUntilMs = validUntilMs;
       return existing;
     }
     const entry: RegistryEntry = {
@@ -67,10 +95,24 @@ export class SocketDeviceRegistry {
       deviceId,
       listener,
       credentialHash,
+      ...(device !== undefined ? { device } : {}),
+      ...(credentialGeneration !== undefined ? { credentialGeneration } : {}),
+      ...(validUntilMs !== undefined ? { validUntilMs } : {}),
       subscriptions: new Map()
     };
     this.bySocket.set(socket, entry);
     return entry;
+  }
+
+  cachedAuth(socket: WebSocket, expectedCredentialHash: string, currentGeneration: number, now = Date.now()): DeviceRecord | null {
+    const entry = this.bySocket.get(socket);
+    if (!entry?.device) return null;
+    if (entry.credentialHash !== expectedCredentialHash) return null;
+    if (entry.credentialGeneration !== currentGeneration) return null;
+    if (entry.validUntilMs !== null && (entry.validUntilMs === undefined || now >= entry.validUntilMs)) {
+      return null;
+    }
+    return entry.device;
   }
 
   addSubscription(socket: WebSocket, subscriptionId: string, safe: Cursor): void {
@@ -86,7 +128,13 @@ export class SocketDeviceRegistry {
     const window = this.bySocket.get(socket)?.subscriptions.get(id);
     if (!window || socket.readyState !== socket.OPEN) return false;
     const { text, bytes } = encodeEvent(event);
-    if (socket.bufferedAmount + bytes > SOCKET_BYTE_LIMIT || window.bytes + bytes > SUBSCRIPTION_BYTE_LIMIT || window.frames.length >= SUBSCRIPTION_EVENT_LIMIT) return false;
+    if (
+      socket.bufferedAmount + bytes > SOCKET_BYTE_LIMIT ||
+      window.bytes + bytes > SUBSCRIPTION_BYTE_LIMIT ||
+      window.frames.length >= SUBSCRIPTION_EVENT_LIMIT
+    ) {
+      return false;
+    }
     socket.send(text);
     if (event.sequence !== undefined) {
       window.frames.push({ sequence: event.sequence, bytes });
@@ -100,9 +148,11 @@ export class SocketDeviceRegistry {
     if (!window || (epoch !== undefined && epoch !== window.safe.epoch)) {
       throw new HostError("CURSOR_EXPIRED", "subscription is no longer active");
     }
-    if (typeof sequence !== "number" || !Number.isSafeInteger(sequence) || sequence < 0) throw new HostError("INVALID_ARGUMENT", "invalid ACK sequence");
+    if (typeof sequence !== "number" || !Number.isSafeInteger(sequence) || sequence < 0) {
+      throw new HostError("INVALID_ARGUMENT", "invalid ACK sequence");
+    }
     if (sequence <= window.safe.sequence) return;
-    const index = window.frames.findIndex(frame => frame.sequence === sequence);
+    const index = window.frames.findIndex((frame) => frame.sequence === sequence);
     if (index < 0) throw new HostError("INVALID_ARGUMENT", "ACK does not refer to a delivered event");
     for (const frame of window.frames.splice(0, index + 1)) window.bytes -= frame.bytes;
     window.safe = { epoch: window.safe.epoch, sequence };
@@ -111,7 +161,11 @@ export class SocketDeviceRegistry {
   closeSlowSubscription(socket: WebSocket, id: string): void {
     const lastSafeCursor = this.bySocket.get(socket)?.subscriptions.get(id)?.safe;
     if (!this.removeSubscription(socket, id)) return;
-    send(socket, { jsonrpc: "2.0", method: "events/closed", params: { subscriptionId: id, code: "CLIENT_TOO_SLOW", message: "refresh subscription", lastSafeCursor } });
+    send(socket, {
+      jsonrpc: "2.0",
+      method: "events/closed",
+      params: { subscriptionId: id, code: "CLIENT_TOO_SLOW", message: "refresh subscription", lastSafeCursor }
+    });
   }
 
   removeSubscription(socket: WebSocket, subscriptionId: string): boolean {
@@ -166,11 +220,35 @@ function credentialHash(token: string): string {
   return createHash("sha256").update(token).digest("hex");
 }
 
+function scheduleSlowTerminate(socket: WebSocket): void {
+  if (slowCloseTimers.has(socket)) return;
+  const timer = setTimeout(() => {
+    slowCloseTimers.delete(socket);
+    if (socket.readyState !== socket.CLOSED) socket.terminate();
+  }, SLOW_CLOSE_TERMINATE_MS);
+  timer.unref();
+  slowCloseTimers.set(socket, timer);
+  socket.once("close", () => {
+    clearTimeout(timer);
+    slowCloseTimers.delete(socket);
+  });
+}
+
 function send(socket: WebSocket, value: unknown): void {
   if (socket.readyState !== socket.OPEN) return;
   const frame = JSON.stringify(value);
   if (socket.bufferedAmount + Buffer.byteLength(frame) > SOCKET_BYTE_LIMIT) {
+    if (socket.bufferedAmount >= SOCKET_HARD_BYTE_LIMIT) {
+      const existing = slowCloseTimers.get(socket);
+      if (existing) {
+        clearTimeout(existing);
+        slowCloseTimers.delete(socket);
+      }
+      socket.terminate();
+      return;
+    }
     socket.close(1013, "client too slow");
+    scheduleSlowTerminate(socket);
     return;
   }
   socket.send(frame);
@@ -201,6 +279,10 @@ export async function startWebSocketServer(
     port,
     maxPayload: 1024 * 1024,
     verifyClient: (info, done) => {
+      if (info.req.headers.origin !== undefined) {
+        done(false, 403, "Forbidden");
+        return;
+      }
       if (info.req.url === RACP_PATH) {
         done(true);
         return;
@@ -214,7 +296,10 @@ export async function startWebSocketServer(
   });
   const sockets = new Set<WebSocket>();
   server.on("connection", (socket, request) => {
-    if (sockets.size >= 64) { socket.terminate(); return; }
+    if (sockets.size >= 64) {
+      socket.terminate();
+      return;
+    }
     sockets.add(socket);
     attachConnection(service, registry, socket, tokenFrom(request), "loopback", { count: 240, windowMs: 10_000 });
     socket.on("close", () => sockets.delete(socket));
@@ -223,7 +308,15 @@ export async function startWebSocketServer(
     port: (server.address() as { port: number }).port,
     async close() {
       for (const socket of sockets) socket.close();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      const force = setTimeout(() => {
+        for (const socket of sockets) socket.terminate();
+      }, 1_000);
+      force.unref();
+      try {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      } finally {
+        clearTimeout(force);
+      }
     }
   };
 }
@@ -289,7 +382,7 @@ function validWebSocketKey(value: string | undefined): boolean {
 
 function supportsProtocol(request: IncomingMessage): boolean {
   const raw = request.headers["sec-websocket-protocol"];
-  const values = raw?.split(",").map(value => value.trim()).filter(Boolean);
+  const values = raw?.split(",").map((value) => value.trim()).filter(Boolean);
   return values?.length === 1 && values[0] === V2_PROTOCOL;
 }
 
@@ -360,11 +453,6 @@ type DirectConnectionState = {
   timeout: NodeJS.Timeout | undefined;
 };
 
-function connectionKey(socket: Duplex): string {
-  const remote = socket as Duplex & { remoteAddress?: string; remotePort?: number };
-  return `${remote.remoteAddress ?? "unknown"}:${remote.remotePort ?? 0}`;
-}
-
 export async function startDirectWebSocketServer(
   service: HostService,
   config: DirectConfig,
@@ -373,25 +461,25 @@ export async function startDirectWebSocketServer(
   if (!config.enabled || !config.host) throw new Error("direct listener requires enabled config and an explicit host");
   const identity = await loadDirectTlsIdentity(config);
   const sockets = new Set<WebSocket>();
-  const pending = new Map<string, DirectConnectionState>();
-  const authenticatedRaw = new Map<string, Duplex>();
+  const connectionStates = new WeakMap<Duplex, DirectConnectionState>();
+  const pendingStates = new Set<DirectConnectionState>();
+  const authenticatedRaw = new Set<Duplex>();
   const rateLimit = { count: config.messageRateCount, windowMs: config.messageRateWindowMs };
   const preAuthLimiter = new DirectPreAuthRateLimiter(rateLimit);
   const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
+
   const clearTimer = (state: DirectConnectionState) => {
     if (state.timeout) clearTimeout(state.timeout);
     state.timeout = undefined;
   };
-  const cleanupConnection = (key: string, state: DirectConnectionState, socket: Duplex) => {
+  const cleanupPending = (state: DirectConnectionState) => {
     clearTimer(state);
-    if (pending.get(key) === state) pending.delete(key);
-    if (authenticatedRaw.get(key) === socket) authenticatedRaw.delete(key);
+    pendingStates.delete(state);
   };
   const reject = (socket: Duplex, status: number, code: string, reason?: string, retryAfterMs?: number) => {
-    const key = connectionKey(socket);
-    const state = pending.get(key);
-    if (authenticatedRaw.has(key) || state?.upgraded || state?.responded) {
-      if (state) cleanupConnection(key, state, socket);
+    const state = connectionStates.get(socket);
+    if (authenticatedRaw.has(socket) || state?.upgraded || state?.responded) {
+      if (state) cleanupPending(state);
       socket.destroy();
       return;
     }
@@ -405,60 +493,76 @@ export async function startDirectWebSocketServer(
       code,
       reason,
       retryAfterMs,
-      state ? () => cleanupConnection(key, state, socket) : undefined
+      state ? () => cleanupPending(state) : undefined
     );
   };
 
-  const httpsServer = createHttpsServer({
-    cert: identity.certificatePem,
-    key: identity.privateKeyPem
-  }, (request, response) => {
-    const key = connectionKey(request.socket);
-    const state = pending.get(key);
-    if (state) {
-      state.responded = true;
-      clearTimer(state);
+  const httpsServer = createHttpsServer(
+    {
+      cert: identity.certificatePem,
+      key: identity.privateKeyPem
+    },
+    (request, response) => {
+      const state = connectionStates.get(request.socket);
+      if (state) {
+        state.responded = true;
+        clearTimer(state);
+      }
+      const onComplete = state ? () => cleanupPending(state) : undefined;
+      const remote = request.socket.remoteAddress ?? "unknown";
+      const admission = preAuthLimiter.consume(remote);
+      if (!admission.allowed) {
+        respondHttp(response, 429, "RATE_LIMITED", "message_rate", admission.retryAfterMs, onComplete);
+        return;
+      }
+      if (request.url !== RACP_PATH) {
+        respondHttp(response, 404, "NOT_FOUND", undefined, undefined, onComplete);
+      } else {
+        respondHttp(response, 426, "UPGRADE_REQUIRED", undefined, undefined, onComplete);
+      }
     }
-    const onComplete = state ? () => cleanupConnection(key, state, request.socket) : undefined;
-    if (request.url !== RACP_PATH) {
-      respondHttp(response, 404, "NOT_FOUND", undefined, undefined, onComplete);
-    } else {
-      respondHttp(response, 426, "UPGRADE_REQUIRED", undefined, undefined, onComplete);
-    }
-  });
-  httpsServer.on("connection", (socket) => {
-    const key = connectionKey(socket);
-    const admitted = authenticatedRaw.size + [...pending.values()].filter((state) => state.admitted).length < config.maxConnections;
+  );
+  httpsServer.on("connection", (rawSocket) => {
+    const admitted = authenticatedRaw.size + pendingStates.size < config.maxConnections;
     if (!admitted) {
       // The contract allows pre-101 TCP/TLS abortion. Do not let overflow sockets
       // allocate TLS or timer state beyond N while waiting for an Upgrade or T.
-      socket.destroy();
+      rawSocket.destroy();
       return;
     }
-    const state: DirectConnectionState = { socket, admitted, secure: false, upgraded: false, responded: false, timeout: undefined };
-    pending.set(key, state);
+    const state: DirectConnectionState = {
+      socket: rawSocket,
+      admitted: true,
+      secure: false,
+      upgraded: false,
+      responded: false,
+      timeout: undefined
+    };
+    pendingStates.add(state);
+    connectionStates.set(rawSocket, state);
     state.timeout = setTimeout(() => {
       if (state.upgraded || state.responded || state.socket.destroyed) return;
       if (state.secure) {
         reject(state.socket, 429, "RATE_LIMITED", "authentication_timeout", 1000);
       } else {
-        cleanupConnection(key, state, state.socket);
+        cleanupPending(state);
         state.socket.destroy();
       }
     }, config.unauthenticatedTimeoutMs);
     state.timeout.unref();
-    socket.once("close", () => cleanupConnection(key, state, socket));
+    rawSocket.once("close", () => cleanupPending(state));
   });
-  httpsServer.on("secureConnection", (socket) => {
-    const key = connectionKey(socket);
-    const state = pending.get(key);
-    if (!state) {
-      socket.destroy();
+  httpsServer.on("secureConnection", (tlsSocket) => {
+    const parent = (tlsSocket as Duplex & { _parent?: Duplex })._parent;
+    const state = (parent ? connectionStates.get(parent) : undefined) ?? connectionStates.get(tlsSocket);
+    if (!state || !pendingStates.has(state)) {
+      tlsSocket.destroy();
       return;
     }
-    state.socket = socket;
+    state.socket = tlsSocket;
     state.secure = true;
-    socket.once("close", () => cleanupConnection(key, state, socket));
+    connectionStates.set(tlsSocket, state);
+    tlsSocket.once("close", () => cleanupPending(state));
     // N is rejected by the explicit upgrade handler once an HTTP response is safe.
   });
   httpsServer.on("clientError", (_error, socket) => socket.destroy());
@@ -484,9 +588,8 @@ export async function startDirectWebSocketServer(
           reject(socket, 400, "PROTOCOL_MISMATCH");
           return;
         }
-        const key = connectionKey(socket);
-        const state = pending.get(key);
-        if (!state?.admitted) {
+        const state = connectionStates.get(socket);
+        if (!state?.admitted || !pendingStates.has(state)) {
           reject(socket, 429, "RATE_LIMITED", "connection_limit", 1000);
           return;
         }
@@ -501,7 +604,8 @@ export async function startDirectWebSocketServer(
           reject(socket, 401, "UNAUTHORIZED");
           return;
         }
-        let device;
+        const generationBefore = service.tokens.credentialGeneration;
+        let device: DeviceRecord;
         try {
           device = await service.authenticateDevice(token);
         } catch (error) {
@@ -513,20 +617,23 @@ export async function startDirectWebSocketServer(
           return;
         }
         if (socket.destroyed || !socket.writable || state.responded) {
+          cleanupPending(state);
           socket.destroy();
           return;
         }
         state.upgraded = true;
         state.socket = socket;
-        cleanupConnection(key, state, socket);
-        authenticatedRaw.set(key, socket);
+        cleanupPending(state);
+        authenticatedRaw.add(socket);
+        socket.once("close", () => authenticatedRaw.delete(socket));
+        const digest = credentialHash(token);
         wss.handleUpgrade(request, socket, head, (webSocket) => {
           sockets.add(webSocket);
           webSocket.once("close", () => {
             sockets.delete(webSocket);
-            if (authenticatedRaw.get(key) === socket) authenticatedRaw.delete(key);
+            authenticatedRaw.delete(socket);
           });
-          registry.authenticate(webSocket, device.deviceId, "direct", credentialHash(token));
+          registry.authenticate(webSocket, device.deviceId, "direct", digest, device, generationBefore);
           attachConnection(service, registry, webSocket, token, "direct", rateLimit);
         });
       } catch {
@@ -545,10 +652,11 @@ export async function startDirectWebSocketServer(
       });
     });
   } catch (error) {
-    for (const state of pending.values()) {
+    for (const state of pendingStates) {
       clearTimer(state);
       state.socket.destroy();
     }
+    pendingStates.clear();
     wss.close();
     throw error;
   }
@@ -561,12 +669,12 @@ export async function startDirectWebSocketServer(
     close() {
       closePromise ??= (async () => {
         for (const socket of sockets) socket.close();
-        for (const state of pending.values()) {
+        for (const state of pendingStates) {
           clearTimer(state);
           state.socket.destroy();
         }
-        for (const socket of authenticatedRaw.values()) socket.destroy();
-        pending.clear();
+        for (const socket of authenticatedRaw) socket.destroy();
+        pendingStates.clear();
         authenticatedRaw.clear();
         preAuthLimiter.clear();
         await new Promise<void>((resolve) => wss.close(() => resolve()));
@@ -588,16 +696,27 @@ function attachConnection(
   socket.on("error", () => undefined);
   let awaitingPong = false;
   const heartbeat = setInterval(() => {
-    if (awaitingPong || socket.readyState !== socket.OPEN) { socket.terminate(); return; }
+    if (awaitingPong || socket.readyState !== socket.OPEN) {
+      socket.terminate();
+      return;
+    }
     awaitingPong = true;
     socket.ping();
   }, 30_000);
   heartbeat.unref();
-  socket.on("pong", () => { awaitingPong = false; });
-  socket.on("close", () => { clearInterval(heartbeat); registry.release(socket); });
-  const handshake = listener === "direct" ? { stage: "initialize" } as DirectHandshake : undefined;
+  socket.on("pong", () => {
+    awaitingPong = false;
+  });
+  socket.on("close", () => {
+    clearInterval(heartbeat);
+    registry.release(socket);
+  });
+  const tokenDigest = token ? credentialHash(token) : null;
+  const handshake = listener === "direct" ? ({ stage: "initialize" } as DirectHandshake) : undefined;
   const window: FixedWindow = { startedAt: Date.now(), count: 0 };
   const mediaWindow: MediaWindow = { startedAt: Date.now(), count: 0, bytes: 0, active: 0 };
+  let inFlightRpcs = 0;
+
   socket.on("message", (raw, isBinary) => {
     if (isBinary) {
       socket.close(1003, "text frames only");
@@ -605,7 +724,11 @@ function attachConnection(
     }
     const text = raw.toString();
     let frame: RequestFrame | undefined;
-    try { frame = JSON.parse(text) as RequestFrame; } catch { /* handled as a parse error below */ }
+    try {
+      frame = JSON.parse(text) as RequestFrame;
+    } catch {
+      /* handled as a parse error below */
+    }
     const method = frame?.jsonrpc === "2.0" && (!handshake || handshake.stage === "ready") ? frame.method : undefined;
     const params = frame?.params as { textRange?: unknown; length?: unknown } | undefined;
     const isHistoryChunk = method === "approval/read" || (method === "session/history" && params?.textRange !== undefined);
@@ -625,7 +748,9 @@ function attachConnection(
       }
       mediaWindow.bytes += bytes;
       mediaWindow.active++;
-      void handleMessage(service, registry, socket, token, frame, listener, handshake).finally(() => { mediaWindow.active--; });
+      void handleMessage(service, registry, socket, token, tokenDigest, frame, listener, handshake).finally(() => {
+        mediaWindow.active--;
+      });
       return;
     }
     const rate = consumeFixedWindow(window, rateLimit);
@@ -635,8 +760,37 @@ function attachConnection(
       if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(response), () => socket.close(1008, "rate limited"));
       return;
     }
-    void handleMessage(service, registry, socket, token, frame, listener, handshake);
+    if (inFlightRpcs >= MAX_INFLIGHT_RPCS) {
+      const id = typeof frame?.id === "string" || typeof frame?.id === "number" ? frame.id : null;
+      send(socket, new HostError("RATE_LIMITED", "too many in-flight requests", { retryAfterMs: 100 }).toJSONRPC(id));
+      return;
+    }
+    inFlightRpcs++;
+    void handleMessage(service, registry, socket, token, tokenDigest, frame, listener, handshake).finally(() => {
+      inFlightRpcs--;
+    });
   });
+}
+
+async function resolveSocketAuth(
+  service: HostService,
+  registry: SocketDeviceRegistry,
+  socket: WebSocket,
+  token: string,
+  tokenDigest: string,
+  listener: ListenerKind
+): Promise<{ device: DeviceRecord } | null> {
+  const currentGeneration = service.tokens.credentialGeneration;
+  const cached = registry.cachedAuth(socket, tokenDigest, currentGeneration);
+  if (cached) {
+    service.tokens.noteDeviceUsed(cached.deviceId, cached.lastUsedAt);
+    return { device: cached };
+  }
+  const generationBefore = service.tokens.credentialGeneration;
+  const device = await service.authenticateDevice(token);
+  if (socket.readyState !== socket.OPEN) return null;
+  registry.authenticate(socket, device.deviceId, listener, tokenDigest, device, generationBefore);
+  return { device };
 }
 
 async function handleMessage(
@@ -644,6 +798,7 @@ async function handleMessage(
   registry: SocketDeviceRegistry,
   socket: WebSocket,
   token: string | null,
+  tokenDigest: string | null,
   frame: RequestFrame | undefined,
   listener: ListenerKind,
   handshake?: DirectHandshake
@@ -656,8 +811,14 @@ async function handleMessage(
     });
     return;
   }
-  if (!frame || typeof frame !== "object" || Array.isArray(frame) || frame.jsonrpc !== "2.0" || typeof frame.method !== "string"
-    || (frame.method !== "notifications/initialized" && !validRequestId(frame.id))) {
+  if (
+    !frame ||
+    typeof frame !== "object" ||
+    Array.isArray(frame) ||
+    frame.jsonrpc !== "2.0" ||
+    typeof frame.method !== "string" ||
+    (frame.method !== "notifications/initialized" && !validRequestId(frame.id))
+  ) {
     send(socket, {
       jsonrpc: "2.0",
       id: validRequestId(frame?.id) ? frame.id : null,
@@ -668,10 +829,9 @@ async function handleMessage(
   try {
     let auth = null;
     if (listener === "direct") {
-      if (!token) throw new HostError("UNAUTHORIZED", "a device token is required");
-      auth = { device: await service.authenticateDevice(token) };
-      if (socket.readyState !== socket.OPEN) return;
-      registry.authenticate(socket, auth.device.deviceId, "direct", credentialHash(token));
+      if (!token || !tokenDigest) throw new HostError("UNAUTHORIZED", "a device token is required");
+      auth = await resolveSocketAuth(service, registry, socket, token, tokenDigest, "direct");
+      if (!auth) return;
       if (frame.method === "connection/pair") {
         const response = new HostError("FORBIDDEN", "pairing is forbidden on the direct listener").toJSONRPC(frame.id ?? null);
         if (socket.readyState === socket.OPEN) {
@@ -706,10 +866,9 @@ async function handleMessage(
       }
     } else if (frame.method === "connection/initialize") {
       auth = null;
-    } else if (token && token.startsWith("pdt2.")) {
-      auth = { device: await service.authenticateDevice(token) };
-      if (socket.readyState !== socket.OPEN) return;
-      registry.authenticate(socket, auth.device.deviceId, "loopback", credentialHash(token));
+    } else if (token && tokenDigest && token.startsWith("pdt2.")) {
+      auth = await resolveSocketAuth(service, registry, socket, token, tokenDigest, "loopback");
+      if (!auth) return;
     } else if (!token || !token.startsWith("ppt2.")) {
       throw new HostError("UNAUTHORIZED", "a device or pairing token is required");
     }
@@ -777,11 +936,17 @@ async function handleMessage(
         send(socket, { jsonrpc: "2.0", id: frame.id, result });
         subscribed = true;
         for (const event of staged) {
-          if (!registry.sendEvent(socket, id, event)) { registry.closeSlowSubscription(socket, id); break; }
+          if (!registry.sendEvent(socket, id, event)) {
+            registry.closeSlowSubscription(socket, id);
+            break;
+          }
         }
         staged.length = 0;
         return;
-      } catch (error) { registry.removeSubscription(socket, id); throw error; }
+      } catch (error) {
+        registry.removeSubscription(socket, id);
+        throw error;
+      }
     }
     if (frame.method === "events/unsubscribe") {
       const id = (frame.params as { subscriptionId?: unknown } | undefined)?.subscriptionId;

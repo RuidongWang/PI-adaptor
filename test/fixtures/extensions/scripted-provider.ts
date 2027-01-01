@@ -4,7 +4,8 @@ type ToolCall = { name: string; arguments: string };
 
 // Scripted local transport, not a live model. Alternates a tool call and final text.
 export async function scriptedProvider(toolCall: ToolCall | null = { name: "fixture_tool", arguments: "{}" },
-  options: { retryFirst?: boolean; usage?: boolean; replies?: (string | ToolCall | Promise<string | ToolCall>)[] } = {}) {
+  options: { retryFirst?: boolean; usage?: boolean; replies?: (string | ToolCall | Promise<string | ToolCall>)[];
+    chunks?: (text: string) => AsyncIterable<string> } = {}) {
   const bodies: Record<string, unknown>[] = [];
   const server = createServer(async (request, response) => {
     const chunks: Buffer[] = [];
@@ -35,7 +36,10 @@ export async function scriptedProvider(toolCall: ToolCall | null = { name: "fixt
     }
     const tool = typeof reply !== "string";
     const chunk = (delta: unknown, finish: string | null = null) => response.write(`data: ${JSON.stringify({ id: "fixture", object: "chat.completion.chunk", created: 1, model: "fixture", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`);
-    chunk(tool ? { role: "assistant", tool_calls: [{ index: 0, id: "fixture_call", type: "function", function: reply }] } : { role: "assistant", content: reply });
+    if (tool) chunk({ role: "assistant", tool_calls: [{ index: 0, id: "fixture_call", type: "function", function: reply }] });
+    else if (options.chunks) {
+      for await (const content of options.chunks(reply)) chunk({ role: "assistant", content });
+    } else chunk({ role: "assistant", content: reply });
     chunk({}, tool ? "tool_calls" : "stop");
     if (options.usage) response.write(`data: ${JSON.stringify({ id: "fixture", object: "chat.completion.chunk", created: 1, model: "fixture", choices: [], usage: { prompt_tokens: 12, completion_tokens: 5, total_tokens: 17 } })}\n\n`);
     response.end("data: [DONE]\n\n");

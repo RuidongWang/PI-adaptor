@@ -38,7 +38,7 @@ it("invalidates shared projects and providers once per committed change without 
   } finally { await service.shutdown(); }
 });
 
-it("routes live, buffered and replayed workspace changes only to the paired owner", async () => {
+it("broadcasts live, buffered and replayed host-shared workspace changes with projectId to all paired owners", async () => {
   const { config, project } = await projectFixture("workspace-events-");
   let service = new HostService(config, new DeterministicAgentDriver());
   const subscribe = async (auth: AuthContext, after?: Cursor) => service.handle("events/subscribe", { scope: "host", after }, auth) as
@@ -52,19 +52,19 @@ it("routes live, buffered and replayed workspace changes only to the paired owne
     const second = await subscribe(other);
     const live: HostEvent[] = [], buffered: HostEvent[] = [];
     service.setSubscriptionSink(first.subscriptionId, event => live.push(event));
-    const update = (auth: AuthContext) => service.handle("workspace/apply", {
+    await service.handle("workspace/apply", {
       action: "taskBudgetDefaults", key: crypto.randomUUID(), expectedRevision: 0, projectId: "", maxRequests: 10
-    }, auth);
-    await update(owner);
+    }, owner);
     await service.handle("session/create", { projectId: registered.id }, owner);
-    await update(other);
+    await service.handle("workspace/apply", {
+      action: "topic", key: crypto.randomUUID(), expectedRevision: 1, projectId: registered.id, name: "Shared chat", botId: "dev"
+    }, other);
     await service.journal.checkpoint();
     service.setSubscriptionSink(second.subscriptionId, event => buffered.push(event));
-    expect(live.map(event => event.kind)).toEqual(["host.changed", "session.created"]);
-    expect(buffered.map(event => event.kind)).toEqual(["session.created", "host.changed"]);
-    expect(live[1]).toEqual(buffered[0]);
-    expect(live[0]?.sequence).not.toBe(buffered[1]?.sequence);
+    expect(live.map(event => event.kind)).toEqual(["host.changed", "session.created", "host.changed"]);
+    expect(buffered).toEqual(live);
     expect(live[0]?.payload).toEqual({ entities: ["workspace"], revision: 1 });
+    expect(live[2]?.payload).toEqual({ entities: ["workspace"], projectId: registered.id, revision: 2 });
     expect(JSON.stringify([live, buffered])).not.toContain(owner.device.deviceId);
     expect(JSON.stringify([live, buffered])).not.toContain(other.device.deviceId);
     await service.shutdown();

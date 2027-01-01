@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { HostError } from "../errors.js";
 import { KeyedMutex } from "../util/keyed-mutex.js";
 import { syncDirectory, writeJsonFileAtomic } from "../util/json-file.js";
+import type { OperationalLogger } from "../util/logger.js";
 import { addDiagnostic, boundSnapshot, diagnostic, type ExtensionSnapshot, type SnapshotPair } from "./types.js";
 
 const empty = (): SnapshotPair => ({ latestAttempt: null, previousCompleted: null });
@@ -29,7 +30,11 @@ function fileVersion(info: BigIntStats): string {
 export class ExtensionSnapshotStore {
   readonly directory: string;
   private readonly locks = new KeyedMutex();
-  constructor(dataDir: string, private readonly pendingDeletion?: (sessionId: string, version: string) => Promise<boolean>) {
+  constructor(
+    dataDir: string,
+    private readonly pendingDeletion?: (sessionId: string, version: string) => Promise<boolean>,
+    private readonly logger?: Pick<OperationalLogger, "warn">
+  ) {
     this.directory = join(dataDir, "meta", "extensions");
   }
   path(sessionId: string): string { return join(this.directory, `${createHash("sha256").update(sessionId).digest("hex")}.json`); }
@@ -104,7 +109,9 @@ export class ExtensionSnapshotStore {
         pair = await this.get(sessionId);
       } catch (error) {
         if (!(error instanceof HostError) || error.code !== "INTERNAL") throw error;
-        console.warn("Extension snapshot recovery skipped an unreadable session sidecar.");
+        this.logger?.warn("extension-snapshots", "Extension snapshot recovery skipped an unreadable session sidecar", {
+          code: "EXTENSION_SIDECAR_UNREADABLE"
+        });
         continue;
       }
       const latest = pair.latestAttempt;

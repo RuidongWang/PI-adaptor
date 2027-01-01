@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { link, mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { HostError } from "../errors.js";
-import { JsonCommitUncertainError, readJsonFile, syncDirectory, writeJsonFileAtomic } from "../util/json-file.js";
+import { CachedJsonDocument } from "../util/cached-json-document.js";
+import { JsonCommitUncertainError, syncDirectory } from "../util/json-file.js";
 import { uuid } from "../util/id.js";
 import { SerialQueue } from "../util/serial-queue.js";
 
@@ -56,11 +57,18 @@ export class BlobStore {
   private readonly writes = new SerialQueue();
 
   private readonly index: string;
+  private readonly document: CachedJsonDocument<MediaIndex>;
   private readonly staging: string;
   private readonly blobs: string;
 
   constructor(dataDir: string) {
     this.index = join(dataDir, "media", "index.json");
+    this.document = new CachedJsonDocument<MediaIndex>(
+      this.index,
+      () => structuredClone(EMPTY),
+      1,
+      "unsupported media index"
+    );
     this.staging = join(dataDir, "staging");
     this.blobs = join(dataDir, "media", "blobs");
   }
@@ -70,14 +78,16 @@ export class BlobStore {
     await mkdir(this.blobs, { recursive: true, mode: 0o700 });
   }
 
-  private async load(): Promise<MediaIndex> {
-    const value = await readJsonFile<MediaIndex>(this.index, structuredClone(EMPTY));
-    if (value.version !== 1) throw new HostError("INTERNAL", "unsupported media index");
-    return value;
+  private load(): Promise<MediaIndex> {
+    return this.document.load();
   }
 
-  private async save(value: MediaIndex): Promise<void> {
-    await writeJsonFileAtomic(this.index, value, 0o600);
+  private async draft(): Promise<MediaIndex> {
+    return structuredClone(await this.load());
+  }
+
+  private save(value: MediaIndex): Promise<void> {
+    return this.document.save(value);
   }
 
   private partPath(id: string): string {
@@ -101,7 +111,12 @@ export class BlobStore {
 
   async expireUploads(now: Date): Promise<number> {
     return this.writes.run(async () => {
-      const index = await this.load();
+      const current = await this.load();
+      const hasExpired = current.attachments.some(
+        (record) => record.state === "uploading" && record.expiresAt && Date.parse(record.expiresAt) <= now.getTime()
+      );
+      if (!hasExpired) return 0;
+      const index = await this.draft();
       const expired = await this.expireParts(index, now);
       if (expired) await this.save(index);
       return expired;
@@ -111,7 +126,7 @@ export class BlobStore {
   private async readyAttachment(id: string): Promise<AttachmentRecord> {
     const record = (await this.load()).attachments.find((entry) => entry.id === id && entry.state === "ready");
     if (!record || !isSha256Hex(record.sha256)) throw new HostError("NOT_FOUND", "attachment not found");
-    return record;
+    return { ...record };
   }
 
   async readForTurn(id: string, sessionId: string): Promise<{ mimeType: AttachmentRecord["mimeType"]; dataBase64: string }> {
@@ -167,7 +182,7 @@ export class BlobStore {
         throw new HostError("ATTACHMENT_INVALID", "image exceeds 20 MiB or is empty");
       }
       const sha256 = normalizeSha256(input.sha256);
-      const data = await this.load();
+      const data = await this.draft();
       // Expired uploads still occupy disk until GC. Purge them before measuring
       // the quota, and count every remaining staging file regardless of its
       // expiresAt so the budget reflects real disk usage.
@@ -201,18 +216,22 @@ export class BlobStore {
         if (!(error instanceof JsonCommitUncertainError)) await rm(this.partPath(record.id), { force: true });
         throw error;
       }
-      return record;
+      return { ...record };
     });
   }
 
   async appendChunk(id: string, offset: number, dataBase64: string): Promise<number> {
     return this.writes.run(async () => {
-      const index = await this.load();
-      const record = index.attachments.find((entry) => entry.id === id && entry.state === "uploading");
+      const current = await this.load();
+      const record = current.attachments.find((entry) => entry.id === id && entry.state === "uploading");
       if (!record) throw new HostError("ATTACHMENT_INCOMPLETE", "upload not found");
       if (record.expiresAt && Date.parse(record.expiresAt) <= Date.now()) {
-        record.state = "failed";
-        await this.save(index);
+        const index = await this.draft();
+        const mutable = index.attachments.find((entry) => entry.id === id && entry.state === "uploading");
+        if (mutable) {
+          mutable.state = "failed";
+          await this.save(index);
+        }
         await rm(this.partPath(id), { force: true });
         throw new HostError("ATTACHMENT_INCOMPLETE", "upload expired");
       }
@@ -245,18 +264,20 @@ export class BlobStore {
 
   async complete(id: string, expectedSha256: string): Promise<AttachmentRecord> {
     return this.writes.run(async () => {
-      const index = await this.load();
-      const record = index.attachments.find((entry) => entry.id === id);
-      if (!record || (record.state !== "uploading" && record.state !== "ready")) {
+      const current = await this.load();
+      const existing = current.attachments.find((entry) => entry.id === id);
+      if (!existing || (existing.state !== "uploading" && existing.state !== "ready")) {
         throw new HostError("ATTACHMENT_INCOMPLETE", "upload not found");
       }
       const expected = normalizeSha256(expectedSha256);
-      if (record.state === "ready") {
-        await this.verifyReady(record, expected);
+      if (existing.state === "ready") {
+        await this.verifyReady(existing, expected);
         await syncDirectory(dirname(this.index));
         await rm(this.partPath(id), { force: true });
-        return record;
+        return { ...existing };
       }
+      const index = await this.draft();
+      const record = index.attachments.find((entry) => entry.id === id)!;
       if (record.expiresAt && Date.parse(record.expiresAt) <= Date.now()) {
         record.state = "failed";
         await this.save(index);
@@ -302,7 +323,7 @@ export class BlobStore {
         throw error;
       }
       await rm(this.partPath(id), { force: true });
-      return record;
+      return { ...record };
     });
   }
 
@@ -349,7 +370,7 @@ export class BlobStore {
       }
       const digest = createHash("sha256").update(bytes).digest("hex");
       const now = input.now ?? new Date();
-      const data = await this.load();
+      const data = await this.draft();
       const existing = data.attachments.find(
         (entry) =>
           entry.sessionId === input.sessionId &&
@@ -372,7 +393,7 @@ export class BlobStore {
           await syncDirectory(this.blobs);
         } finally { await rm(temporary, { force: true }); }
       }
-      if (existing) return existing;
+      if (existing) return { ...existing };
       const record: AttachmentRecord = {
         id: uuid(),
         sessionId: input.sessionId,
@@ -386,13 +407,13 @@ export class BlobStore {
       };
       data.attachments.push(record);
       await this.save(data);
-      return record;
+      return { ...record };
     });
   }
 
   async deleteSession(sessionId: string): Promise<number> {
     return this.writes.run(async () => {
-      const data = await this.load();
+      const data = await this.draft();
       const hashes = new Set<string>();
       let removed = 0;
       for (const record of data.attachments) {
@@ -403,7 +424,7 @@ export class BlobStore {
         record.state = "deleted";
         removed++;
       }
-      await this.save(data);
+      if (removed) await this.save(data);
       for (const hash of hashes) {
         // 历史索引里可能残留非法 sha256（早期版本未校验），绝不拿它拼路径删除。
         if (!isSha256Hex(hash)) continue;
@@ -426,7 +447,7 @@ export class BlobStore {
       referencedHashesOrNow instanceof Set ? referencedHashesOrNow : new Set<string>();
     const now = referencedHashesOrNow instanceof Date ? referencedHashesOrNow : maybeNow;
     return this.writes.run(async () => {
-      const index = await this.load();
+      const index = await this.draft();
       let removed = 0;
       for (const record of index.attachments) {
         if (record.state === "ready" && !protectedSessions.has(record.sessionId)) {
@@ -440,7 +461,7 @@ export class BlobStore {
           }
         }
       }
-      await this.save(index);
+      if (removed) await this.save(index);
 
       // Clean up orphaned blobs on disk:
       // A blob is kept if ANY record in index with that sha256 is still "ready"
@@ -455,6 +476,34 @@ export class BlobStore {
         if (record.state === "deleted" && !liveHashes.has(record.sha256) && isSha256Hex(record.sha256)) {
           await rm(this.blobPath(record.sha256), { force: true });
         }
+      }
+
+      // Prune expired deleted/failed tombstone entries whose blob files are already gone.
+      const beforeCount = index.attachments.length;
+      const retained: AttachmentRecord[] = [];
+      for (const record of index.attachments) {
+        if ((record.state === "deleted" || record.state === "failed") && !protectedSessions.has(record.sessionId)) {
+          const createdAge = now.getTime() - Date.parse(record.createdAt);
+          const expiryPassed = record.expiresAt ? Date.parse(record.expiresAt) <= now.getTime() : false;
+          const expired = record.state === "failed"
+            ? (expiryPassed || createdAge >= 24 * 60 * 60 * 1000)
+            : (createdAge >= 24 * 60 * 60 * 1000);
+          if (expired && isSha256Hex(record.sha256)) {
+            if (record.state === "failed") {
+              await rm(this.partPath(record.id), { force: true });
+            }
+            const blobGone = await stat(this.blobPath(record.sha256)).then(
+              () => false,
+              (error: NodeJS.ErrnoException) => error.code === "ENOENT"
+            );
+            if (blobGone) continue;
+          }
+        }
+        retained.push(record);
+      }
+      if (retained.length !== beforeCount) {
+        index.attachments = retained;
+        await this.save(index);
       }
       return removed;
     });

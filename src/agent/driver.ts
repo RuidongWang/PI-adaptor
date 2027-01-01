@@ -20,6 +20,7 @@ import { messageText, openNativeSessionForWrite } from "../pi/session-catalog.js
 import { compactionItemFromEntry } from "../pi/session-item-projection.js";
 import { observeMessageCommits } from "../pi/message-commit.js";
 import { uuid } from "../util/id.js";
+import type { OperationalLogger } from "../util/logger.js";
 import { TurnMonitor, type TurnBudget } from "./turn-progress.js";
 import type { ExtensionRegistry } from "../extensions/registry.js";
 import { HOST_APPROVAL_PATH, hostApprovalExtension } from "../extensions/approval.js";
@@ -76,7 +77,7 @@ export type AgentTurnHandle = {
   abort(): Promise<void>;
   wait(): Promise<void>;
   steer?(text: string, event?: string): Promise<boolean>;
-  updatePersistent?(update: PersistentUpdate): Promise<boolean>;
+  updatePersistent?(update: PersistentUpdate, onLateRejection?: () => void): Promise<boolean>;
 };
 
 export interface AgentDriver {
@@ -182,7 +183,10 @@ export class PiAgentDriver implements AgentDriver {
   readonly supportsSteering = true;
   readonly supportsTurnControls = true;
   readonly supportsPersistent = true;
-  constructor(private readonly agentDir: string) {}
+  constructor(
+    private readonly agentDir: string,
+    private readonly logger?: Pick<OperationalLogger, "warn">
+  ) {}
 
   start(request: AgentTurnRequest): AgentTurnHandle {
     const turnId = request.turnId;
@@ -201,7 +205,7 @@ export class PiAgentDriver implements AgentDriver {
     let persistent: PersistentEngine | undefined;
     const monitor = new TurnMonitor(request.budget, progress => {
       request.onEvent({ kind: "agent.progress", payload: { progress } });
-    }, request.implicitTokenLimit);
+    }, request.implicitTokenLimit, this.logger);
     const checkpoint = () => request.onEvent({ kind: "agent.progress", payload: {
       progress: monitor.snapshot(), persistent: structuredClone(request.persistent), budget: { ...request.budget }
     } });

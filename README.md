@@ -40,7 +40,7 @@ are adopted incrementally.
 The main listener binds to `127.0.0.1`. Reach it through the SSH `direct-tcpip`
 tunnel; do not expose that port publicly. Optional direct WSS has a separate TLS listener.
 
-PI-adaptor 0.4.2 advertises optional RACP capabilities including
+PI-adaptor 0.5.0 advertises optional RACP capabilities including
 `sessionPagination` for bounded snapshots, `sessionActivity` for live list state, `turnSteering` for text
 that reaches an existing Pi turn (separate from the follow-up queue), and
 `promptEnhancement` for a draft-only completion with the bound model and no
@@ -73,11 +73,15 @@ A disconnected phone does not interrupt execution. Timers and authenticated even
 
 Since 0.4.0, PI-IOS discovers the optional `workspace` capability. An owner device gets a separate board for each accessible project. A discussion is not an execution grant. Private and group messages, explicit memory, reusable teams and scheduled drafts do not add entries to a Pi session. The workspace stores content in the service data directory, so protect that directory and its backups.
 
-The tool-free model path supports independent text drafts, a merge and separate verification and review. Final confirmation applies only to the reviewed content. The host never overwrites a pre-existing file and never starts shell commands from a role, template or check. A routine normally creates a draft. Document-only delegation is optional, bounded and held in memory until expiry, revocation, exhaustion or restart. See [workspace methods and limits](docs/api/pi-adaptor.md#84-bot-工作空间).
+In 0.5.0, paired owners share the Bot library and workspace history for accessible projects. PI-IOS can stream Bot replies, show tool activity and request approval. Text-only tasks use independent drafts, a merge and separate verification and review. Final confirmation applies only to the reviewed content.
+
+Choose tool permissions carefully. In direct delivery mode, **full access** lets the agent run commands and change files outside the project with the service account's permissions, without individual approvals. Proposal mode restricts these tools to read-only access.
+
+Team schedules create drafts by default. Optional document-only delegation stays in memory until expiry, revocation, exhaustion or restart. With `workspaceRoutineEdit`, owners can edit a team or single-Bot schedule while it runs. Changes apply to future runs, keep paused schedules paused and invalidate unused team delegation. See [workspace methods and limits](docs/api/pi-adaptor.md#84-bot-工作空间).
 
 ## Release and install
 
-Before upgrading to 0.4.2, finish active turns, stop the service and back up the entire data directory. Include any custom session directories. On first startup, the service adds workspace tables and, if necessary, imports previous turn and idempotency records into `data/meta/host-state.sqlite`. The retained JSON files only contain pre-upgrade state. If you roll back, restore the corresponding backup with the service stopped.
+Before upgrading to 0.5.0, finish active turns, stop the service and back up the entire data directory. Include any custom session directories. On first startup, the service adds workspace tables and, if necessary, imports previous turn and idempotency records into `data/meta/host-state.sqlite`. The retained JSON files only contain pre-upgrade state. If you roll back, restore the corresponding backup with the service stopped.
 
 New project registration and directory browsing default to the service account’s home directory. Set `projectRoot` in `config.json` to an absolute path for projects stored elsewhere. Service data and credentials stay private.
 
@@ -87,21 +91,21 @@ The headless Linux packages do not require X11. The bundler removes the TUI’s 
 # Version comes from package.json (single source); the script refuses to build
 # bytes whose runtime version differs from host-release.json.
 scripts/build-release.sh
-# -> release/pi-adaptor-0.4.2-linux-x64.tar.gz(+.sha256)
-# -> release/pi-adaptor-0.4.2-linux-arm64.tar.gz(+.sha256)
+# -> release/pi-adaptor-0.5.0-linux-x64.tar.gz(+.sha256)
+# -> release/pi-adaptor-0.5.0-linux-arm64.tar.gz(+.sha256)
 
 # The immutable release directory includes the full asset SHA-256.
 scripts/install.sh --install \
-  --bundle /absolute/path/pi-adaptor-0.4.2-linux-arm64 \
+  --bundle /absolute/path/pi-adaptor-0.5.0-linux-arm64 \
   --home "$HOME/.pi-adaptor" \
-  --version 0.4.2 \
+  --version 0.5.0 \
   --target linux-arm64 \
   --asset-sha256 <64-lowercase-hex> \
   --manifest-sha256 <64-lowercase-hex>
 ```
 
 `install.sh` publishes into
-`~/.pi-adaptor/releases/0.4.2-<full asset sha256>` and atomically replaces
+`~/.pi-adaptor/releases/0.5.0-<full asset sha256>` and atomically replaces
 `~/.pi-adaptor/current`. It also implements `--verify` and `--rollback` as
 defined in `docs/api/pi-adaptor-install-release.md`. The generated bootstrap
 uses the architecture-specific tarball selected from the server's `uname -m`.
@@ -123,11 +127,11 @@ jq '{step,status,error}' "$HOME/.pi-adaptor/.bootstrap/state.json"
 ```
 
 The expected active directory ends in
-`releases/0.4.2-<full asset sha256>`, the package is
-`@pi-ios/pi-adaptor 0.4.2`, the unit is active, and `ExecStart` contains
+`releases/0.5.0-<full asset sha256>`, the package is
+`@pi-ios/pi-adaptor 0.5.0`, the unit is active, and `ExecStart` contains
 `~/.pi-adaptor/current/dist/main.js`. A successful bootstrap state also has
 `status=ok` and an `error=null`; the app should report RACP
-`server.name=pi-adaptor` and `server.version=0.4.2`.
+`server.name=pi-adaptor` and `server.version=0.5.0`.
 
 ### Publishing
 
@@ -182,7 +186,11 @@ Reminders are **off by default** and require both an administrator configuration
 }
 ```
 
-Restart the test Host, reconnect PI-IOS and enable the separate Bark toggle. Only turns submitted by this device are eligible. HTTPS POSTs go to `https://api.day.app/push` without redirects. Bark receives its device key, generic status text and a link with a pseudonymous binding tag and a random locator. No project path, command, source, model key or PI-adaptor credential is sent. The link cannot approve a tool. Server-side retries are bounded; HTTP acceptance is not proof of delivery. Disable the toggle to clear pending deliveries and invalidate links. Remove the configuration and restart to disable the transport. Re-pairing requires updating the device ID and opting in again.
+Restart the test Host, reconnect PI-IOS and enable the separate Bark toggle. Session reminders cover turns submitted by this device. The same device can receive results from shared single-Bot schedules when the schedule also has result notifications enabled. HTTPS POSTs go to `https://api.day.app/push` without redirects. Bark receives its device key, generic status text and a link with a pseudonymous binding tag and a random locator. The payload omits the goal, reply, project path, command, source, model key and PI-adaptor credentials. The link cannot approve a tool. The server limits retries. HTTP acceptance does not guarantee delivery. Disable the toggle to clear pending deliveries and invalidate links. Remove the configuration and restart to disable the transport. Re-pairing requires updating the device ID and opting in again.
+
+Single-Bot schedules require `workspaceSoloRoutines`. The Host checks due times every 15 seconds and posts each result to the bot’s bound private conversation. The schedule can run while the phone is offline. API keys stay in process memory for the authorized schedule. Restarting the Host pauses schedules that need keys until an owner supplies credentials again. The Host records an interrupted occurrence as failed and leaves completed tool operations in place. Muting reminders keeps chat delivery enabled.
+
+With `workspaceRoutineRunNow`, a paired owner can run an enabled or paused schedule once using credentials supplied for that invocation. This leaves the next scheduled time, cadence, stored authorization and team delegation count unchanged. The Host defers a due occurrence while a manual run is active, then resumes scheduling from the original time. Single-Bot results go to the same private chat. Team runs follow the usual acceptance flow.
 
 Reports compare eligible Git file metadata, not file contents. Changes during concurrent work are not attributable to a particular agent. Vitest verification requires a direct `vitest run … --reporter=json` invocation, e.g. `pnpm exec vitest run test/example.test.ts --reporter=json`, with complete structured tool output. The Host never runs additional tests to generate reports. See `docs/api/pi-adaptor.md` §8.1.2 for limits.
 

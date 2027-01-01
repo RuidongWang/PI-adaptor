@@ -25,6 +25,7 @@ export type IdempotencyRecord = {
 type IdempotencyFile = { version: 1; records: IdempotencyRecord[] };
 
 export const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
+export const EXPIRED_IDEMPOTENCY_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_RECORDS = 5000;
 
 /** Deterministic JSON encoding so two equivalent param objects share a digest. */
@@ -71,8 +72,17 @@ function expired(): never {
 
 export class IdempotencyStore {
   private readonly state: HostState;
+  private readonly ownsState: boolean;
   private readonly requests = new KeyedMutex();
-  constructor(dataDir: string) { this.state = new HostState(dataDir); }
+  constructor(dataDirOrState: string | HostState) {
+    if (typeof dataDirOrState === "string") {
+      this.state = new HostState(dataDirOrState);
+      this.ownsState = true;
+    } else {
+      this.state = dataDirOrState;
+      this.ownsState = false;
+    }
+  }
 
   private database() {
     return this.state.open("idempotency", (db, legacy) => {
@@ -80,8 +90,9 @@ export class IdempotencyStore {
       if (existsSync(oldIndex)) {
         const old = new DatabaseSync(oldIndex, { readOnly: true });
         try {
-          const archive = db.prepare("INSERT OR IGNORE INTO expired VALUES (?)");
-          for (const row of old.prepare("SELECT identity FROM expired").iterate()) archive.run(row.identity as Uint8Array);
+          const importedAt = Date.now();
+          const archive = db.prepare("INSERT OR IGNORE INTO expired(identity, expired_at) VALUES (?, ?)");
+          for (const row of old.prepare("SELECT identity FROM expired").iterate()) archive.run(row.identity as Uint8Array, importedAt);
         } finally { old.close(); }
       }
       if (legacy === undefined) return;
@@ -100,7 +111,13 @@ export class IdempotencyStore {
     });
   }
 
-  close(): void { this.state.close(); }
+  close(): void { if (this.ownsState) this.state.close(); }
+
+  pruneExpired(now = new Date(), retentionMs = EXPIRED_IDEMPOTENCY_RETENTION_MS): number {
+    const db = this.database();
+    const cutoff = now.getTime() - retentionMs;
+    return Number(db.prepare("DELETE FROM expired WHERE expired_at < ?").run(cutoff).changes);
+  }
 
   async lookupTurn(deviceId: string, sessionId: string, key: string): Promise<string | null> {
     const row = this.database().prepare(
@@ -125,12 +142,12 @@ export class IdempotencyStore {
       if (db.prepare("SELECT 1 FROM expired WHERE identity=?").get(proof.identity)) expired();
       const stale = db.prepare("SELECT identity FROM receipts WHERE created_at<?").all(cutoff);
       if (stale.length) {
-        const archive = db.prepare("INSERT OR IGNORE INTO expired VALUES (?)");
+        const archive = db.prepare("INSERT OR IGNORE INTO expired(identity, expired_at) VALUES (?, ?)");
         const remove = db.prepare("DELETE FROM receipts WHERE identity=?");
         for (const row of stale) {
           const id = Buffer.from(row.identity as Uint8Array);
           if (this.requests.has(id.toString("hex"))) continue;
-          archive.run(id);
+          archive.run(id, now.getTime());
           remove.run(id);
         }
       }

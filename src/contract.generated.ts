@@ -68,7 +68,9 @@ export const methodParams = {
   "workspace/preview": "params_workspacePreview",
   "workspace/export": "params_workspaceExport",
   "workspace/inbox": "params_workspaceInbox",
-  "workspace/steps": "params_workspaceSteps"
+  "workspace/steps": "params_workspaceSteps",
+  "workspace/approve": "params_workspaceApprove",
+  "workspace/results": "params_workspaceResults"
 } as const;
 export const definitions = {
   "params_extensionList": {
@@ -1888,39 +1890,82 @@ export const definitions = {
     "additionalProperties": false
   },
   "params_projectFiles": {
-    "type": "object",
-    "properties": {
-      "sessionId": {
-        "$ref": "#/$defs/id"
+    "oneOf": [
+      {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "$ref": "#/$defs/id"
+          },
+          "query": {
+            "type": "string",
+            "maxLength": 256
+          }
+        },
+        "required": [
+          "sessionId",
+          "query"
+        ],
+        "additionalProperties": false
       },
-      "query": {
-        "type": "string",
-        "maxLength": 256
+      {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "$ref": "#/$defs/id"
+          },
+          "query": {
+            "type": "string",
+            "maxLength": 256
+          }
+        },
+        "required": [
+          "projectId",
+          "query"
+        ],
+        "additionalProperties": false
       }
-    },
-    "required": [
-      "sessionId",
-      "query"
-    ],
-    "additionalProperties": false
+    ]
   },
   "params_projectPreview": {
-    "type": "object",
-    "properties": {
-      "sessionId": {
-        "$ref": "#/$defs/id"
+    "oneOf": [
+      {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "$ref": "#/$defs/id"
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          }
+        },
+        "required": [
+          "sessionId",
+          "path"
+        ],
+        "additionalProperties": false
       },
-      "path": {
-        "type": "string",
-        "minLength": 1,
-        "maxLength": 1024
+      {
+        "type": "object",
+        "properties": {
+          "projectId": {
+            "$ref": "#/$defs/id"
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          }
+        },
+        "required": [
+          "projectId",
+          "path"
+        ],
+        "additionalProperties": false
       }
-    },
-    "required": [
-      "sessionId",
-      "path"
-    ],
-    "additionalProperties": false
+    ]
   },
   "params_turnList": {
     "type": "object",
@@ -2058,124 +2103,42 @@ export const definitions = {
     ]
   },
   "params_workspaceApply": {
-    "type": "object",
-    "additionalProperties": false,
-    "properties": {
-      "projectId": {
-        "type": "string",
-        "maxLength": 180
-      },
-      "key": {
-        "type": "string",
-        "maxLength": 240
-      },
-      "expectedRevision": {
-        "type": "integer",
-        "minimum": 0
-      },
-      "action": {
-        "enum": [
-          "bot",
-          "team",
-          "topic",
-          "memory",
-          "import",
-          "remove",
-          "send",
-          "draft",
-          "plan",
-          "start",
-          "resume",
-          "pause",
-          "edit",
-          "cancel",
-          "accept",
-          "revise",
-          "idleReview",
-          "reviewSetting",
-          "designBot",
-          "createDesignedBot",
-          "discardBotDesign",
-          "taskBudgetDefaults",
-          "improve",
-          "routine",
-          "delegate",
-          "revoke",
-          "toggle"
-        ]
-      },
-      "dispatch": {
-        "enum": [
-          "direct",
-          "chief"
-        ]
-      },
-      "grantId": {
-        "type": "string",
-        "minLength": 1,
-        "maxLength": 180
-      },
-      "providerKeys": {
-        "type": "array",
-        "minItems": 1,
-        "maxItems": 64,
-        "items": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "providerId",
-            "baseUrl",
-            "apiKey"
-          ],
-          "properties": {
-            "providerId": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 240
-            },
-            "baseUrl": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 2048
-            },
-            "apiKey": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 16384
-            }
-          }
-        }
-      },
-      "archive": {
-        "type": "string",
-        "maxLength": 524288
-      },
-      "language": {
-        "enum": [
-          "zh",
-          "en"
-        ]
-      },
-      "providerId": {
-        "type": "string",
-        "maxLength": 240
-      },
-      "baseUrl": {
-        "type": "string",
-        "maxLength": 2048
-      },
-      "modelId": {
-        "type": "string",
-        "maxLength": 240
-      },
-      "apiKey": {
-        "type": "string",
-        "maxLength": 16384
-      },
-      "providerBinding": {
+    "oneOf": [
+      {
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "bot"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "prompt": {
+            "type": "string",
+            "maxLength": 8192
+          },
+          "skill": {
+            "type": "string",
+            "maxLength": 16384
+          },
+          "thinking": {
+            "type": "string",
+            "maxLength": 12
+          },
           "providerId": {
             "type": "string",
             "maxLength": 240
@@ -2183,146 +2146,2161 @@ export const definitions = {
           "baseUrl": {
             "type": "string",
             "maxLength": 2048
+          },
+          "modelId": {
+            "type": "string",
+            "maxLength": 240
           }
         },
         "required": [
-          "providerId",
-          "baseUrl"
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "name",
+          "prompt"
         ]
       },
-      "id": {
-        "type": "string",
-        "maxLength": 180
-      },
-      "teamId": {
-        "type": "string",
-        "maxLength": 180
-      },
-      "topicId": {
-        "type": "string",
-        "maxLength": 180
-      },
-      "botId": {
-        "type": "string",
-        "maxLength": 180
-      },
-      "scope": {
-        "type": "string",
-        "maxLength": 180
-      },
-      "name": {
-        "type": "string",
-        "maxLength": 80
-      },
-      "text": {
-        "type": "string",
-        "maxLength": 8192
-      },
-      "skill": {
-        "type": "string",
-        "maxLength": 16384
-      },
-      "prompt": {
-        "type": "string",
-        "maxLength": 8192
-      },
-      "thinking": {
-        "type": "string",
-        "maxLength": 12
-      },
-      "target": {
-        "type": "string",
-        "maxLength": 180
-      },
-      "source": {
-        "type": "string",
-        "maxLength": 200
-      },
-      "enabled": {
-        "type": "boolean"
-      },
-      "members": {
-        "type": "array",
-        "items": {
-          "type": "string",
-          "maxLength": 180
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "bot"
+          },
+          "id": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "prompt": {
+            "type": "string",
+            "maxLength": 8192
+          },
+          "skill": {
+            "type": "string",
+            "maxLength": 16384
+          },
+          "thinking": {
+            "type": "string",
+            "maxLength": 12
+          },
+          "providerId": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "baseUrl": {
+            "type": "string",
+            "maxLength": 2048
+          },
+          "modelId": {
+            "type": "string",
+            "maxLength": 240
+          }
         },
-        "maxItems": 6
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "id"
+        ]
       },
-      "coordinator": {
-        "type": "string",
-        "maxLength": 180
-      },
-      "goal": {
-        "type": "string",
-        "maxLength": 8192
-      },
-      "criteria": {
-        "type": "array",
-        "items": {
-          "type": "string",
-          "maxLength": 512
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "team"
+          },
+          "id": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 180
+            },
+            "minItems": 2,
+            "maxItems": 6
+          },
+          "coordinator": {
+            "type": "string",
+            "maxLength": 180
+          }
         },
-        "maxItems": 10
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "name",
+          "members",
+          "coordinator"
+        ]
       },
-      "path": {
-        "type": "string",
-        "maxLength": 160
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "topic"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "teamId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "readOnlyTools": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "name",
+          "teamId"
+        ]
       },
-      "parallel": {
-        "type": "boolean"
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "topic"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "botId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "readOnlyTools": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "name",
+          "botId"
+        ]
       },
-      "maxRequests": {
-        "type": "integer",
-        "minimum": 0
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "topicSettings"
+          },
+          "topicId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 180
+          },
+          "readOnlyTools": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "topicId",
+          "readOnlyTools"
+        ]
       },
-      "maxTokens": {
-        "type": "integer",
-        "minimum": 0
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "memory"
+          },
+          "id": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "scope": {
+            "enum": [
+              "personal",
+              "bot",
+              "topic",
+              "project"
+            ]
+          },
+          "target": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 8192
+          },
+          "source": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "enabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "scope",
+          "text"
+        ]
       },
-      "maxSeconds": {
-        "type": "integer",
-        "minimum": 0
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "import"
+          },
+          "archive": {
+            "type": "string",
+            "maxLength": 524288
+          },
+          "language": {
+            "enum": [
+              "zh",
+              "en"
+            ]
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "archive"
+        ]
       },
-      "maxRepairs": {
-        "type": "integer",
-        "minimum": 0,
-        "maximum": 5
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "remove"
+          },
+          "id": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "target": {
+            "enum": [
+              "bot",
+              "team",
+              "topic",
+              "memory",
+              "routine",
+              "run"
+            ]
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "id",
+          "target"
+        ]
       },
-      "unlimitedRepairs": {
-        "type": "boolean"
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "send"
+          },
+          "topicId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "botId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 8192
+          },
+          "providerId": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "baseUrl": {
+            "type": "string",
+            "maxLength": 2048
+          },
+          "modelId": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "apiKey": {
+            "type": "string",
+            "maxLength": 16384
+          },
+          "providerBinding": {
+            "$ref": "#/$defs/workspaceProviderBinding"
+          },
+          "providerKeys": {
+            "$ref": "#/$defs/workspaceProviderKeys"
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "topicId",
+          "text",
+          "providerId",
+          "baseUrl",
+          "modelId"
+        ]
       },
-      "digest": {
-        "type": "string",
-        "maxLength": 180
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "draft"
+          },
+          "providerId": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "baseUrl": {
+            "type": "string",
+            "maxLength": 2048
+          },
+          "modelId": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "goal": {
+            "type": "string",
+            "maxLength": 8192
+          },
+          "criteria": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 512
+            },
+            "minItems": 0,
+            "maxItems": 10
+          },
+          "teamId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "topicId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "botId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "dispatch": {
+            "enum": [
+              "direct",
+              "chief"
+            ]
+          },
+          "path": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "parallel": {
+            "type": "boolean"
+          },
+          "maxRequests": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxTokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxSeconds": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxRepairs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 5
+          },
+          "unlimitedRepairs": {
+            "type": "boolean"
+          },
+          "toolPolicy": {
+            "enum": [
+              "none",
+              "read_only",
+              "coding",
+              "full_access"
+            ]
+          },
+          "approvalMode": {
+            "enum": [
+              "ask",
+              "auto"
+            ]
+          },
+          "deliveryMode": {
+            "enum": [
+              "direct",
+              "proposal"
+            ]
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "providerId",
+          "baseUrl",
+          "modelId",
+          "goal"
+        ]
       },
-      "timeZone": {
-        "type": "string",
-        "maxLength": 80
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "plan"
+          },
+          "id": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "apiKey": {
+            "type": "string",
+            "maxLength": 16384
+          },
+          "providerBinding": {
+            "$ref": "#/$defs/workspaceProviderBinding"
+          },
+          "providerKeys": {
+            "$ref": "#/$defs/workspaceProviderKeys"
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "id"
+        ]
       },
-      "nextAt": {
-        "type": "integer",
-        "minimum": 0
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "start"
+          },
+          "id": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "apiKey": {
+            "type": "string",
+            "maxLength": 16384
+          },
+          "providerBinding": {
+            "$ref": "#/$defs/workspaceProviderBinding"
+          },
+          "providerKeys": {
+            "$ref": "#/$defs/workspaceProviderKeys"
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "id"
+        ]
       },
-      "intervalMinutes": {
-        "type": "integer",
-        "minimum": 0
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "resume"
+          },
+          "id": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "apiKey": {
+            "type": "string",
+            "maxLength": 16384
+          },
+          "providerBinding": {
+            "$ref": "#/$defs/workspaceProviderBinding"
+          },
+          "providerKeys": {
+            "$ref": "#/$defs/workspaceProviderKeys"
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "id"
+        ]
       },
-      "count": {
-        "type": "integer",
-        "minimum": 0
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "pause"
+          },
+          "id": {
+            "type": "string",
+            "maxLength": 180
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "id"
+        ]
       },
-      "minutes": {
-        "type": "integer",
-        "minimum": 0
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "edit"
+          },
+          "id": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "goal": {
+            "type": "string",
+            "maxLength": 8192
+          },
+          "criteria": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 512
+            },
+            "minItems": 0,
+            "maxItems": 10
+          },
+          "providerId": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "baseUrl": {
+            "type": "string",
+            "maxLength": 2048
+          },
+          "modelId": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "teamId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "topicId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "botId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "dispatch": {
+            "enum": [
+              "direct",
+              "chief"
+            ]
+          },
+          "path": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "parallel": {
+            "type": "boolean"
+          },
+          "maxRequests": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxTokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxSeconds": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxRepairs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 5
+          },
+          "unlimitedRepairs": {
+            "type": "boolean"
+          },
+          "toolPolicy": {
+            "enum": [
+              "none",
+              "read_only",
+              "coding",
+              "full_access"
+            ]
+          },
+          "approvalMode": {
+            "enum": [
+              "ask",
+              "auto"
+            ]
+          },
+          "deliveryMode": {
+            "enum": [
+              "direct",
+              "proposal"
+            ]
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "id"
+        ]
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "cancel"
+          },
+          "id": {
+            "type": "string",
+            "maxLength": 180
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "id"
+        ]
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "accept"
+          },
+          "id": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "digest": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "applyMode": {
+            "enum": [
+              "direct",
+              "proposal"
+            ]
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "id",
+          "digest"
+        ]
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "revise"
+          },
+          "id": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "digest": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 8192
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "id",
+          "digest",
+          "text"
+        ]
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "idleReview"
+          },
+          "enabled": {
+            "const": true
+          },
+          "providerId": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "baseUrl": {
+            "type": "string",
+            "maxLength": 2048
+          },
+          "modelId": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "minutes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "intervalMinutes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxTokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "apiKey": {
+            "type": "string",
+            "maxLength": 16384
+          },
+          "providerBinding": {
+            "$ref": "#/$defs/workspaceProviderBinding"
+          },
+          "providerKeys": {
+            "$ref": "#/$defs/workspaceProviderKeys"
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "enabled",
+          "providerId",
+          "baseUrl",
+          "modelId",
+          "minutes",
+          "intervalMinutes",
+          "count",
+          "maxTokens"
+        ]
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "idleReview"
+          },
+          "enabled": {
+            "const": false
+          },
+          "id": {
+            "type": "string",
+            "maxLength": 180
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "enabled",
+          "id"
+        ]
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "reviewSetting"
+          },
+          "id": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "target": {
+            "enum": [
+              "bot",
+              "team"
+            ]
+          },
+          "scope": {
+            "enum": [
+              "review",
+              "evolution"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "grantId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 180
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "id",
+          "target",
+          "scope",
+          "enabled"
+        ]
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "designBot"
+          },
+          "id": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "topicId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "botId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 8192
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "providerId": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "baseUrl": {
+            "type": "string",
+            "maxLength": 2048
+          },
+          "modelId": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "apiKey": {
+            "type": "string",
+            "maxLength": 16384
+          },
+          "providerBinding": {
+            "$ref": "#/$defs/workspaceProviderBinding"
+          },
+          "providerKeys": {
+            "$ref": "#/$defs/workspaceProviderKeys"
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "topicId",
+          "providerId",
+          "baseUrl",
+          "modelId"
+        ]
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "createDesignedBot"
+          },
+          "id": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "prompt": {
+            "type": "string",
+            "maxLength": 8192
+          },
+          "skill": {
+            "type": "string",
+            "maxLength": 16384
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "id"
+        ]
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "discardBotDesign"
+          },
+          "id": {
+            "type": "string",
+            "maxLength": 180
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "id"
+        ]
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "minProperties": 5,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "taskBudgetDefaults"
+          },
+          "maxRequests": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxTokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxSeconds": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxRepairs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 5
+          },
+          "unlimitedRepairs": {
+            "type": "boolean"
+          },
+          "toolPolicy": {
+            "enum": [
+              "none",
+              "read_only",
+              "coding",
+              "full_access"
+            ]
+          },
+          "approvalMode": {
+            "enum": [
+              "ask",
+              "auto"
+            ]
+          },
+          "deliveryMode": {
+            "enum": [
+              "direct",
+              "proposal"
+            ]
+          },
+          "chatReadOnlyTools": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action"
+        ]
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "improve"
+          },
+          "id": {
+            "type": "string",
+            "maxLength": 180
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "id"
+        ]
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "routine"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "teamId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "schedule": {
+            "enum": [
+              "interval",
+              "daily",
+              "weekdays",
+              "weekly"
+            ]
+          },
+          "topicId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "providerId": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "baseUrl": {
+            "type": "string",
+            "maxLength": 2048
+          },
+          "modelId": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "goal": {
+            "type": "string",
+            "maxLength": 8192
+          },
+          "criteria": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 512
+            },
+            "minItems": 0,
+            "maxItems": 10
+          },
+          "path": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "parallel": {
+            "type": "boolean"
+          },
+          "maxRequests": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxTokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxSeconds": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxRepairs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 5
+          },
+          "unlimitedRepairs": {
+            "type": "boolean"
+          },
+          "toolPolicy": {
+            "enum": [
+              "none",
+              "read_only",
+              "coding",
+              "full_access"
+            ]
+          },
+          "approvalMode": {
+            "enum": [
+              "ask",
+              "auto"
+            ]
+          },
+          "deliveryMode": {
+            "enum": [
+              "direct",
+              "proposal"
+            ]
+          },
+          "timeZone": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "intervalMinutes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "nextAt": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "name",
+          "teamId",
+          "providerId",
+          "baseUrl",
+          "modelId",
+          "goal",
+          "timeZone",
+          "intervalMinutes",
+          "nextAt"
+        ]
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "routine"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "dispatch": {
+            "const": "direct"
+          },
+          "botId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 180
+          },
+          "notifyOnResult": {
+            "type": "boolean"
+          },
+          "schedule": {
+            "enum": [
+              "interval",
+              "daily",
+              "weekdays",
+              "weekly"
+            ]
+          },
+          "providerKeys": {
+            "$ref": "#/$defs/workspaceProviderKeys"
+          },
+          "providerBinding": {
+            "$ref": "#/$defs/workspaceProviderBinding"
+          },
+          "apiKey": {
+            "type": "string",
+            "maxLength": 16384
+          },
+          "topicId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "providerId": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "baseUrl": {
+            "type": "string",
+            "maxLength": 2048
+          },
+          "modelId": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "goal": {
+            "type": "string",
+            "maxLength": 8192
+          },
+          "criteria": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 512
+            },
+            "minItems": 0,
+            "maxItems": 10
+          },
+          "path": {
+            "const": ""
+          },
+          "parallel": {
+            "const": false
+          },
+          "maxRequests": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxTokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxSeconds": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxRepairs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 5
+          },
+          "unlimitedRepairs": {
+            "type": "boolean"
+          },
+          "toolPolicy": {
+            "enum": [
+              "none",
+              "read_only",
+              "coding",
+              "full_access"
+            ]
+          },
+          "approvalMode": {
+            "enum": [
+              "ask",
+              "auto"
+            ]
+          },
+          "deliveryMode": {
+            "enum": [
+              "direct",
+              "proposal"
+            ]
+          },
+          "timeZone": {
+            "type": "string",
+            "maxLength": 80
+          },
+          "intervalMinutes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "nextAt": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "name",
+          "dispatch",
+          "botId",
+          "providerId",
+          "baseUrl",
+          "modelId",
+          "goal",
+          "timeZone",
+          "intervalMinutes",
+          "nextAt"
+        ]
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "runRoutineNow"
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 180
+          },
+          "providerKeys": {
+            "$ref": "#/$defs/workspaceProviderKeys"
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "id"
+        ]
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "editRoutine"
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 180
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "goal": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 8192
+          },
+          "criteria": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "maxItems": 10
+          },
+          "schedule": {
+            "enum": [
+              "interval",
+              "daily",
+              "weekdays",
+              "weekly"
+            ]
+          },
+          "timeZone": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "intervalMinutes": {
+            "type": "integer",
+            "minimum": 15,
+            "maximum": 525600
+          },
+          "nextAt": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "notifyOnResult": {
+            "type": "boolean"
+          },
+          "toolPolicy": {
+            "enum": [
+              "none",
+              "read_only",
+              "coding",
+              "full_access"
+            ]
+          },
+          "approvalMode": {
+            "enum": [
+              "ask",
+              "auto"
+            ]
+          },
+          "deliveryMode": {
+            "enum": [
+              "direct",
+              "proposal"
+            ]
+          },
+          "maxRequests": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "maxTokens": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000
+          },
+          "maxSeconds": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 86400
+          },
+          "maxRepairs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 5
+          },
+          "unlimitedRepairs": {
+            "type": "boolean"
+          },
+          "providerKeys": {
+            "$ref": "#/$defs/workspaceProviderKeys"
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "id"
+        ],
+        "anyOf": [
+          {
+            "required": [
+              "name"
+            ]
+          },
+          {
+            "required": [
+              "goal"
+            ]
+          },
+          {
+            "required": [
+              "criteria"
+            ]
+          },
+          {
+            "required": [
+              "schedule"
+            ]
+          },
+          {
+            "required": [
+              "timeZone"
+            ]
+          },
+          {
+            "required": [
+              "intervalMinutes"
+            ]
+          },
+          {
+            "required": [
+              "nextAt"
+            ]
+          },
+          {
+            "required": [
+              "notifyOnResult"
+            ]
+          },
+          {
+            "required": [
+              "toolPolicy"
+            ]
+          },
+          {
+            "required": [
+              "approvalMode"
+            ]
+          },
+          {
+            "required": [
+              "deliveryMode"
+            ]
+          },
+          {
+            "required": [
+              "maxRequests"
+            ]
+          },
+          {
+            "required": [
+              "maxTokens"
+            ]
+          },
+          {
+            "required": [
+              "maxSeconds"
+            ]
+          },
+          {
+            "required": [
+              "maxRepairs"
+            ]
+          },
+          {
+            "required": [
+              "unlimitedRepairs"
+            ]
+          }
+        ]
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "routineSettings"
+          },
+          "id": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "notifyOnResult": {
+            "type": "boolean"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "providerKeys": {
+            "$ref": "#/$defs/workspaceProviderKeys"
+          },
+          "providerBinding": {
+            "$ref": "#/$defs/workspaceProviderBinding"
+          },
+          "apiKey": {
+            "type": "string",
+            "maxLength": 16384
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "id"
+        ],
+        "anyOf": [
+          {
+            "required": [
+              "enabled"
+            ]
+          },
+          {
+            "required": [
+              "notifyOnResult"
+            ]
+          }
+        ]
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "delegate"
+          },
+          "id": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "minutes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "apiKey": {
+            "type": "string",
+            "maxLength": 16384
+          },
+          "providerBinding": {
+            "$ref": "#/$defs/workspaceProviderBinding"
+          },
+          "providerKeys": {
+            "$ref": "#/$defs/workspaceProviderKeys"
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "id",
+          "minutes",
+          "count"
+        ]
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "revoke"
+          },
+          "id": {
+            "type": "string",
+            "maxLength": 180
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "id"
+        ]
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "projectId": {
+            "type": "string",
+            "maxLength": 180
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "const": "toggle"
+          },
+          "id": {
+            "type": "string",
+            "maxLength": 180
+          }
+        },
+        "required": [
+          "projectId",
+          "key",
+          "expectedRevision",
+          "action",
+          "id"
+        ]
       }
-    },
-    "required": [
-      "projectId",
-      "key",
-      "expectedRevision",
-      "action"
     ]
+  },
+  "workspaceProviderBinding": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "providerId",
+      "baseUrl"
+    ],
+    "properties": {
+      "providerId": {
+        "type": "string",
+        "maxLength": 240
+      },
+      "baseUrl": {
+        "type": "string",
+        "maxLength": 2048
+      }
+    }
+  },
+  "workspaceProviderKeys": {
+    "type": "array",
+    "minItems": 1,
+    "maxItems": 64,
+    "items": {
+      "$ref": "#/$defs/workspaceProviderKey"
+    }
+  },
+  "workspaceProviderKey": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "providerId",
+      "baseUrl",
+      "apiKey"
+    ],
+    "properties": {
+      "providerId": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 240
+      },
+      "baseUrl": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 2048
+      },
+      "apiKey": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 16384
+      }
+    }
   },
   "params_workspacePreview": {
     "type": "object",
@@ -2395,6 +4373,80 @@ export const definitions = {
       "before"
     ]
   },
+  "params_workspaceApprove": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "projectId",
+      "approvalId",
+      "decision"
+    ],
+    "properties": {
+      "projectId": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 180
+      },
+      "approvalId": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 180
+      },
+      "decision": {
+        "enum": [
+          "deny",
+          "allow_once",
+          "allow_task"
+        ]
+      },
+      "expectedRevision": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 9007199254740991
+      }
+    }
+  },
+  "params_workspaceResults": {
+    "oneOf": [
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "projectId",
+          "topicId",
+          "before"
+        ],
+        "properties": {
+          "projectId": {
+            "$ref": "#/$defs/id"
+          },
+          "topicId": {
+            "$ref": "#/$defs/id"
+          },
+          "before": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "projectId",
+          "runId"
+        ],
+        "properties": {
+          "projectId": {
+            "$ref": "#/$defs/id"
+          },
+          "runId": {
+            "$ref": "#/$defs/id"
+          }
+        }
+      }
+    ]
+  },
   "requestId": {
     "oneOf": [
       {
@@ -2431,3 +4483,1053 @@ export const definitions = {
     "const": "2.0"
   }
 } as const;
+
+export type ParamsExtensionList = Record<string, never>;
+export type ParamsSessionExtensions = {
+  sessionId: Id;
+};
+export type Id = string;
+export type ParamsInitialize = {
+  client?: {
+    name: string;
+    version: string;
+    capabilities: UnknownObject;
+  };
+  protocolVersion: string;
+};
+export type UnknownObject = Record<string, unknown>;
+export type ParamsPing = Empty;
+export type Empty = Record<string, never>;
+export type ParamsPair = {
+  deviceLabel?: string;
+  context?: Context;
+};
+export type Context = {
+  requestId: Id;
+  idempotencyKey?: string;
+  expectedRevision?: number;
+  traceparent?: string;
+};
+export type ParamsRevoke = {
+  deviceId: Id;
+  context: Context;
+};
+export type ParamsRotateToken = {
+  context: WriteContext;
+};
+export type WriteContext = {
+  requestId: Id;
+  idempotencyKey: string;
+  expectedRevision?: number;
+  traceparent?: string;
+};
+export type ParamsConfirmRotation = {
+  rotationId: Id;
+  context: WriteContext;
+};
+export type ParamsDeviceList = {
+  context: Context;
+};
+export type ParamsPairingToken = {
+  ttlSeconds?: number;
+  context: WriteContext;
+};
+export type ParamsProjectList = Empty;
+export type ParamsProjectBrowse = {
+  path?: string;
+};
+export type ParamsProjectRegister = {
+  path: string;
+  label?: string;
+  context?: WriteContext;
+};
+export type ParamsProjectUpdate = {
+  projectId: Id;
+  label?: string;
+  archived?: boolean;
+  context: WriteContext;
+};
+export type ParamsProjectDelete = {
+  projectId: Id;
+  confirmProjectId: Id;
+  context: WriteContext;
+};
+export type ParamsSessionList = {
+  limit?: number;
+  cursor?: string;
+  includeArchived?: boolean;
+};
+export type ParamsSessionSearch = {
+  query: string;
+  limit?: number;
+};
+export type ParamsSessionGet = {
+  sessionId: Id;
+};
+export type ParamsSessionCreate = {
+  title?: string;
+  projectId?: Id;
+  mode?: SessionMode;
+  permissionMode?: PermissionMode;
+  providerId?: Id;
+  modelId?: string;
+  thinkingLevel?: ThinkingLevel;
+  context: WriteContext;
+};
+export type SessionMode = "agent" | "plan";
+export type PermissionMode = "ask" | "auto";
+export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export type ParamsSessionAttach = {
+  sessionId: Id;
+  includeSnapshot?: boolean;
+  role?: Id;
+  after?: Cursor;
+};
+export type Cursor = {
+  epoch: Id;
+  sequence: number;
+};
+export type ParamsSessionHistory = {
+  sessionId: Id;
+  beforeItemId?: Id;
+  limit?: number;
+  textRange?: {
+    itemId: Id;
+    offset: number;
+  };
+};
+export type ParamsSessionConfigure = {
+  sessionId: Id;
+  mode?: SessionMode;
+  permissionMode?: PermissionMode;
+  providerId?: Id;
+  modelId?: string;
+  thinkingLevel?: ThinkingLevel;
+  context?: WriteContext;
+};
+export type ParamsSessionRename = {
+  sessionId: Id;
+  title: string;
+  context: Context;
+};
+export type ParamsSessionArchive = {
+  sessionId: Id;
+  archived: boolean;
+  context: WriteContext;
+};
+export type ParamsSessionBranch = {
+  sessionId: Id;
+  fromItemId: Id;
+  title?: string;
+  context: WriteContext;
+};
+export type ParamsSessionDelete = {
+  sessionId: Id;
+  confirmSessionId: Id;
+  context: WriteContext;
+};
+export type ParamsEventsSubscribe = {
+  scope: "host" | "session";
+  sessionId?: Id;
+  after?: Cursor;
+};
+export type ParamsEventsUnsubscribe = {
+  subscriptionId: Id;
+};
+export type ParamsEventsAck = {
+  subscriptionId: Id;
+  sequence: number;
+  epoch?: Id;
+};
+export type ParamsTurnStart = {
+  persistent?: PersistentStart;
+  budget?: PersistentBudget;
+  sessionId: Id;
+  admission?: "reject_if_busy" | "queue";
+  apiKey?: string;
+  providerBinding?: {
+    providerId: Id;
+    baseUrl: string;
+  };
+  input: {
+    text: string;
+    attachments?: Array<Id>;
+    messageId?: Id;
+  };
+  context?: WriteContext;
+};
+export type TurnBudget = {
+  maxRequests?: number;
+  maxTokens?: number;
+  maxSeconds?: number;
+};
+export type PersistentStart =
+  | PersistentOptions
+  | {
+      enabled: true;
+      resumeTurnId: Id;
+      confirmResume: true;
+    };
+export type PersistentOptions = {
+  enabled: true;
+  plannerModelId?: string;
+  reviewModelId?: string;
+  review?: boolean;
+  adaptiveThinking?: boolean;
+  nativeReasoning?: boolean;
+  textOnly?: boolean;
+  acceptanceCriteria?: PersistentLines;
+  requiredText?: PersistentLines;
+};
+export type PersistentLines = Array<string>;
+export type PersistentBudget = PersistentBudgetOverrides;
+export type PersistentBudgetOverrides = {
+  maxRequests?: number;
+  maxTokens?: number;
+  maxSeconds?: number;
+};
+export type ParamsTurnGet = {
+  turnId: Id;
+};
+export type ParamsTurnInterrupt = {
+  pause?: boolean;
+  turnId: Id;
+  context: Context;
+};
+export type ParamsTurnCancel = {
+  turnId: Id;
+  context: Context;
+};
+export type ParamsApprovalRespond = {
+  approvalId: Id;
+  decision: "allow-once" | "allow-session" | "deny" | "approve" | "reject";
+  permissionMode?: PermissionMode;
+  inputDigest?: string;
+  context: RevisionContext;
+};
+export type RevisionContext = {
+  requestId: Id;
+  idempotencyKey: string;
+  expectedRevision: number;
+  traceparent?: string;
+};
+export type ParamsApprovalRead = {
+  sessionId: Id;
+  approvalId: Id;
+  revision: number;
+  offset: number;
+};
+export type ParamsProviderList = Empty;
+export type ParamsProviderCreate = {
+  provider: ProviderCreateInput;
+  context: WriteContext;
+};
+export type ProviderCreateInput =
+  | {
+      name: string;
+      vendorKey: string;
+      type: string;
+      protocol: string;
+      baseUrl: string;
+      authKind: "api_key";
+      models: Array<ProviderModel>;
+      apiKey: string;
+    }
+  | {
+      name: string;
+      vendorKey: string;
+      type: string;
+      protocol: string;
+      baseUrl: string;
+      authKind: "none";
+      models: Array<ProviderModel>;
+    };
+export type ProviderModel = {
+  id: Id;
+  displayName: string;
+  contextWindow: number;
+  maxTokens: number;
+  contextWindowMeasured?: boolean;
+  maxTokensMeasured?: boolean;
+  thinkingLevels: Array<ThinkingLevel>;
+  defaultThinkingLevel: ThinkingLevel | null;
+  supportsImages: boolean;
+};
+export type ParamsProviderUpdate = {
+  providerId: Id;
+  provider: ProviderUpdateInput;
+  context: WriteContext;
+};
+export type ProviderUpdateInput =
+  | {
+      name: string;
+      vendorKey: string;
+      type: string;
+      protocol: string;
+      baseUrl: string;
+      authKind: "api_key";
+      models: Array<ProviderModel>;
+      apiKey?: string;
+    }
+  | {
+      name: string;
+      vendorKey: string;
+      type: string;
+      protocol: string;
+      baseUrl: string;
+      authKind: "none";
+      models: Array<ProviderModel>;
+    };
+export type ParamsProviderDelete = {
+  providerId: Id;
+  confirmProviderId: Id;
+  context: WriteContext;
+};
+export type ParamsProviderTest = {
+  providerId: Id;
+};
+export type ParamsProviderDiscover =
+  | {
+      providerId: Id;
+      context?: {
+        requestId: Id;
+      };
+    }
+  | {
+      baseUrl: string;
+      apiKey: string;
+      protocol?: string;
+      context?: {
+        requestId: Id;
+      };
+    };
+export type ParamsSkillList = Empty;
+export type ParamsSkillGet = {
+  skillId: Id;
+};
+export type ParamsSkillInstall = {
+  source: SkillSource;
+  replace?: boolean;
+  context: WriteContext;
+};
+export type SkillSource =
+  | {
+      type: "git";
+      url: string;
+      subdir?: string;
+      ref?: string;
+      refType?: "branch" | "tag" | "commit";
+    }
+  | {
+      type: "directory";
+      path: string;
+    };
+export type ParamsSkillUpdate = {
+  skillId: Id;
+  source: SkillSource;
+  context: WriteContext;
+};
+export type ParamsSkillDelete = {
+  skillId: Id;
+  confirmSkillId: Id;
+  context: WriteContext;
+};
+export type ParamsAttachmentCreate = {
+  sessionId: Id;
+  fileName: string;
+  mimeType: "image/jpeg" | "image/png" | "image/webp";
+  byteLength: number;
+  sha256: Sha256;
+  context: WriteContext;
+};
+export type Sha256 = string;
+export type ParamsAttachmentChunk = {
+  attachmentId: Id;
+  offset: number;
+  dataBase64: Base64;
+  context: WriteContext;
+};
+export type Base64 = string;
+export type ParamsAttachmentComplete = {
+  attachmentId: Id;
+  sha256: Sha256;
+  context: WriteContext;
+};
+export type ParamsAttachmentRead = {
+  attachmentId: Id;
+  offset: number;
+  length: number;
+  context?: Context;
+};
+export type ParamsTurnSteer = {
+  event?: string;
+  sessionId: Id;
+  turnId: Id;
+  text: string;
+  context: WriteContext;
+};
+export type ParamsSessionEnhancePrompt = {
+  sessionId: Id;
+  providerId: Id;
+  modelId: Id;
+  draft: string;
+  apiKey?: string;
+  providerBinding?: {
+    providerId: Id;
+    baseUrl: string;
+  };
+};
+export type ParamsTurnUpdatePersistent = {
+  sessionId: Id;
+  turnId: Id;
+  context: RevisionContext;
+  changes: {
+    goal?: string;
+    acceptanceCriteria?: PersistentLines;
+    requiredText?: PersistentLines;
+    plannerModelId?: string | null;
+    reviewModelId?: string | null;
+    review?: boolean;
+    adaptiveThinking?: boolean;
+    textOnly?: boolean;
+    nativeReasoning?: boolean;
+    budget?: PersistentBudget | null;
+  };
+};
+export type ParamsSessionCompact = {
+  sessionId: Id;
+  providerId: Id;
+  modelId: Id;
+  apiKey?: string;
+  providerBinding?: {
+    providerId: Id;
+    baseUrl: string;
+  };
+  budget?: TurnBudget;
+  context: WriteContext;
+};
+export type ParamsProjectFiles =
+  | {
+      sessionId: Id;
+      query: string;
+    }
+  | {
+      projectId: Id;
+      query: string;
+    };
+export type ParamsProjectPreview =
+  | {
+      sessionId: Id;
+      path: string;
+    }
+  | {
+      projectId: Id;
+      path: string;
+    };
+export type ParamsTurnList = {
+  limit?: number;
+  cursor?: Id;
+};
+export type ParamsTurnLookup = {
+  sessionId: Id;
+  idempotencyKey: string;
+};
+export type ParamsTurnReport = {
+  sessionId: Id;
+  turnId: Id;
+};
+export type ParamsTaskNotifications = {
+  enabled?: boolean;
+};
+export type ParamsTaskResolve = {
+  locator: string;
+};
+export type ParamsUsageTokens = {
+  source?: "bots";
+  epoch?: string;
+  after?: number;
+};
+export type ParamsSessionSuggestTitle = {
+  sessionId: Id;
+  instruction: string;
+  providerId?: Id;
+  modelId?: Id;
+  thinkingLevel?: ThinkingLevel;
+  apiKey?: string;
+  providerBinding?: {
+    providerId: Id;
+    baseUrl: string;
+  };
+  context?: Context;
+};
+export type ParamsWorkspaceRead = {
+  projectId: string;
+};
+export type ParamsWorkspaceApply =
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "bot";
+      name: string;
+      prompt: string;
+      skill?: string;
+      thinking?: string;
+      providerId?: string;
+      baseUrl?: string;
+      modelId?: string;
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "bot";
+      id: string;
+      name?: string;
+      prompt?: string;
+      skill?: string;
+      thinking?: string;
+      providerId?: string;
+      baseUrl?: string;
+      modelId?: string;
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "team";
+      id?: string;
+      name: string;
+      members: Array<string>;
+      coordinator: string;
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "topic";
+      name: string;
+      teamId: string;
+      readOnlyTools?: boolean;
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "topic";
+      name: string;
+      botId: string;
+      readOnlyTools?: boolean;
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "topicSettings";
+      topicId: string;
+      readOnlyTools: boolean | null;
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "memory";
+      id?: string;
+      scope: "personal" | "bot" | "topic" | "project";
+      target?: string;
+      text: string;
+      source?: string;
+      enabled?: boolean;
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "import";
+      archive: string;
+      language?: "zh" | "en";
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "remove";
+      id: string;
+      target: "bot" | "team" | "topic" | "memory" | "routine" | "run";
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "send";
+      topicId: string;
+      botId?: string;
+      text: string;
+      providerId: string;
+      baseUrl: string;
+      modelId: string;
+      apiKey?: string;
+      providerBinding?: WorkspaceProviderBinding;
+      providerKeys?: WorkspaceProviderKeys;
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "draft";
+      providerId: string;
+      baseUrl: string;
+      modelId: string;
+      goal: string;
+      criteria?: Array<string>;
+      teamId?: string;
+      topicId?: string;
+      botId?: string;
+      dispatch?: "direct" | "chief";
+      path?: string;
+      parallel?: boolean;
+      maxRequests?: number;
+      maxTokens?: number;
+      maxSeconds?: number;
+      maxRepairs?: number;
+      unlimitedRepairs?: boolean;
+      toolPolicy?: "none" | "read_only" | "coding" | "full_access";
+      approvalMode?: "ask" | "auto";
+      deliveryMode?: "direct" | "proposal";
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "plan";
+      id: string;
+      apiKey?: string;
+      providerBinding?: WorkspaceProviderBinding;
+      providerKeys?: WorkspaceProviderKeys;
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "start";
+      id: string;
+      apiKey?: string;
+      providerBinding?: WorkspaceProviderBinding;
+      providerKeys?: WorkspaceProviderKeys;
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "resume";
+      id: string;
+      apiKey?: string;
+      providerBinding?: WorkspaceProviderBinding;
+      providerKeys?: WorkspaceProviderKeys;
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "pause";
+      id: string;
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "edit";
+      id: string;
+      goal?: string;
+      criteria?: Array<string>;
+      providerId?: string;
+      baseUrl?: string;
+      modelId?: string;
+      teamId?: string;
+      topicId?: string;
+      botId?: string;
+      dispatch?: "direct" | "chief";
+      path?: string;
+      parallel?: boolean;
+      maxRequests?: number;
+      maxTokens?: number;
+      maxSeconds?: number;
+      maxRepairs?: number;
+      unlimitedRepairs?: boolean;
+      toolPolicy?: "none" | "read_only" | "coding" | "full_access";
+      approvalMode?: "ask" | "auto";
+      deliveryMode?: "direct" | "proposal";
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "cancel";
+      id: string;
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "accept";
+      id: string;
+      digest: string;
+      applyMode?: "direct" | "proposal";
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "revise";
+      id: string;
+      digest: string;
+      text: string;
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "idleReview";
+      enabled: true;
+      providerId: string;
+      baseUrl: string;
+      modelId: string;
+      minutes: number;
+      intervalMinutes: number;
+      count: number;
+      maxTokens: number;
+      apiKey?: string;
+      providerBinding?: WorkspaceProviderBinding;
+      providerKeys?: WorkspaceProviderKeys;
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "idleReview";
+      enabled: false;
+      id: string;
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "reviewSetting";
+      id: string;
+      target: "bot" | "team";
+      scope: "review" | "evolution";
+      enabled: boolean;
+      grantId?: string;
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "designBot";
+      id?: string;
+      topicId: string;
+      botId?: string;
+      text?: string;
+      enabled?: boolean;
+      providerId: string;
+      baseUrl: string;
+      modelId: string;
+      apiKey?: string;
+      providerBinding?: WorkspaceProviderBinding;
+      providerKeys?: WorkspaceProviderKeys;
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "createDesignedBot";
+      id: string;
+      name?: string;
+      prompt?: string;
+      skill?: string;
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "discardBotDesign";
+      id: string;
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "taskBudgetDefaults";
+      maxRequests?: number;
+      maxTokens?: number;
+      maxSeconds?: number;
+      maxRepairs?: number;
+      unlimitedRepairs?: boolean;
+      toolPolicy?: "none" | "read_only" | "coding" | "full_access";
+      approvalMode?: "ask" | "auto";
+      deliveryMode?: "direct" | "proposal";
+      chatReadOnlyTools?: boolean;
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "improve";
+      id: string;
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "routine";
+      name: string;
+      teamId: string;
+      schedule?: "interval" | "daily" | "weekdays" | "weekly";
+      topicId?: string;
+      providerId: string;
+      baseUrl: string;
+      modelId: string;
+      goal: string;
+      criteria?: Array<string>;
+      path?: string;
+      parallel?: boolean;
+      maxRequests?: number;
+      maxTokens?: number;
+      maxSeconds?: number;
+      maxRepairs?: number;
+      unlimitedRepairs?: boolean;
+      toolPolicy?: "none" | "read_only" | "coding" | "full_access";
+      approvalMode?: "ask" | "auto";
+      deliveryMode?: "direct" | "proposal";
+      timeZone: string;
+      intervalMinutes: number;
+      nextAt: number;
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "routine";
+      name: string;
+      dispatch: "direct";
+      botId: string;
+      notifyOnResult?: boolean;
+      schedule?: "interval" | "daily" | "weekdays" | "weekly";
+      providerKeys?: WorkspaceProviderKeys;
+      providerBinding?: WorkspaceProviderBinding;
+      apiKey?: string;
+      topicId?: string;
+      providerId: string;
+      baseUrl: string;
+      modelId: string;
+      goal: string;
+      criteria?: Array<string>;
+      path?: "";
+      parallel?: false;
+      maxRequests?: number;
+      maxTokens?: number;
+      maxSeconds?: number;
+      maxRepairs?: number;
+      unlimitedRepairs?: boolean;
+      toolPolicy?: "none" | "read_only" | "coding" | "full_access";
+      approvalMode?: "ask" | "auto";
+      deliveryMode?: "direct" | "proposal";
+      timeZone: string;
+      intervalMinutes: number;
+      nextAt: number;
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "runRoutineNow";
+      id: string;
+      providerKeys?: WorkspaceProviderKeys;
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "editRoutine";
+      id: string;
+      name?: string;
+      goal?: string;
+      criteria?: Array<string>;
+      schedule?: "interval" | "daily" | "weekdays" | "weekly";
+      timeZone?: string;
+      intervalMinutes?: number;
+      nextAt?: number;
+      notifyOnResult?: boolean;
+      toolPolicy?: "none" | "read_only" | "coding" | "full_access";
+      approvalMode?: "ask" | "auto";
+      deliveryMode?: "direct" | "proposal";
+      maxRequests?: number;
+      maxTokens?: number;
+      maxSeconds?: number;
+      maxRepairs?: number;
+      unlimitedRepairs?: boolean;
+      providerKeys?: WorkspaceProviderKeys;
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "routineSettings";
+      id: string;
+      notifyOnResult?: boolean;
+      enabled?: boolean;
+      providerKeys?: WorkspaceProviderKeys;
+      providerBinding?: WorkspaceProviderBinding;
+      apiKey?: string;
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "delegate";
+      id: string;
+      minutes: number;
+      count: number;
+      apiKey?: string;
+      providerBinding?: WorkspaceProviderBinding;
+      providerKeys?: WorkspaceProviderKeys;
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "revoke";
+      id: string;
+    }
+  | {
+      projectId: string;
+      key: string;
+      expectedRevision: number;
+      action: "toggle";
+      id: string;
+    };
+export type WorkspaceProviderBinding = {
+  providerId: string;
+  baseUrl: string;
+};
+export type WorkspaceProviderKeys = Array<WorkspaceProviderKey>;
+export type WorkspaceProviderKey = {
+  providerId: string;
+  baseUrl: string;
+  apiKey: string;
+};
+export type ParamsWorkspacePreview = {
+  projectId: string;
+  archive: string;
+  language?: "zh" | "en";
+};
+export type ParamsWorkspaceExport = {
+  projectId: string;
+  teamId: string;
+};
+export type ParamsWorkspaceInbox = Empty;
+export type ParamsWorkspaceSteps = {
+  projectId: string;
+  runId: string;
+  before: number;
+};
+export type ParamsWorkspaceApprove = {
+  projectId: string;
+  approvalId: string;
+  decision: "deny" | "allow_once" | "allow_task";
+  expectedRevision?: number;
+};
+export type ParamsWorkspaceResults =
+  | {
+      projectId: Id;
+      topicId: Id;
+      before: number;
+    }
+  | {
+      projectId: Id;
+      runId: Id;
+    };
+export type RequestId = number | string;
+export type InitializedNotification = {
+  jsonrpc: JsonRpc;
+  method: "notifications/initialized";
+  params: Empty;
+};
+export type JsonRpc = "2.0";
+
+export interface MethodParams {
+  "extension/list": ParamsExtensionList;
+  "session/extensions": ParamsSessionExtensions;
+  "connection/initialize": ParamsInitialize;
+  "connection/ping": ParamsPing;
+  "connection/pair": ParamsPair;
+  "connection/revoke": ParamsRevoke;
+  "connection/rotate-token": ParamsRotateToken;
+  "connection/confirm-rotation": ParamsConfirmRotation;
+  "device/list": ParamsDeviceList;
+  "device/pairing-token": ParamsPairingToken;
+  "project/list": ParamsProjectList;
+  "project/browse": ParamsProjectBrowse;
+  "project/register": ParamsProjectRegister;
+  "project/update": ParamsProjectUpdate;
+  "project/delete": ParamsProjectDelete;
+  "session/list": ParamsSessionList;
+  "session/search": ParamsSessionSearch;
+  "session/get": ParamsSessionGet;
+  "session/create": ParamsSessionCreate;
+  "session/attach": ParamsSessionAttach;
+  "session/history": ParamsSessionHistory;
+  "session/configure": ParamsSessionConfigure;
+  "session/rename": ParamsSessionRename;
+  "session/archive": ParamsSessionArchive;
+  "session/branch": ParamsSessionBranch;
+  "session/delete": ParamsSessionDelete;
+  "events/subscribe": ParamsEventsSubscribe;
+  "events/unsubscribe": ParamsEventsUnsubscribe;
+  "events/ack": ParamsEventsAck;
+  "turn/start": ParamsTurnStart;
+  "turn/get": ParamsTurnGet;
+  "turn/interrupt": ParamsTurnInterrupt;
+  "turn/cancel": ParamsTurnCancel;
+  "approval/respond": ParamsApprovalRespond;
+  "approval/read": ParamsApprovalRead;
+  "provider/list": ParamsProviderList;
+  "provider/create": ParamsProviderCreate;
+  "provider/update": ParamsProviderUpdate;
+  "provider/delete": ParamsProviderDelete;
+  "provider/test": ParamsProviderTest;
+  "provider/discover": ParamsProviderDiscover;
+  "skill/list": ParamsSkillList;
+  "skill/get": ParamsSkillGet;
+  "skill/install": ParamsSkillInstall;
+  "skill/update": ParamsSkillUpdate;
+  "skill/delete": ParamsSkillDelete;
+  "attachment/create": ParamsAttachmentCreate;
+  "attachment/chunk": ParamsAttachmentChunk;
+  "attachment/complete": ParamsAttachmentComplete;
+  "attachment/read": ParamsAttachmentRead;
+  "turn/steer": ParamsTurnSteer;
+  "session/enhance-prompt": ParamsSessionEnhancePrompt;
+  "turn/update-persistent": ParamsTurnUpdatePersistent;
+  "session/compact": ParamsSessionCompact;
+  "project/files": ParamsProjectFiles;
+  "project/preview": ParamsProjectPreview;
+  "turn/list": ParamsTurnList;
+  "turn/lookup": ParamsTurnLookup;
+  "turn/report": ParamsTurnReport;
+  "task/notifications": ParamsTaskNotifications;
+  "task/resolve": ParamsTaskResolve;
+  "usage/tokens": ParamsUsageTokens;
+  "session/suggest-title": ParamsSessionSuggestTitle;
+  "workspace/read": ParamsWorkspaceRead;
+  "workspace/apply": ParamsWorkspaceApply;
+  "workspace/preview": ParamsWorkspacePreview;
+  "workspace/export": ParamsWorkspaceExport;
+  "workspace/inbox": ParamsWorkspaceInbox;
+  "workspace/steps": ParamsWorkspaceSteps;
+  "workspace/approve": ParamsWorkspaceApprove;
+  "workspace/results": ParamsWorkspaceResults;
+  "notifications/initialized": Empty;
+}
+
+export type RpcMethod = keyof MethodParams;

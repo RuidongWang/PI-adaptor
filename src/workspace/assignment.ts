@@ -16,9 +16,16 @@ export function validateAssignment(run: Run, value: unknown): Assignment {
     const w = obj(raw);
     return { botId: find(run.members, w.botId).id, task: field(w.task, 1024) };
   });
-  const testerId = find(run.members, a.testerId).id;
   const reviewerId = find(run.members, a.reviewerId).id;
   const ids = writers.map(w => w.botId);
+  if (run.members.length === 2) {
+    if (a.testerId !== undefined && a.testerId !== "") invalid("two-member team has no separate tester");
+    if (new Set([...ids, reviewerId]).size !== ids.length + 1 || reviewerId === run.coordinator) {
+      invalid("independent verification required");
+    }
+    return { writers, testerId: "", reviewerId };
+  }
+  const testerId = find(run.members, a.testerId).id;
   if (new Set([...ids, testerId, reviewerId]).size !== ids.length + 2 ||
       testerId === run.coordinator || reviewerId === run.coordinator) invalid("independent verification required");
   return { writers, testerId, reviewerId };

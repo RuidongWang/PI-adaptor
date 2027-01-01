@@ -69,7 +69,7 @@
 {
   "client": {
     "name": "PI-IOS",
-    "version": "0.4.2",
+    "version": "0.5.0",
     "capabilities": {
       "attachments": true,
       "imageOutput": true,
@@ -89,7 +89,7 @@
   "protocolVersion": "2.0.0",
   "server": {
     "name": "pi-adaptor",
-    "version": "0.4.2",
+    "version": "0.5.0",
     "hostId": "uuid",
     "piVersion": "1.11.0"
   },
@@ -740,14 +740,14 @@ ACK 仅推进本连接对应订阅的已投递游标。回放和实时事件共�
 只有 `connection/initialize` 宣告相应能力时才使用。客户端还须核对认证 `connection/ping` 的 `hostId`、配对和本次连接。任务由 Host、会话与轮次共同定位，不用会话标题、文本、目录空闲状态推断。终态不被较早的活动事件覆盖。以下方法均需已认证 owner；任务历史是该 owner 可读的 Host 目录，回执和通知另按设备隔离。
 
 - `usage/tokens {epoch?,after?}` → `{epoch,after,entries,hasMore}`。首次传空对象。每页至多 250 条，保存后以响应的 epoch 和 after 加条数继续。账本变更或游标超出范围时从 0 重放。每条仅含轮次 ID 原始 UTF-8 的 SHA-256 小写十六进制摘要、结算时间、部分上报标记和可选的本轮 Token 数。按服务器和摘要去重，缺少 tokens 代表未上报。独立保存，删除会话、项目或清理任务历史后仍保留用量。
-- `botsTokenUsage` 为 true 时，可用 `usage/tokens {source:"bots",epoch?,after?}` 同步当前认证设备在所有项目的 Bots 用量。使用独立游标，每条含 `source:"bots"` 和稳定随机摘要，其他字段和分页方式与会话相同。每次模型响应按收到时间记一次，含讨论、助手设计、分工、例行任务、返工和复盘。未获有效用量时省略 `tokens` 并标记 `partial:true`。不计预算预留或字节估算，不回填缺少可靠来源的旧记录。删除工作空间内容不会删除账本。账本不含消息、提示词、项目路径或密钥。
+- `botsTokenUsage` 为 true 时，可用 `usage/tokens {source:"bots",epoch?,after?}` 同步工作空间在所有项目的 Bots 用量。支持 `workspaceHostShared` 时沿用主机共享范围。使用独立游标，每条含 `source:"bots"` 和稳定随机摘要，其他字段和分页方式与会话相同。每次模型响应按收到时间记一次，含讨论、助手设计、分工、例行任务、返工和复盘。未获有效用量时省略 `tokens` 并标记 `partial:true`。不计预算预留或字节估算，不回填缺少可靠来源的旧记录。删除工作空间内容不会删除账本。账本不含消息、提示词、项目路径或密钥。
 - `turn/list {limit?:1..100,cursor?:string}` → `{turns,total,retention,nextCursor?}`。默认 50，活动轮次优先，随后按结算时间倒序，保留最近 1000 项普通终态。`waiting_approval` 取当前审批状态。游标绑定请求设备、页大小与快照，单次使用、60 秒失效，最多 8 份快照。`CURSOR_EXPIRED` 需从头读，不能用未收齐或有重复轮次的分页覆盖缓存。已删除项目、会话和路径冲突的会话不可读。
 - `turn/lookup {sessionId,idempotencyKey}` → `{turn:Turn|null}`。只查询该设备同一会话最近 24 小时内写入完成的 `turn/start` 回执，不触发提交。无可靠回执返回 `null`；过期或被删除的轮次也可能返回 `NOT_FOUND`。二者均不代表没有执行。原提交是否可重试仍受 §3.1 约束。
 - `turn/report {sessionId,turnId}` → `{turn,state,evidence?}`。活动中或采集未完成为 `pending`，没有可信报告为 `unavailable`；`ready` 含 `{coverage,files,verification}`。报告不改变终态。`startedAt` 是可选执行起点，排队不计时。`progress.missingUsage:true` 表示至少一条模型响应没有有效用量；无有效用量显示未上报，有缺项显示部分统计，不能用 `sessionTokens` 替代。
 - `coverage` 为 `workspace`、`partial` 或 `unavailable`。只读比较已注册工作区根（`.git` 目录）执行前后 Git 列出的常规文件标识、大小、修改时间和模式，含未被忽略的未跟踪文件；跳过敏感、隐藏、符号链接和硬链接等路径。最多扫描 5000 个文件、返回 100 项 `{path,kind:added|modified|deleted}`。超限或受限时清单可能不完整。不扫描文件内容；原有脏文件未再变化时不计入，重新写入相同内容也可能列出。并发变动归属未确认，不是 Agent 的提交差异。
 - `verification` 含 `status`、`suites`、`passed`、`failed`、`skipped`。只识别本轮 bash 工具同一 `itemId` 的直接 Vitest JSON 调用和未截断的结构化输出，逐条核对断言、汇总、工具状态和退出码。计数按运行累计。`passed` 只代表已验证调用通过，不保证覆盖整个项目；`failed` 为有明确失败，`partial` 为跳过或只有部分证据，其他情况为 `unconfirmed`。不采信模型回复、普通命令成功或已有报告文件。
-- `task/notifications {enabled?:boolean}` → `{available,enabled}`。省略参数只读，显式布尔值修改开关，设置相同值幂等。默认关闭；管理员只能配置一台设备及受保护的 Bark 密钥文件。限该设备提交的待审批、最终成功和失败，按轮次、事件及审批 ID/版本去重；队列最多 1000 项，24 小时过期，最多尝试 5 次。每次投递前核对撤销、任务和审批有效性。外部接收与手机送达不是同一承诺。
-- `task/resolve {locator:uuid}` → `{turn,notice:{kind,sessionId,turnId,approvalId?,revision?},actionable}`。`kind` 为 `approval|completed|failed`。链接 `pi-ios://task/<设备 ID 的 SHA-256 前 24 个小写十六进制字符>/<随机 UUID>` 没有操作权限。只有未过期、仍匹配该设备的定位符才可解析；旧审批返回 `actionable:false`。进入审批需重新获取会话快照及当前版本，用户明确决定后单独调用 `approval/respond`，大参数仍需校验完整输入摘要。
+- `task/notifications {enabled?:boolean}` → `{available,enabled}`。省略参数只读，显式布尔值修改开关，设置相同值幂等。默认关闭；管理员只能配置一台设备及受保护的 Bark 密钥文件。会话提醒限该设备提交的审批、成功和失败事件，按轮次、事件及审批 ID 和版本去重。已开启结果通知的单人例行任务按项目和运行 ID 去重，发到主机绑定的设备。队列最多 1000 项，24 小时过期，最多尝试 5 次。每次投递前核对撤销、任务和审批有效性。外部接收与手机送达不是同一承诺。
+- `task/resolve {locator:uuid}` 对单人例行结果返回 `{workspace:{projectId,topicId,runId}}`，客户端须核对私聊与消息归属。会话任务返回 `{turn,notice:{kind,sessionId,turnId,approvalId?,revision?},actionable}`。`kind` 为 `approval|completed|failed`。链接 `pi-ios://task/<设备 ID 的 SHA-256 前 24 个小写十六进制字符>/<随机 UUID>` 没有操作权限。只有未过期、仍匹配该设备的定位符才可解析；旧审批返回 `actionable:false`。进入审批需重新获取会话快照及当前版本，用户明确决定后单独调用 `approval/respond`，大参数仍需校验完整输入摘要。
 
 ### 8.1.3 持续执行
 
@@ -862,13 +862,15 @@ ACK 仅推进本连接对应订阅的已投递游标。回放和实时事件共�
 
 ### 8.4 Bot 工作空间
 
-RACP 2.0 的可选能力 `workspace`，仅限已授权的 owner。服务端根据认证设备与可用项目确定存储范围，不允许从参数指定其他设备。与 Pi 会话、工具批准和单人持续任务的授权互相隔离。
+RACP 2.0 的可选能力 `workspace`，仅限已授权的 owner。支持 `workspaceHostShared` 时，同一台主机的已配对所有者共享角色库和各项目的记录。仅允许访问已授权的项目，客户端不能指定其他设备。与 Pi 会话、工具批准和单人持续任务的授权互相隔离。
 
 | 方法 | 参数与结果 |
 | --- | --- |
-| `workspace/inbox` | 空参数。返回最多 80 个任务摘要及是否截断，待决定项优先。不含目标、正文、文件名、密钥或批准凭据。 |
+| `workspace/inbox` | 空参数。返回最多 80 个任务摘要及是否截断，待决定项优先。存在单人计划时返回主机观测时间 `observedAt`，结果项可含 `notifyOnResult`、`resultTopicId`、`resultAt`。不含目标、正文、文件名、密钥或批准凭据。 |
 | `workspace/read` | `projectId` → 含 `revision` 的项目快照。收到 `host.changed` 的 workspace 变化提示后重新读取；事件不承载正文。 |
 | `workspace/steps` | `projectId`、`runId`、`before` → 同名参数和按时间正序排列的 `steps`。仅限当前配对设备与可访问的项目。首次传任务的 `archivedStepCount`，每页取该位置之前最多 10 条，下一页传原位置减去本页条数，减至 0 时结束。 |
+| `workspace/results` | 单人例行任务历史。传 `projectId`、`topicId`、`before` 按时间正序读取游标前至多 10 条私聊结果。起始游标为话题的 `archivedResultCount`，每次减去返回条数。或传 `projectId`、`runId` 读取已归档的单次 `run` 和对应消息。 |
+| `workspace/approve` | 按项目、审批 ID 与版本处理工具请求。需要主机支持 `workspaceTools`。 |
 | `workspace/apply` | `projectId`、`key`、`expectedRevision`、`action` 及动作字段 → 最新快照。客户端每次新操作生成新键，重试保留原键和原参数。仅在实际调用模型或显式委托时提供临时密钥及服务绑定。 |
 | `workspace/preview` | `projectId`、Base64 的 `archive` 和可选 `language` → v3 角色、团队、警告。预览不落盘；确认后以 `import` 提交相同内容。 |
 | `workspace/export` | `projectId`、`teamId` → `manifest` 文本，排除执行记录与授权。 |
@@ -879,15 +881,46 @@ RACP 2.0 的可选能力 `workspace`，仅限已授权的 owner。服务端根�
 - `draft → plan → start` 或 `draft → start` 冻结成员角色和验收内容。支持 `pause/resume/edit/cancel`。只规划的任务恢复后仍停在待确认。预算跨阶段累计，调用前预扣，中断且无法结算时不返还预扣。目标、条件或成员配置变化会作废旧证据。
 - 独立验证和审查均针对同一个交付摘要。文本规则为 `contains:`、`excludes:`、`heading:`、`jsonKey:`。非规则条件标记为模型意见，人工接收后状态是 `accepted`，而不是 `completed`。两者均不代表执行过编译、项目测试或部署。
 - `accept` 必须提供任务 ID 和本次摘要。只允许项目根目录内单个非隐藏、非敏感的 UTF-8 文本目标，已有输入不超过 32 KiB。原文件存在时只写单独的提案，确认前复核目录和基线，冲突时不替换文件。
-- `routine/toggle/delegate/revoke`：最短间隔 15 分钟，默认只创建草稿。临时委托只允许纯文稿，最长 24 小时、最多 10 次；不含文件写入或最终接收权限。错过的触发不批量补跑。重启后必须重新委托。
+- 固定团队计划用 `routine/toggle/delegate/revoke`，最短间隔 15 分钟，默认只创建草稿。临时委托只允许纯文稿，最长 24 小时、最多 10 次。错过的触发不批量补跑。重启后必须重新委托。
+
+#### 单人例行任务
+
+主机声明 `workspaceSoloRoutines` 后，在项目范围调用 `workspace/apply`，使用 `action="routine"`、`dispatch="direct"`、`botId`、名称、目标、模型绑定、`timeZone`、`nextAt`（Unix 毫秒）和 `intervalMinutes`。不携带 `teamId`，不支持并行和文件交付目标。可传 `topicId` 指向同一助手的私聊。省略时优先选择助手版本相同的最近私聊，否则沿用最近私聊或新建。聊天历史不会自动成为任务输入。
+
+- `schedule` 可选 `daily`、`weekdays`（周一至周五）、`weekly`、`interval`。日历计划按创建时区的本地时分触发，周计划沿用首次触发的星期。固定间隔最短 15 分钟。主机每 15 秒检查，到期时间随任务创建一并提交。同一计划不重叠，漏过多个时段仅执行一次。
+- `notifyOnResult` 缺省为 true。`action="routineSettings"` 传入计划 `id` 和 `enabled`、`notifyOnResult` 中至少一项。停用会终止正在执行的自动任务并释放模型密钥。重新启用须按已保存的模型重新授权，跳过暂停期间的触发。`remove` 的 `target="routine"` 移除计划并保留历史。删除关联私聊或共享助手前须先移除计划。
+- 按单次预算、工具权限和审批策略自动执行。`workspaceFullAccess` 支持 `toolPolicy="full_access"`，直接修改模式下可用服务用户权限操作项目外文件和执行命令，无逐次审批。副本模式下限制为只读工具。指派助手使用冻结的角色与模型配置，凭据只留在当前进程。重启后需要密钥的计划返回 `needsAuthorization=true`，需重新启用。
+- 完成或失败与私聊消息一起提交。消息包含 `routineRunId`、`routineName` 和 `routineFailed`，任务包含 `resultTopicId`、`resultAt` 和 `notifyOnResult`。客户端据此合并实况与最终消息。重启中断的执行会在私聊说明失败，不重放工具。静音不影响私聊投递。主机重启后补交尚未排入提醒队列的结果，Bark 仅接收通用状态和无授权能力的链接。
+
+#### 立即执行一次
+
+主机声明 `workspaceRoutineRunNow` 时，可在项目范围调用 `workspace/apply`。提交 `action="runRoutineNow"`、计划 `id`、`projectId`、`expectedRevision`、`key` 和本次需要的 `providerKeys`。请求不能覆盖定时、成员、话题、权限或预算。主机将独立的运行记录与回执一并保存，随后开始执行。传输失败后用原键和原参数重试，不会重复执行。
+
+- 新记录保留 `routineId`，标记 `manualRoutine=true` 和 `automatic=false`。从计划复制成员、模型、目标、验收条件和单次预算。手动调用的授权只用于这次运行，既不借用也不替换计划授权。计划可处于暂停状态。
+- 单人结果及失败原因发送至原私聊，消息带 `manualRoutine=true`，遵循通知设置。团队执行沿用规划、写作、验证、审查及人工验收流程，无需限时委托，不扣除委托次数。
+- 计划有活跃执行时拒绝重复启动并返回 `SESSION_BUSY`。定时检查碰到同一计划正在手动执行时保留 `nextAt`，后续检查再处理到期任务。手动团队任务等待验收时不会挡住下次定时触发。暂停计划只影响自动执行，删除计划会取消在途手动执行。主机重启不重放已提交的手动请求。
+
+#### 编辑已有例行任务
+
+声明 `workspaceRoutineEdit` 的主机支持在项目范围调用 `workspace/apply` 的 `action="editRoutine"`。传入 `projectId`、原计划 `id`、`key`、`expectedRevision` 和至少一个要变更的字段。主机原地更新该计划，递增 `editRevision`，并返回最新工作空间快照。计时器正常推进 `nextAt` 不改变 `editRevision`。重复提交使用原键和原参数。
+
+| 可编辑字段 | 行为 |
+| --- | --- |
+| `name`、`goal`、`criteria` | 目标不能为空。条件最多 10 项，传空数组可清空。 |
+| `nextAt`、`timeZone`、`schedule`、`intervalMinutes` | 新的时间须在未来 366 天内，单位为 Unix 毫秒。日历规则为 `daily`、`weekdays`、`weekly`，固定间隔 `interval` 支持 15 至 525600 分钟。旧团队计划省略 `schedule` 时为固定间隔。未改时间时省略 `nextAt`，避免覆盖定时器已推进的时间。 |
+| `toolPolicy`、`approvalMode`、`deliveryMode` | 新策略仅用于后续执行。当前运行、已生成的待办、历史步骤和已生效工具操作均保持不变。 |
+| `maxRequests`、`maxTokens`、`maxSeconds`、`maxRepairs`、`unlimitedRepairs` | 使用任务预算的数值范围。按次计算，不改主机默认预算。 |
+| `notifyOnResult` | 限单个助手。保存后按最新开关投递尚未发送的结果提醒。 |
+
+计划的成员快照、模型绑定、话题、文件目标及启用状态不能通过此动作替换。已启用的单人计划按冻结的成员模型验证编辑设备提交的 `providerKeys`，不复用其他设备的凭据。暂停计划编辑无需凭据。新授权仅用于后续执行，正在运行的任务保留原设备授权。团队编辑会清零旧委托的剩余次数，已启动的执行仍受旧委托期限和撤销操作约束。停用后重新启用会跳过错过的触发。
 
 #### PI Bot 指派和复盘
 
 快照中的 `chiefId` 标明首席。客户端按快照中的独立字段判断可用能力。
 
-- 主机声明 `workspaceLibrary` 时，显式空字符串 `projectId` 代表当前配对设备的共享角色库。支持读取、模板预览与导出，角色写入接受 `bot`、`team`、`import` 及删除助手或团队。空库范围没有文件系统根路径，拒绝项目任务、话题、记忆与自动化。项目读写仍需校验路径与项目状态。
+- 主机声明 `workspaceLibrary` 时，显式空字符串 `projectId` 代表主机的共享角色库。支持读取、模板预览与导出，角色写入接受 `bot`、`team`、`import` 及删除助手或团队。空库范围没有文件系统根路径，拒绝项目任务、话题、记忆与自动化。项目读写仍需校验路径与项目状态。
 - `sharedLibrary=true` 表示角色、团队及模型取自共享库，项目快照版本随共享库或该项目任一写入递增。旧角色按 ID 和配置内容合并，ID 相同但内容不同的助手和团队分别保留并重映射引用。话题记录、任务快照、私有记忆、复盘开关及已授权的计划不随角色库共享。
-- 主机声明 `workspaceTaskBudget` 时，`workspace/read` 在共享库和项目中均返回 `supportsUnlimitedTaskBudget=true` 和 `taskBudgetDefaults`。在 `projectId=""` 范围提交 `workspace/apply` 的 `action="taskBudgetDefaults"`，至少提供一个顶层预算字段，未提供的字段保留原值。变更按当前配对设备持久保存，遵守共享库版本和请求去重规则，不启动任务或模型调用。
+- 主机声明 `workspaceTaskBudget` 时，`workspace/read` 在共享库和项目中均返回 `supportsUnlimitedTaskBudget=true` 和 `taskBudgetDefaults`。在 `projectId=""` 范围提交 `workspace/apply` 的 `action="taskBudgetDefaults"`，至少提供一个顶层预算字段，未提供的字段保留原值。变更在共享角色库持久保存，遵守共享库版本和请求去重规则，不启动任务或模型调用。
 - `draft` 和 `routine` 逐项继承默认值，显式字段仅覆盖本次任务或例行计划。`edit` 未传的值取自已有任务。既有任务、例行计划及从历史任务衍生的改进草稿保留原预算。初始值为 `maxRequests=15`、`maxTokens=64000`、`maxSeconds=900`、`maxRepairs=2`。
 - `supportsUnlimitedTaskBudget=true` 时前三项可独立传 0 取消上限。有限请求次数为 1 至 100，Token 为 1,024 至 1,000,000，时长为 10 至 86,400 秒。旧主机仅声明 `supportsUnlimitedTaskTokens=true` 时，仅允许 `maxTokens=0`。
 - 快照声明 `supportsUnlimitedRepairs=true` 时，`taskBudgetDefaults`、`draft`、`routine` 和 `edit` 可传 `unlimitedRepairs=true`。自动返工和人工退回共用 `repairs` 计数，不受次数限制。`maxRepairs` 仍为 0 至 5，保留为关闭不限后的上限，0 禁止返工。仅传 `maxRepairs` 或显式传 `unlimitedRepairs=false` 均恢复有限模式。省略两项则继承原设置。旧快照缺少标志时按有限次数处理。
@@ -897,7 +930,7 @@ RACP 2.0 的可选能力 `workspace`，仅限已授权的 owner。服务端根�
 - 当项目快照的 `supportsBotModels` 为真，`bot` 可保存 `providerId`、`baseUrl`、`modelId` 和 `thinking`。三项服务和模型字段均传空字符串可恢复跟随默认。旧版仅指定模型 ID 的配置使用对话或任务的默认服务。服务 ID 和地址都需要与目录一致。
 - 私聊、群聊和首席设计按回复者的专用模型执行。模型偏好更新后，现有讨论的后续消息使用新值，已保存任务和例行计划仍使用冻结的成员配置。新回复、任务步骤和助手设计结果记录服务 ID、模型 ID 与所选思考强度。导入导出只使用角色和技能文本。闲时复盘继续使用单独授权的服务。
 - `workspace/apply` 在调用模型时可传 `providerKeys` 数组，每项含 `providerId`、`baseUrl` 和 `apiKey`。同一服务只传一项，不与旧版 `providerBinding` 和 `apiKey` 混用。单次对话只提供回复者所需的授权。仅规划时只需协调人。已确定分工时按实际参与成员授权，尚未规划时可授权全部候选。服务端拒绝无关、重复或地址不符的凭据。跨服务任务的每次请求只使用对应服务的密钥，密钥不写入快照或回执。
-- 省略 `dispatch` 时沿用 `teamId` 固定分工。`direct` 要求 `botId`，由一人规划和撰写。主机在写作步骤记录文本检查，人工接收后为 `accepted`。
+- 普通任务省略 `dispatch` 时沿用 `teamId` 固定分工。`direct` 要求 `botId`，由一人规划和撰写。主机在写作步骤记录文本检查，人工接收后为 `accepted`。
 - `chief` 无 `teamId` 时由项目首席分配，有团队时限群内分配。`assignment` 包含 `writers[{botId,task}]`、`testerId`、`reviewerId`。普通任务选一位作者，并行任务选两至四位。验证与审查须由不同成员执行，两人均不得参与写作或协调。首席返回非法分工时暂停，不能跳过检查。
 - `topicId` 只关联相符的私聊或群聊。讨论请求可查看本话题最近五份任务的简要状态和分工，不携带交付正文和其他话题记录。派发时只使用编辑框内文字及已启用的项目和群话题记忆。选择不同受众时解除原话题关联。
 - `revise` 携带 `id`、当前 `digest` 和修改意见 `text`。记录人工退回，消耗一次返工次数，废弃旧摘要，保留分工并停在 `planned`。用户确认 `start` 后修改及复验。

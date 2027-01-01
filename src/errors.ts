@@ -61,6 +61,5 @@ export class HostError extends Error {
 
 export function asHostError(error: unknown): HostError {
   if (error instanceof HostError) return error;
-  if (error instanceof Error) return new HostError("INTERNAL", error.message);
-  return new HostError("INTERNAL", String(error));
+  return new HostError("INTERNAL", "internal error");
 }

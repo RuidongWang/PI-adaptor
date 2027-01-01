@@ -166,7 +166,12 @@ export class SkillRegistry {
   /// transactions safe.
   private readonly indexMutex = new KeyedMutex();
 
-  constructor(dataDir: string, private readonly allowedRoot: string, private readonly allowPrivateHosts = false) {
+  constructor(
+    dataDir: string,
+    private readonly allowedRoot: string,
+    private readonly allowPrivateHosts = false,
+    private readonly privateRoots: readonly string[] = []
+  ) {
     this.index = join(dataDir, "skills", "index.json");
     this.root = join(dataDir, "skills", "versions");
   }
@@ -199,10 +204,20 @@ export class SkillRegistry {
     if (source.type === "directory") {
       if (!source.path) throw new HostError("INVALID_ARGUMENT", "directory source requires path");
       const path = await realpath(resolve(source.path, source.subdir ?? ""));
-      const allowed = await realpath(resolve(this.allowedRoot));
+      const allowed = await realpath(resolve(this.allowedRoot)).catch(() => resolve(this.allowedRoot));
       const rel = relative(allowed, path);
       if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
         throw new HostError("INVALID_ARGUMENT", "skill directory escapes allowed root");
+      }
+      for (const candidate of [...this.privateRoots, this.root, resolve(this.index, "..")]) {
+        const restricted = await realpath(resolve(candidate)).catch(() => resolve(candidate));
+        const toRestricted = relative(restricted, path);
+        const fromPath = relative(path, restricted);
+        const insideRestricted = toRestricted === "" || (!toRestricted.startsWith(`..${sep}`) && toRestricted !== ".." && !isAbsolute(toRestricted));
+        const enclosesRestricted = fromPath === "" || (!fromPath.startsWith(`..${sep}`) && fromPath !== ".." && !isAbsolute(fromPath));
+        if (insideRestricted || enclosesRestricted) {
+          throw new HostError("INVALID_ARGUMENT", "skill directory overlaps private host directory");
+        }
       }
       await assertNoSymlinks(path);
       return { path };
@@ -348,6 +363,66 @@ export class SkillRegistry {
       await this.save(data);
       // An active turn may still read auxiliary files from this immutable version.
       return true;
+    });
+  }
+
+  /**
+   * Reclaim unreferenced version directories and abandoned temporary staging/clone
+   * directories under `skills/versions` after a safe grace window so active turns
+   * reading recently updated or deleted immutable versions are never disrupted.
+   */
+  async gcVersions(now = new Date(), graceWindowMs = 24 * 60 * 60 * 1000): Promise<number> {
+    return this.indexMutex.run("index", async () => {
+      const activePaths = new Set((await this.load()).skills.map((skill) => resolve(skill.path)));
+      let topEntries;
+      try {
+        topEntries = await readdir(this.root, { withFileTypes: true });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
+        throw error;
+      }
+      let removed = 0;
+      const cutoff = now.getTime() - graceWindowMs;
+      for (const entry of topEntries) {
+        const entryPath = join(this.root, entry.name);
+        const info = await lstat(entryPath).catch(() => null);
+        if (!info || info.isSymbolicLink() || !info.isDirectory()) continue;
+        if (entry.name.startsWith(".clone-")) {
+          if (info.mtimeMs <= cutoff) {
+            await rm(entryPath, { recursive: true, force: true });
+            removed += 1;
+          }
+          continue;
+        }
+        const children = await readdir(entryPath, { withFileTypes: true }).catch(() => []);
+        let keptAny = false;
+        for (const child of children) {
+          const childPath = join(entryPath, child.name);
+          const resolvedChild = resolve(childPath);
+          if (activePaths.has(resolvedChild)) {
+            keptAny = true;
+            continue;
+          }
+          const childInfo = await lstat(childPath).catch(() => null);
+          if (!childInfo || childInfo.isSymbolicLink() || !childInfo.isDirectory()) {
+            keptAny = true;
+            continue;
+          }
+          if (childInfo.mtimeMs > cutoff) {
+            keptAny = true;
+            continue;
+          }
+          await rm(childPath, { recursive: true, force: true });
+          removed += 1;
+        }
+        if (!keptAny) {
+          const remaining = await readdir(entryPath).catch(() => null);
+          if (remaining && remaining.length === 0) {
+            await rm(entryPath, { recursive: true, force: true });
+          }
+        }
+      }
+      return removed;
     });
   }
 }

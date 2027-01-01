@@ -765,7 +765,9 @@
     {"jsonrpc":"2.0","id":117,"method":"workspace/preview","params":{"projectId":"p","archive":"eyJmb3JtYXQiOiJwaWJvdC10ZWFtIiwidmVyc2lvbiI6MywiYm90cyI6W3sicmVmIjoiYSIsIm5hbWUiOiJBIiwic3lzdGVtUHJvbXB0IjoiQiJ9XSwiZ3JvdXBzIjpbXX0="}},
     {"jsonrpc":"2.0","id":118,"method":"workspace/export","params":{"projectId":"p","teamId":"dev"}},
     {"jsonrpc":"2.0","id":119,"method":"workspace/inbox","params":{}},
-    {"jsonrpc":"2.0","id":120,"method":"workspace/steps","params":{"projectId":"p","runId":"r","before":1}}
+    {"jsonrpc":"2.0","id":120,"method":"workspace/steps","params":{"projectId":"p","runId":"r","before":1}},
+    {"jsonrpc":"2.0","id":121,"method":"workspace/approve","params":{"projectId":"p","approvalId":"appr-1","decision":"allow_once","expectedRevision":1}},
+    {"jsonrpc":"2.0","id":122,"method":"workspace/results","params":{"projectId":"p","topicId":"t","before":1}}
   ],
   "responses": [
     {
@@ -1776,8 +1778,10 @@
     {"jsonrpc":"2.0","id":116,"result":{"projectId":"p","revision":1,"bots":[{"id":"a","name":"Editor","prompt":"Review","version":1,"modelId":"","thinking":"","skill":""}],"teams":[],"topics":[],"memories":[],"runs":[],"routines":[],"delegations":[]}},
     {"jsonrpc":"2.0","id":117,"result":{"bots":[{"id":"a","name":"A","prompt":"B","version":1,"modelId":"","thinking":"","skill":""}],"teams":[],"warnings":[]}},
     {"jsonrpc":"2.0","id":118,"result":{"manifest":"{}"}},
-    {"jsonrpc":"2.0","id":119,"result":{"items":[],"truncated":false}},
-    {"jsonrpc":"2.0","id":120,"result":{"projectId":"p","runId":"r","before":1,"steps":[{"id":"step","kind":"plan","author":"dev","at":1,"taskRevision":0,"attempt":0,"text":"Plan","digest":"digest","tokens":4,"passed":true,"evidence":[]}]}}
+    {"jsonrpc":"2.0","id":119,"result":{"observedAt":5,"items":[{"id":"r","projectId":"p","createdAt":1,"status":"completed","taskRevision":0,"attempt":0,"requests":1,"tokens":10,"routine":true,"resultAt":4,"resultTopicId":"t","notifyOnResult":true}],"truncated":false}},
+    {"jsonrpc":"2.0","id":120,"result":{"projectId":"p","runId":"r","before":1,"steps":[{"id":"step","kind":"plan","author":"dev","at":1,"taskRevision":0,"attempt":0,"text":"Plan","digest":"digest","tokens":4,"passed":true,"evidence":[]}]}},
+    {"jsonrpc":"2.0","id":121,"result":{"resolved":true,"alreadyResolved":false}},
+    {"jsonrpc":"2.0","id":122,"result":{"projectId":"p","topicId":"t","before":1,"messages":[{"id":"msg","text":"Report","author":"dev","at":1,"tokens":10,"routineRunId":"r","routineName":"Daily"}]}}
   ],
   "notifications": [
     {
@@ -2554,6 +2558,180 @@
           },
           "epoch": "ep",
           "sequence": 13
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "events/event",
+      "params": {
+        "event": {
+          "scope": "host",
+          "kind": "workspace.actor.started",
+          "payload": {
+            "projectId": "p",
+            "runId": "r",
+            "topicId": "t",
+            "stepId": "s1",
+            "botId": "dev",
+            "kind": "write",
+            "attempt": 0,
+            "taskRevision": 0,
+            "modelId": "m",
+            "providerId": "prov"
+          },
+          "epoch": "ep",
+          "sequence": 14
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "events/event",
+      "params": {
+        "event": {
+          "scope": "host",
+          "kind": "workspace.actor.delta",
+          "payload": {
+            "projectId": "p",
+            "runId": "r",
+            "topicId": "t",
+            "stepId": "s1",
+            "botId": "dev",
+            "delta": "Hello "
+          },
+          "epoch": "ep",
+          "sequence": 15
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "events/event",
+      "params": {
+        "event": {
+          "scope": "host",
+          "kind": "workspace.actor.tool",
+          "payload": {
+            "projectId": "p",
+            "runId": "r",
+            "topicId": "t",
+            "stepId": "s1",
+            "botId": "dev",
+            "toolCallId": "tc1",
+            "toolName": "read",
+            "status": "completed",
+            "inputSummary": "src/app.ts",
+            "outputPreview": "export const ok = true;",
+            "durationMs": 12
+          },
+          "epoch": "ep",
+          "sequence": 16
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "events/event",
+      "params": {
+        "event": {
+          "scope": "host",
+          "kind": "workspace.actor.completed",
+          "payload": {
+            "projectId": "p",
+            "runId": "r",
+            "topicId": "t",
+            "stepId": "s1",
+            "botId": "dev",
+            "kind": "write",
+            "passed": true,
+            "summary": "Updated app.ts",
+            "text": "Updated app.ts",
+            "tools": [{ "id": "tc1", "name": "read", "status": "completed", "inputSummary": "src/app.ts", "durationMs": 12 }],
+            "tokens": 42,
+            "durationMs": 120
+          },
+          "epoch": "ep",
+          "sequence": 17
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "events/event",
+      "params": {
+        "event": {
+          "scope": "host",
+          "kind": "workspace.approval.requested",
+          "payload": {
+            "projectId": "p",
+            "runId": "r",
+            "topicId": "t",
+            "botId": "dev",
+            "approval": {
+              "approvalId": "appr-1",
+              "projectId": "p",
+              "runId": "r",
+              "topicId": "t",
+              "stepId": "s1",
+              "botId": "dev",
+              "botName": "全栈开发",
+              "toolName": "bash",
+              "risk": "medium",
+              "summary": "pnpm test",
+              "inputPreview": "{\"command\":\"pnpm test\"}",
+              "taskRevision": 0,
+              "revision": 1,
+              "expiresAt": 1700000000000
+            }
+          },
+          "epoch": "ep",
+          "sequence": 18
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "events/event",
+      "params": {
+        "event": {
+          "scope": "host",
+          "kind": "workspace.approval.resolved",
+          "payload": {
+            "projectId": "p",
+            "runId": "r",
+            "topicId": "t",
+            "botId": "dev",
+            "approvalId": "appr-1",
+            "status": "allowed"
+          },
+          "epoch": "ep",
+          "sequence": 19
+        }
+      }
+    },
+    {
+      "jsonrpc": "2.0",
+      "method": "events/event",
+      "params": {
+        "event": {
+          "scope": "host",
+          "kind": "workspace.run.updated",
+          "payload": {
+            "projectId": "p",
+            "runId": "r",
+            "topicId": "t",
+            "status": "running",
+            "stage": "write",
+            "note": "",
+            "requests": 1,
+            "tokens": 42,
+            "elapsed": 120,
+            "repairs": 0,
+            "revision": 3
+          },
+          "epoch": "ep",
+          "sequence": 20
         }
       }
     }

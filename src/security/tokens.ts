@@ -1,7 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
 import { HostError } from "../errors.js";
-import { readJsonFile, writeJsonFileAtomic } from "../util/json-file.js";
+import { CachedJsonDocument } from "../util/cached-json-document.js";
 import { opaqueToken, sha256, uuid } from "../util/id.js";
 import { SerialQueue } from "../util/serial-queue.js";
 
@@ -48,7 +48,7 @@ function digestEquals(left: string, right: string): boolean {
 }
 
 export class TokenStore {
-  private readonly path: string;
+  private readonly document: CachedJsonDocument<TokenFile>;
   private readonly writes = new SerialQueue();
   private readonly pendingRotations = new Map<
     string,
@@ -68,25 +68,45 @@ export class TokenStore {
   /// invalidated by `save()` so revocation/rotation take effect immediately.
   private readonly authCache = new Map<string, { device: DeviceRecord; cachedAt: number }>();
   private readonly lastUsedPersistedAt = new Map<string, number>();
+  private generation = 0;
+
+  get credentialGeneration(): number {
+    return this.generation;
+  }
 
   waitForWrites(): Promise<void> {
     return this.writes.wait();
   }
 
   constructor(dataDir: string) {
-    this.path = join(dataDir, "meta", "tokens.json");
+    this.document = new CachedJsonDocument<TokenFile>(
+      join(dataDir, "meta", "tokens.json"),
+      () => ({ version: 1, devices: [], pairing: [] }),
+      1,
+      "unsupported token store version"
+    );
   }
 
-  private async load(): Promise<TokenFile> {
-    const data = await readJsonFile<TokenFile>(this.path, { version: 1, devices: [], pairing: [] });
-    if (data.version !== 1) throw new HostError("INTERNAL", "unsupported token store version");
-    return data;
+  private load(): Promise<TokenFile> {
+    return this.document.load();
+  }
+
+  private async draft(): Promise<TokenFile> {
+    return structuredClone(await this.load());
   }
 
   private async save(data: TokenFile): Promise<void> {
     // Any mutation may revoke/rotate a token; drop cached identities first.
+    this.generation++;
     this.authCache.clear();
-    await writeJsonFileAtomic(this.path, data, 0o600);
+    await this.document.save(data);
+  }
+
+  /// Record advisory usage from an already-authenticated socket at most once
+  /// per minute without re-authenticating or blocking the frame path.
+  noteDeviceUsed(deviceId: string, lastUsedAtIso?: string, now = new Date()): void {
+    const last = this.lastUsedPersistedAt.get(deviceId) ?? (lastUsedAtIso ? Date.parse(lastUsedAtIso) : 0);
+    if (now.getTime() - last > 60_000) this.touchLastUsed(deviceId, now);
   }
 
   /// Refresh lastUsedAt in the background at most once per minute per device.
@@ -95,11 +115,11 @@ export class TokenStore {
     this.lastUsedPersistedAt.set(deviceId, now.getTime());
     void this.writes.run(async () => {
       try {
-        const data = await this.load();
+        const data = await this.draft();
         const device = data.devices.find((entry) => entry.deviceId === deviceId);
         if (!device || device.revokedAt) return;
         device.lastUsedAt = now.toISOString();
-        await writeJsonFileAtomic(this.path, data, 0o600);
+        await this.document.save(data);
       } catch {
         // best-effort only
       }
@@ -108,7 +128,7 @@ export class TokenStore {
 
   async createPairingToken(ttlSeconds = 600, now = new Date()): Promise<{ token: string; expiresAt: string }> {
     return this.writes.run(async () => {
-      const data = await this.load();
+      const data = await this.draft();
       const token = opaqueToken("ppt2");
       const expiresAt = new Date(now.getTime() + ttlSeconds * 1000).toISOString();
       data.pairing = data.pairing.filter((entry) => !entry.consumedAt && Date.parse(entry.expiresAt) > now.getTime());
@@ -120,7 +140,7 @@ export class TokenStore {
 
   async pair(token: string, label: string, now = new Date()): Promise<{ deviceId: string; deviceToken: string }> {
     return this.writes.run(async () => {
-      const data = await this.load();
+      const data = await this.draft();
       const hash = sha256(token);
       const record = data.pairing.find((entry) => !entry.consumedAt && digestEquals(entry.tokenHash, hash));
       if (!record) throw new HostError("PAIRING_FAILED", "pairing token is invalid or already used");
@@ -151,7 +171,7 @@ export class TokenStore {
         (cached.device.tokenHash === tokenHash || Date.parse(cached.device.previousValidUntil ?? "") > now.getTime())) {
       const last = this.lastUsedPersistedAt.get(cached.device.deviceId) ?? Date.parse(cached.device.lastUsedAt);
       if (now.getTime() - last > 60_000) this.touchLastUsed(cached.device.deviceId, now);
-      return cached.device;
+      return structuredClone(cached.device);
     }
     return this.writes.run(async () => {
       const data = await this.load();
@@ -166,16 +186,17 @@ export class TokenStore {
               digestEquals(entry.previousTokenHash, hash)))
       );
       if (!device) throw new HostError("UNAUTHORIZED", "device token is invalid or revoked");
-      const last = this.lastUsedPersistedAt.get(device.deviceId) ?? Date.parse(device.lastUsedAt);
-      if (now.getTime() - last > 60_000) this.touchLastUsed(device.deviceId, now);
-      this.authCache.set(tokenHash, { device, cachedAt: now.getTime() });
-      return device;
+      const snapshot = structuredClone(device);
+      const last = this.lastUsedPersistedAt.get(snapshot.deviceId) ?? Date.parse(snapshot.lastUsedAt);
+      if (now.getTime() - last > 60_000) this.touchLastUsed(snapshot.deviceId, now);
+      this.authCache.set(tokenHash, { device: snapshot, cachedAt: now.getTime() });
+      return structuredClone(snapshot);
     });
   }
 
   async revoke(deviceId: string, now = new Date()): Promise<boolean> {
     return this.writes.run(async () => {
-      const data = await this.load();
+      const data = await this.draft();
       const device = data.devices.find((entry) => entry.deviceId === deviceId);
       if (!device) throw new HostError("DEVICE_NOT_FOUND", "device not found");
       if (device.revokedAt) return false;
@@ -187,12 +208,10 @@ export class TokenStore {
   }
 
   async listDevices(): Promise<Array<Omit<DeviceRecord, "tokenHash" | "previousTokenHash" | "pendingRotation">>> {
-    return this.writes.run(async () => {
-      return (await this.load()).devices.map(
-        ({ tokenHash: _tokenHash, previousTokenHash: _previousTokenHash, pendingRotation: _pendingRotation, ...device }) =>
-          device
-      );
-    });
+    return (await this.load()).devices.map(
+      ({ tokenHash: _tokenHash, previousTokenHash: _previousTokenHash, pendingRotation: _pendingRotation, ...device }) =>
+        ({ ...device })
+    );
   }
 
   async rotate(
@@ -208,7 +227,7 @@ export class TokenStore {
     const idempotencyKey = typeof idempotencyKeyOrNow === "string" ? idempotencyKeyOrNow : undefined;
     const now = idempotencyKeyOrNow instanceof Date ? idempotencyKeyOrNow : maybeNow;
     return this.writes.run(async () => {
-      const data = await this.load();
+      const data = await this.draft();
       const device = data.devices.find((entry) => entry.deviceId === deviceId && !entry.revokedAt);
       if (!device) throw new HostError("DEVICE_NOT_FOUND", "device not found");
 
@@ -229,7 +248,8 @@ export class TokenStore {
 
       const deviceToken = opaqueToken("pdt2");
       const previousTokenValidUntil = new Date(now.getTime() + 5 * 60 * 1000).toISOString();
-      const previousTokenHash = device.tokenHash;
+      // Preserve the last confirmed credential if a previous rotation was never confirmed.
+      const previousTokenHash = device.pendingRotation?.previousTokenHash ?? device.tokenHash;
       const rotationId = uuid();
       device.previousTokenHash = previousTokenHash;
       device.previousValidUntil = previousTokenValidUntil;
@@ -267,7 +287,7 @@ export class TokenStore {
     onConfirmed?: (previousTokenHash: string) => void
   ): Promise<boolean> {
     return this.writes.run(async () => {
-      const data = await this.load();
+      const data = await this.draft();
       const device = data.devices.find((entry) => entry.deviceId === deviceId && !entry.revokedAt);
       if (!device) throw new HostError("DEVICE_NOT_FOUND", "device not found");
       if (!device.pendingRotation || device.pendingRotation.rotationId !== rotationId) {
@@ -291,7 +311,7 @@ export class TokenStore {
    */
   async recoverUnconfirmedRotations(): Promise<void> {
     return this.writes.run(async () => {
-      const data = await this.load();
+      const data = await this.draft();
       let changed = false;
       this.pendingRotations.clear();
       for (const device of data.devices) {

@@ -2,18 +2,66 @@ import { HostError } from "../errors.js";
 import { uuid } from "../util/id.js";
 import { obj } from "../server/request-params.js";
 
+export const HOST_WORKSPACE_OWNER = "host";
+
 export type Input = Record<string, unknown>;
 export type Scope = { owner: string; projectId: string };
 export type Binding = { providerId: string; modelId: string; baseUrl: string };
+export type ToolPolicy = "none" | "read_only" | "coding" | "full_access";
+export type ApprovalMode = "ask" | "auto";
+export type DeliveryMode = "direct" | "proposal";
+export const DEFAULT_TOOL_POLICY: ToolPolicy = "read_only";
+export const DEFAULT_APPROVAL_MODE: ApprovalMode = "ask";
+export const DEFAULT_DELIVERY_MODE: DeliveryMode = "direct";
+export const DEFAULT_CHAT_READ_ONLY_TOOLS = true;
+export type StepToolTrace = {
+  id: string;
+  name: string;
+  status: "completed" | "failed";
+  inputSummary?: string;
+  outputPreview?: string;
+  durationMs?: number;
+};
+export type ActiveActorToolState = {
+  toolCallId: string;
+  toolName: string;
+  status: "running" | "completed" | "failed";
+  inputSummary?: string;
+  outputPreview?: string;
+  durationMs?: number;
+};
+export type ActiveActorState = {
+  projectId: string;
+  runId: string;
+  topicId: string;
+  stepId: string;
+  botId: string;
+  kind: Stage | "chat";
+  attempt: number;
+  taskRevision: number;
+  assignedTask?: string;
+  modelId: string;
+  providerId: string;
+  startedAt: number;
+  text: string;
+  tools: ActiveActorToolState[];
+};
 export type Bot = { id: string; name: string; prompt: string; skill: string; modelId: string; thinking: string; version: number;
   providerId?: string; baseUrl?: string };
 type UsedModel = { providerId?: string; modelId?: string; thinking?: string };
 export type Team = { id: string; name: string; members: string[]; coordinator: string; version: number };
-export type Message = UsedModel & { id: string; text: string; author: string; at: number; tokens: number };
+export type Message = UsedModel & { id: string; text: string; author: string; at: number; tokens: number;
+  routineRunId?: string; routineName?: string; routineFailed?: boolean; manualRoutine?: boolean };
 export type Topic = { id: string; name: string; botId: string; teamId: string; members: Bot[]; coordinator: string;
-  messages: Message[]; pending?: string; error?: string };
+  messages: Message[]; pending?: string; error?: string; readOnlyTools?: boolean; archivedResultCount?: number };
 export type Memory = { id: string; text: string; scope: "personal" | "bot" | "topic" | "project"; target: string; source: string; enabled: boolean };
 export type Budget = { maxRequests: number; maxTokens: number; maxSeconds: number; maxRepairs: number; unlimitedRepairs?: boolean };
+export type TaskBudgetDefaults = Budget & {
+  toolPolicy?: ToolPolicy;
+  approvalMode?: ApprovalMode;
+  deliveryMode?: DeliveryMode;
+  chatReadOnlyTools?: boolean;
+};
 export type Assignment = { writers: { botId: string; task: string }[]; testerId: string; reviewerId: string };
 export type ReviewPreference = { review: boolean; evolution: boolean };
 export type ReviewSettings = { bots: Record<string, ReviewPreference>; teams: Record<string, ReviewPreference> };
@@ -22,20 +70,26 @@ export type BotDesign = UsedModel & { id: string; topicId: string; messageId: st
 export type Reflection = { status: "running" | "ready" | "failed" | "interrupted"; analysis: string; lesson: string;
   revision: string; note: string; tokens: number; at: number; analysisOnly?: boolean };
 export type Plan = Binding & Budget & { goal: string; criteria: string[]; path: string; teamId: string; members: Bot[];
-  topicId: string; coordinator: string; parallel: boolean; dispatch?: "chief" | "direct"; botId?: string };
-export type Routine = { id: string; name: string; enabled: boolean; intervalMinutes: number; timeZone: string; nextAt: number; plan: Plan };
+  topicId: string; coordinator: string; parallel: boolean; dispatch?: "chief" | "direct"; botId?: string;
+  toolPolicy?: ToolPolicy; approvalMode?: ApprovalMode; deliveryMode?: DeliveryMode };
+export type ScheduleKind = "interval" | "daily" | "weekdays" | "weekly";
+export type Routine = { id: string; name: string; enabled: boolean; intervalMinutes: number; timeZone: string; nextAt: number; plan: Plan;
+  schedule?: ScheduleKind; localMinute?: number; notifyOnResult?: boolean; needsAuthorization?: boolean;
+  authorizedBy?: string; issue?: string; editRevision?: number };
 export type Stage = "plan" | "write" | "merge" | "test" | "review";
 export type Step = UsedModel & { id: string; kind: Stage | "revise"; taskRevision: number; attempt: number; author: string; digest: string;
-  passed: boolean; text: string; at: number; tokens: number; evidence: string[] };
+  passed: boolean; text: string; at: number; tokens: number; evidence: string[]; tools?: StepToolTrace[] };
 export type Status = "draft" | "planning" | "planned" | "running" | "paused" | "budget" | "approval" | "conflict" |
   "uncertain" | "failed" | "completed" | "accepted" | "canceled";
 export type Run = Plan & { id: string; originalGoal: string; originalCriteria: string[]; taskRevision: number; attempt: number;
   requests: number; tokens: number; elapsed: number; repairs: number; status: Status; stage: Stage; steps: Step[];
   routineId: string; createdAt: number; startedAt: number; note: string; artifact: string; digest: string; baseline: string;
   plan: string; feedback: string; automatic: boolean; planOnly: boolean; confirmation?: string; assignment?: Assignment;
-  reflection?: Reflection; sourceRunId?: string; archivedStepCount?: number };
+  reflection?: Reflection; sourceRunId?: string; archivedStepCount?: number; changedFiles?: string[]; deliveryDiff?: string;
+  diskEditsApplied?: boolean; resultTopicId?: string; notifyOnResult?: boolean; resultAt?: number;
+  routineName?: string; routineTimeZone?: string; manualRoutine?: boolean };
 export type Board = { projectId: string; chiefId: string; revision: number; bots: Bot[]; teams: Team[]; topics: Topic[]; runs: Run[];
-  memories: Memory[]; routines: Routine[]; reviewSettings: ReviewSettings; taskBudgetDefaults: Budget; botDesign?: BotDesign };
+  memories: Memory[]; routines: Routine[]; reviewSettings: ReviewSettings; taskBudgetDefaults: TaskBudgetDefaults; botDesign?: BotDesign };
 
 export function invalid(message: string): never { throw new HostError("INVALID_ARGUMENT", message); }
 export function conflict(message: string): never { throw new HostError("CONFLICT", message); }
@@ -48,11 +102,48 @@ export function integer(value: unknown, min: number, max: number): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) invalid("invalid workspace limit");
   return value;
 }
-export function strings(value: unknown, max: number, length = 180) {
-  if (!Array.isArray(value) || !value.length || value.length > max) invalid("invalid workspace list");
+export function strings(value: unknown, max: number, length = 180, allowEmpty = false) {
+  if (!Array.isArray(value) || (!allowEmpty && !value.length) || value.length > max) invalid("invalid workspace list");
   const items = value.map(s => field(s, length));
   if (new Set(items).size !== items.length) invalid("duplicate workspace entry");
   return items;
+}
+export function parseToolPolicy(value: unknown): ToolPolicy | undefined {
+  if (value === undefined) return undefined;
+  if (value === "none" || value === "read_only" || value === "coding" || value === "full_access") return value;
+  invalid("invalid tool policy");
+}
+export function parseApprovalMode(value: unknown): ApprovalMode | undefined {
+  if (value === undefined) return undefined;
+  if (value === "ask" || value === "auto") return value;
+  invalid("invalid approval mode");
+}
+export function parseDeliveryMode(value: unknown): DeliveryMode | undefined {
+  if (value === undefined) return undefined;
+  if (value === "direct" || value === "proposal") return value;
+  invalid("invalid delivery mode");
+}
+export function parseChatReadOnlyTools(value: unknown): boolean | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value === "boolean") return value;
+  invalid("invalid chat read-only tools setting");
+}
+export function effectiveToolPolicy(source?: { toolPolicy?: ToolPolicy }): ToolPolicy {
+  return source?.toolPolicy ?? DEFAULT_TOOL_POLICY;
+}
+export function allowsCodeChanges(policy: ToolPolicy | undefined) {
+  return policy === "coding" || policy === "full_access";
+}
+export function effectiveApprovalMode(source?: { approvalMode?: ApprovalMode; toolPolicy?: ToolPolicy }): ApprovalMode {
+  // Preserve the user's previous coding preference for when they leave full access.
+  if (source?.toolPolicy === "full_access") return "auto";
+  return source?.approvalMode ?? DEFAULT_APPROVAL_MODE;
+}
+export function effectiveDeliveryMode(source?: { deliveryMode?: DeliveryMode }): DeliveryMode {
+  return source?.deliveryMode ?? DEFAULT_DELIVERY_MODE;
+}
+export function effectiveChatReadOnlyTools(defaults?: TaskBudgetDefaults, topic?: Topic): boolean {
+  return topic?.readOnlyTools ?? defaults?.chatReadOnlyTools ?? DEFAULT_CHAT_READ_ONLY_TOOLS;
 }
 export function find<T extends { id: string }>(items: T[], id: unknown): T {
   const item = items.find(v => v.id === id);
@@ -72,6 +163,19 @@ export function budget(p: Input, current?: Budget): Budget {
     maxSeconds: seconds === 0 ? 0 : integer(seconds, 10, 86400),
     maxRepairs: integer(p.maxRepairs ?? current?.maxRepairs ?? 2, 0, 5),
     ...(unlimitedRepairs ? { unlimitedRepairs: true } : {}) };
+}
+export function taskDefaults(p: Input, current?: TaskBudgetDefaults): TaskBudgetDefaults {
+  const toolPolicy = p.toolPolicy !== undefined ? parseToolPolicy(p.toolPolicy) : current?.toolPolicy;
+  const approvalMode = p.approvalMode !== undefined ? parseApprovalMode(p.approvalMode) : current?.approvalMode;
+  const deliveryMode = p.deliveryMode !== undefined ? parseDeliveryMode(p.deliveryMode) : current?.deliveryMode;
+  const chatReadOnlyTools = p.chatReadOnlyTools !== undefined ? parseChatReadOnlyTools(p.chatReadOnlyTools) : current?.chatReadOnlyTools;
+  return {
+    ...budget(p, current),
+    ...(toolPolicy !== undefined ? { toolPolicy } : {}),
+    ...(approvalMode !== undefined ? { approvalMode } : {}),
+    ...(deliveryMode !== undefined ? { deliveryMode } : {}),
+    ...(chatReadOnlyTools !== undefined ? { chatReadOnlyTools } : {})
+  };
 }
 export function canRepair(run: Run) {
   return run.unlimitedRepairs === true || run.repairs < run.maxRepairs;
@@ -148,11 +252,18 @@ export function teamPlan(b: Board, p: Input): Plan {
   }
   const others = dispatch === "direct" ? [] : (team ? team.members.map(id => find(b.bots, id)) : b.bots);
   const members = [find(b.bots, coordinator), ...others.filter(m => m.id !== coordinator)];
-  if (dispatch !== "direct" && members.length < 3) invalid("a writer, independent tester and reviewer are required");
+  if (dispatch !== "direct" && members.length < 2) invalid("a writer and an independent reviewer are required");
   if (p.parallel === true && members.length < 4) invalid("parallel work requires another independent writer");
-  return { ...binding(p), ...budget(p, b.taskBudgetDefaults), goal: field(p.goal, 8192), criteria: strings(p.criteria, 10, 512),
-    path: field(p.path, 160, true), topicId, teamId: team?.id ?? "", coordinator,
+  const toolPolicy = p.toolPolicy !== undefined ? parseToolPolicy(p.toolPolicy) : b.taskBudgetDefaults.toolPolicy;
+  const approvalMode = p.approvalMode !== undefined ? parseApprovalMode(p.approvalMode) : b.taskBudgetDefaults.approvalMode;
+  const deliveryMode = p.deliveryMode !== undefined ? parseDeliveryMode(p.deliveryMode) : b.taskBudgetDefaults.deliveryMode;
+  const criteria = p.criteria === undefined ? [] : strings(p.criteria, 10, 512, true);
+  return { ...binding(p), ...budget(p, b.taskBudgetDefaults), goal: field(p.goal, 8192), criteria,
+    path: field(p.path, 240, true), topicId, teamId: team?.id ?? "", coordinator,
     ...(dispatch ? { dispatch } : {}), ...(dispatch === "direct" ? { botId: coordinator } : {}),
+    ...(toolPolicy !== undefined ? { toolPolicy } : {}),
+    ...(approvalMode !== undefined ? { approvalMode } : {}),
+    ...(deliveryMode !== undefined ? { deliveryMode } : {}),
     members: structuredClone(members), parallel: p.parallel === true };
 }
 export function draft(plan: Plan, routineId = ""): Run {
@@ -163,8 +274,28 @@ export function draft(plan: Plan, routineId = ""): Run {
 }
 export function brief(b: Board, who: string, topicId: string, privateChat = false) {
   const audience = b.topics.find(t => t.id === topicId && t.members.some(member => member.id === who));
-  return b.memories.filter(m => m.enabled && (m.scope === "project" || (audience && m.scope === "topic" && m.target === topicId) ||
-    (privateChat && (m.scope === "personal" || (m.scope === "bot" && m.target === who))))).slice(0, 12).map(m => m.text);
+  const buckets: Record<Memory["scope"], string[]> = { topic: [], bot: [], personal: [], project: [] };
+  for (const m of b.memories) {
+    if (!m.enabled) continue;
+    if (m.scope === "project") buckets.project.push(m.text);
+    else if (audience && m.scope === "topic" && m.target === topicId) buckets.topic.push(m.text);
+    else if (privateChat && (m.scope === "personal" || (m.scope === "bot" && m.target === who))) buckets[m.scope].push(m.text);
+  }
+  const order: Memory["scope"][] = ["topic", "bot", "personal", "project"];
+  const picked: Record<Memory["scope"], string[]> = { topic: [], bot: [], personal: [], project: [] };
+  let total = 0;
+  for (let idx = 0; total < 12; idx++) {
+    let progressed = false;
+    for (const scope of order) {
+      const item = buckets[scope][idx];
+      if (item === undefined) continue;
+      picked[scope].push(item);
+      progressed = true;
+      if (++total === 12) break;
+    }
+    if (!progressed) break;
+  }
+  return order.flatMap(scope => picked[scope]);
 }
 // Give the discussion a small projection of its own task cards. No files, other topics or private prompts.
 export function discussionContext(b: Board, topic: Topic) {
@@ -173,11 +304,12 @@ export function discussionContext(b: Board, topic: Topic) {
     const name = (id: string) => r.members.find(m => m.id === id)?.name;
     const team = r.dispatch === "direct" ? undefined : r.assignment ?? (r.dispatch ? undefined : {
       writers: [r.members[0]!, ...(r.parallel ? r.members.slice(3) : [])].map(m => ({ botId: m.id })),
-      testerId: r.members[1]!.id, reviewerId: r.members[2]!.id
+      testerId: r.members.length >= 3 ? r.members[1]!.id : "",
+      reviewerId: r.members.length >= 3 ? r.members[2]!.id : r.members[1]!.id
     });
     return { goal: r.goal.slice(0, 240), status: r.status, stage: r.stage, repairs: r.repairs,
       lead: name(r.coordinator), writers: team?.writers.map(w => name(w.botId)),
-      tester: team && name(team.testerId), reviewer: team && name(team.reviewerId) };
+      tester: team?.testerId ? name(team.testerId) : undefined, reviewer: team && name(team.reviewerId) };
   });
   return { assistants: members.slice(0, 32).map(m => ({ id: m.id, name: m.name })), tasks };
 }
@@ -197,6 +329,7 @@ export function manage(b: Board, p: Input) {
     }
     case "team": {
       const members = strings(p.members, 6);
+      if (members.length < 2) invalid("a team requires at least two members");
       members.forEach(v => find(b.bots, v));
       const coordinator = field(p.coordinator);
       if (!members.includes(coordinator)) invalid("coordinator must belong to team");
@@ -207,10 +340,19 @@ export function manage(b: Board, p: Input) {
     }
     case "topic": {
       if (!!p.teamId === !!p.botId) invalid("choose one audience");
+      if (p.readOnlyTools !== undefined && typeof p.readOnlyTools !== "boolean") invalid("invalid topic read-only tools setting");
       const team = p.teamId ? find(b.teams, p.teamId) : undefined;
       const coordinator = team?.coordinator ?? find(b.bots, p.botId).id;
       b.topics.unshift({ id: uuid(), name: field(p.name, 80), teamId: team?.id ?? "", botId: team ? "" : coordinator,
-        coordinator, members: structuredClone((team?.members ?? [coordinator]).map(v => find(b.bots, v))), messages: [] });
+        coordinator, members: structuredClone((team?.members ?? [coordinator]).map(v => find(b.bots, v))), messages: [],
+        ...(p.readOnlyTools !== undefined ? { readOnlyTools: p.readOnlyTools } : {}) });
+      break;
+    }
+    case "topicSettings": {
+      const topic = find(b.topics, p.topicId);
+      if (p.readOnlyTools === null) delete topic.readOnlyTools;
+      else if (typeof p.readOnlyTools === "boolean") topic.readOnlyTools = p.readOnlyTools;
+      else invalid("invalid topic read-only tools setting");
       break;
     }
     case "memory": {
@@ -225,6 +367,9 @@ export function manage(b: Board, p: Input) {
     case "remove": {
       if (p.target === "bot" && (id === b.chiefId || b.teams.some(t => t.members.includes(id)))) conflict("member still assigned");
       if (p.target === "topic" && find(b.topics, id).pending) conflict("reply pending");
+      if (p.target === "topic" && b.routines.some(r => r.plan.dispatch === "direct" && r.plan.topicId === id)) {
+        conflict("remove the associated solo schedule before deleting its private chat");
+      }
       const collection = ({ bot: b.bots, team: b.teams, topic: b.topics, memory: b.memories, routine: b.routines,
         run: b.runs } as Record<string, { id: string }[]>)[field(p.target)];
       if (!Array.isArray(collection)) invalid("invalid target");

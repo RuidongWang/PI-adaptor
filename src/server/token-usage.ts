@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { HostError } from "../errors.js";
 import { sha256, uuid } from "../util/id.js";
 import type { ModelUsage } from "../workspace/model.js";
+import { HOST_WORKSPACE_OWNER } from "../workspace/state.js";
 import type { TurnRecord } from "./turn-store.js";
 
 const pageSize = 250;
@@ -31,9 +32,11 @@ export class TokenUsage {
     try {
       chmodSync(file, 0o600);
       this.database.exec(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;" +
         "CREATE TABLE IF NOT EXISTS ledger (seq INTEGER PRIMARY KEY, digest TEXT UNIQUE NOT NULL, payload TEXT NOT NULL);" +
         "CREATE TABLE IF NOT EXISTS identity (id INTEGER PRIMARY KEY, epoch TEXT NOT NULL);" +
         "CREATE TABLE IF NOT EXISTS bots_identity (scope TEXT PRIMARY KEY, epoch TEXT NOT NULL) WITHOUT ROWID;" +
+        "CREATE TABLE IF NOT EXISTS bots_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;" +
         "CREATE TABLE IF NOT EXISTS bots_ledger (scope TEXT, seq INTEGER, digest TEXT UNIQUE NOT NULL, " +
           "payload TEXT NOT NULL, PRIMARY KEY(scope, seq)) WITHOUT ROWID;"
       );
@@ -75,6 +78,56 @@ export class TokenUsage {
   private botsScope(owner?: string) {
     if (!owner) throw new HostError("UNAUTHORIZED", "device authentication is required");
     return sha256(`bots-owner:${this.epoch}:${owner}`);
+  }
+
+  /** Idempotently merge all legacy per-device Bots token usage rows into the unified host scope. */
+  migrateBotsToHostScope(): { migratedRows: number } {
+    if (this.database.prepare("SELECT value FROM bots_meta WHERE key = ?").get("host_migration_v1")) {
+      return { migratedRows: 0 };
+    }
+    const targetScope = this.botsScope(HOST_WORKSPACE_OWNER);
+    let migratedRows = 0;
+    this.database.exec("BEGIN IMMEDIATE");
+    try {
+      if (this.database.prepare("SELECT value FROM bots_meta WHERE key = ?").get("host_migration_v1")) {
+        this.database.exec("COMMIT");
+        return { migratedRows: 0 };
+      }
+      const existingRows = this.database.prepare(
+        "SELECT digest FROM bots_ledger WHERE scope = ?"
+      ).all(targetScope) as Array<{ digest: string }>;
+      const existingDigests = new Set(existingRows.map(r => String(r.digest)));
+      let nextSeq = Number(
+        this.database.prepare("SELECT coalesce(max(seq), 0) AS seq FROM bots_ledger WHERE scope = ?").get(targetScope)!.seq
+      );
+      const legacyRows = this.database.prepare(
+        "SELECT scope, seq, digest, payload FROM bots_ledger WHERE scope != ? ORDER BY coalesce(json_extract(payload, '$.settledAt'), '') ASC, scope ASC, seq ASC"
+      ).all(targetScope) as Array<{ scope: string; seq: number; digest: string; payload: string }>;
+
+      if (legacyRows.length > 0) {
+        this.database.prepare("DELETE FROM bots_ledger WHERE scope != ?").run(targetScope);
+        const insert = this.database.prepare(
+          "INSERT INTO bots_ledger (scope, seq, digest, payload) VALUES (?, ?, ?, ?)"
+        );
+        for (const row of legacyRows) {
+          const digest = String(row.digest);
+          if (existingDigests.has(digest)) continue;
+          existingDigests.add(digest);
+          nextSeq++;
+          insert.run(targetScope, nextSeq, digest, String(row.payload));
+          migratedRows++;
+        }
+      }
+      this.database.prepare("DELETE FROM bots_identity WHERE scope != ?").run(targetScope);
+      this.botsEpoch(targetScope);
+      this.database.prepare("INSERT OR REPLACE INTO bots_meta (key, value) VALUES (?, ?)")
+        .run("host_migration_v1", JSON.stringify({ migratedAt: Date.now(), migratedRows }));
+      this.database.exec("COMMIT");
+      return { migratedRows };
+    } catch (error) {
+      this.database.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   recordBots(owner: string, usage: ModelUsage | undefined): void {

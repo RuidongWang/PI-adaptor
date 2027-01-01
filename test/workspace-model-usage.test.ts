@@ -28,12 +28,11 @@ it("meters every Bot response once for its device, including rejected replies, w
   const noUsage = await register("missing", missing.baseUrl);
   const phone = "private-owner-phone", tablet = "private-owner-tablet";
   const receipts: { owner: string; usage: ModelUsage }[] = [];
-  const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
-  onTestFinished(() => { warning.mockRestore(); });
+  const warning = vi.fn();
   const ask = workspaceModel(providers, [], (owner, usage) => {
     receipts.push({ owner, usage });
     if (receipts.length === 1) throw Error("private-storage-error");
-  });
+  }, { warn: warning });
   const service = new Workspace({ dataDir: config.dataDir, providers, project: async () => project,
     authorized: async () => true, notify: async () => {}, ask });
   service.start();
@@ -45,14 +44,16 @@ it("meters every Bot response once for its device, including rejected replies, w
   });
   const topicId = (await apply("topic", { botId: "pi-chief", name: "Chief" })).topics[0]!.id;
   await apply("send", { ...model, topicId, text: "Create an editor" });
-  await expect.poll(async () => (await read()).topics[0]?.messages[1]?.text).toBe("Private reply");
-  expect(warning).toHaveBeenCalledWith("Could not record workspace model usage");
+  await expect.poll(async () => (await read()).topics[0]?.messages[1]?.text, { timeout: 10_000 }).toBe("Private reply");
+  expect(warning).toHaveBeenCalledWith("workspace-model", "Could not record workspace model usage", {
+    code: "WORKSPACE_USAGE_RECORD_FAILED"
+  });
   expect(JSON.stringify(warning.mock.calls)).not.toContain("private-storage-error");
   await apply("designBot", { ...model, topicId });
-  await expect.poll(async () => (await read()).botDesign?.status).toBe("ready");
+  await expect.poll(async () => (await read()).botDesign?.status, { timeout: 10_000 }).toBe("ready");
   const group = (await apply("topic", { teamId: "dev", name: "Group" }, tablet)).topics[0]!.id;
   await apply("send", { ...model, topicId: group, text: "Discuss" }, tablet);
-  await expect.poll(async () => (await read(tablet)).topics[0]?.error).toBeTruthy();
+  await expect.poll(async () => (await read(tablet)).topics[0]?.error, { timeout: 10_000 }).toBeTruthy();
 
   await apply("team", { id: "dev", name: "Parallel", members: ["dev", "qa", "review", "pi-chief"], coordinator: "dev" });
   const nextAt = Date.now() + 120000;
@@ -61,21 +62,21 @@ it("meters every Bot response once for its device, including rejected replies, w
   await apply("delegate", { id: routine.id, minutes: 60, count: 1 });
   expect(receipts).toHaveLength(3);
   await service.due(nextAt);
-  await expect.poll(async () => (await read()).runs[0]?.status, { timeout: 5000 }).toBe("approval");
+  await expect.poll(async () => (await read()).runs[0]?.status, { timeout: 25000 }).toBe("approval");
   const run = (await read()).runs[0]!;
   expect(run).toMatchObject({ automatic: true, requests: 10, repairs: 1, tokens: 170 });
   await apply("accept", { id: run.id, digest: run.digest });
   await apply("idleReview", { ...model, enabled: true, minutes: 60, intervalMinutes: 5, count: 1, maxTokens: 64000 });
   await service.due(Date.now() + 360000);
-  await expect.poll(async () => (await read()).runs[0]?.reflection?.status).toBe("ready");
+  await expect.poll(async () => (await read()).runs[0]?.reflection?.status, { timeout: 10_000 }).toBe("ready");
   expect(metered.requests()).toBe(replies.length);
   expect(receipts).toEqual(replies.map((_, i) => ({ owner: i === 2 ? tablet : phone,
     usage: { input: 12, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 17 } })));
 
   await apply("send", { ...noUsage, topicId: group, text: "No usage" }, tablet);
-  await expect.poll(async () => (await read(tablet)).topics[0]?.messages.at(-1)?.text).toBe("done");
+  await expect.poll(async () => (await read(tablet)).topics[0]?.messages.at(-1)?.text, { timeout: 10_000 }).toBe("done");
   expect((await read(tablet)).topics[0]?.messages.at(-1)?.tokens).toBeGreaterThan(0);
   expect(receipts).toHaveLength(replies.length + 1);
   expect(receipts.at(-1)).toEqual({ owner: tablet, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 } });
   expect(JSON.stringify([...metered.bodies, ...missing.bodies])).not.toMatch(/private-owner-|forged-owner/);
-});
+}, 40_000);

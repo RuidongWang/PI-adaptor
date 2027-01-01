@@ -10,6 +10,7 @@ import { DirectTlsError } from "./security/direct-tls.js";
 import { HostService } from "./server/host-service.js";
 import { claimHostInstance, requestPairingFromHost, startPairingAdmin } from "./server/host-instance.js";
 import { SocketDeviceRegistry, startDirectWebSocketServer, startWebSocketServer, type RunningDirectServer } from "./server/ws.js";
+import { createHostLogger } from "./util/logger.js";
 
 async function currentBootstrapAttempt(home: string): Promise<string | null> {
   try {
@@ -27,6 +28,20 @@ async function currentBootstrapAttempt(home: string): Promise<string | null> {
 
 const config = loadHostConfig(process.argv.slice(2));
 await ensureHostDirectories(config);
+const logger = createHostLogger(config.logsDir);
+process.on("uncaughtException", (error) => {
+  logger.logSync("error", "main", "Uncaught exception in host process", {
+    code: "UNCAUGHT_EXCEPTION",
+    details: { error }
+  });
+  process.exit(1);
+});
+process.on("unhandledRejection", (reason) => {
+  logger.logSync("error", "main", "Unhandled promise rejection in host process", {
+    code: "UNHANDLED_REJECTION",
+    details: { error: reason instanceof Error ? reason : String(reason) }
+  });
+});
 const instanceLock = claimHostInstance(config.dataDir);
 if (!instanceLock) {
   if (config.pair) {
@@ -57,8 +72,8 @@ await writeFile(join(config.runDir, "host.pid"), `${process.pid}\n`, { mode: 0o6
 const useDeterministic = process.env.PI_ADAPTOR_DETERMINISTIC === "1";
 const driver = useDeterministic
   ? new DeterministicAgentDriver()
-  : new WorkerAgentDriver(config.agentDir);
-const service = new HostService(config, driver);
+  : new WorkerAgentDriver(config.agentDir, logger);
+const service = new HostService(config, driver, {}, logger);
 const { removedLegacySecrets } = await service.init();
 // Provider keys are no longer persisted; announce the one-time cleanup by count
 // only (never names or contents) so an operator can confirm the migration ran.
@@ -85,6 +100,10 @@ if (config.direct.enabled) {
     if (bootstrapAttemptId) await removeDirectTrustFile(config.home, bootstrapAttemptId).catch(() => undefined);
     else await invalidateDirectTrustFile(config.home).catch(() => undefined);
     const reason = error instanceof DirectTlsError ? "certificate_invalid" : "listener_unavailable";
+    logger.error("main", "Direct listener failed to start", {
+      code: "DIRECT_UNAVAILABLE",
+      details: { reason }
+    });
     process.stderr.write(`PI_HOST_DIRECT_ERROR ${JSON.stringify({ code: "DIRECT_UNAVAILABLE", reason })}\n`);
   }
 }
@@ -106,9 +125,10 @@ if (directServer) {
   }
 }
 let stopping = false;
+const pairingTtlSeconds = Math.round(config.pairingLifetimeMs / 1000);
 async function issuePairing(): Promise<string> {
   if (stopping) throw new Error("Host is shutting down");
-  const pairing = await service.createPairingToken(600);
+  const pairing = await service.createPairingToken(pairingTtlSeconds);
   return pairingTokenLine({
     token: pairing.token,
     expiresAt: pairing.expiresAt,

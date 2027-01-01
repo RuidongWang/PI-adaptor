@@ -52,7 +52,16 @@ export const ACTIVE_TURN_STATUSES = new Set([
  */
 export class TurnStore {
   private readonly state: HostState;
-  constructor(dataDir: string) { this.state = new HostState(dataDir); }
+  private readonly ownsState: boolean;
+  constructor(dataDirOrState: string | HostState) {
+    if (typeof dataDirOrState === "string") {
+      this.state = new HostState(dataDirOrState);
+      this.ownsState = true;
+    } else {
+      this.state = dataDirOrState;
+      this.ownsState = false;
+    }
+  }
 
   private database() {
     return this.state.open("turns", (db, legacy) => {
@@ -63,7 +72,7 @@ export class TurnStore {
     });
   }
 
-  close(): void { this.state.close(); }
+  close(): void { if (this.ownsState) this.state.close(); }
 
   private write(db: DatabaseSync, turn: TurnRecord, importing = false) {
     if (!turn.id || !turn.sessionId || !turn.status) throw new Error("invalid turn record");

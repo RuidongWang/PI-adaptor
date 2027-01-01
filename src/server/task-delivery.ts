@@ -6,9 +6,11 @@ import type { MetaStore, SessionMeta } from "../meta/store.js";
 import type { TokenStore } from "../security/tokens.js";
 import { sha256 } from "../util/id.js";
 import { readJsonFile, writeJsonFileAtomic } from "../util/json-file.js";
+import type { OperationalLogger } from "../util/logger.js";
 import { str } from "./request-params.js";
 import { SnapshotPages } from "./snapshot-pages.js";
-import { TaskNotifications, type TaskNotice } from "./task-notifications.js";
+import { TaskNotifications, type TaskNotice, type TurnNotice, type WorkspaceNotice } from "./task-notifications.js";
+import type { RoutineResult } from "../workspace/routines.js";
 import { TurnEvidence, type TurnReport } from "./turn-report.js";
 import { MAX_TERMINAL_TURNS, type TurnRecord } from "./turn-store.js";
 
@@ -37,15 +39,17 @@ export class TaskDelivery {
   private readonly reminders?: TaskNotifications;
 
   constructor(private readonly config: HostConfig, private readonly meta: MetaStore, tokens: TokenStore,
-              private readonly source: TurnSource) {
+              private readonly source: TurnSource, private readonly logger?: Pick<OperationalLogger, "warn">,
+              private readonly canOpenResult?: (notice: WorkspaceNotice) => Promise<boolean>) {
     this.directory = join(config.dataDir, "meta", "task-reports");
     const settings = config.taskNotifications;
     if (settings) this.reminders = new TaskNotifications({
-      dataDir: config.dataDir, settings,
+      dataDir: config.dataDir, settings, ...(logger ? { logger } : {}),
       needsInput: id => this.source.turns.get(id)?.persistent?.phase === "needs_input",
       eligible: async notice => {
         const devices = await tokens.listDevices();
         if (!devices.some(device => device.deviceId === settings.deviceId && !device.revokedAt)) return false;
+        if (notice.kind === "workspace") return this.canOpenResult?.(notice) ?? false;
         const session = await this.meta.getSession(notice.sessionId);
         const turn = this.source.turns.get(notice.turnId);
         if (!session || session.deletedAt || session.nativePathConflict || !turn || turn.sessionId !== session.id || turn.submittingDevice !== settings.deviceId) return false;
@@ -70,7 +74,11 @@ export class TaskDelivery {
           events.push({ notice: { kind: turn.status, turnId: turn.id, sessionId: turn.sessionId }, occurredAt: Date.parse(turn.settledAt) });
         }
       }
-      await this.reminders.enqueueBatch(events).catch(() => console.warn("Task reminder recovery deferred"));
+      await this.reminders.enqueueBatch(events).catch(() =>
+        this.logger?.warn("task-delivery", "Task reminder recovery deferred", {
+          code: "REMINDER_RECOVERY_DEFERRED"
+        })
+      );
       await this.reminders.start();
     }
   }
@@ -92,9 +100,17 @@ export class TaskDelivery {
     this.evidence.get(turnId)?.observe(kind, payload);
   }
 
-  private notify(turn: TurnRecord, notice: TaskNotice) {
+  async notifyResult({ projectId, runId, topicId, failed, at }: RoutineResult) {
+    await this.reminders?.enqueue({ kind: "workspace", projectId, runId, topicId, failed }, at);
+  }
+
+  private notify(turn: TurnRecord, notice: TurnNotice) {
     if (!this.reminders || this.config.taskNotifications?.deviceId !== turn.submittingDevice) return;
-    void this.reminders.enqueue(notice, turn.settledAt ? Date.parse(turn.settledAt) : Date.now()).catch(() => console.warn("Could not queue a task reminder"));
+    void this.reminders.enqueue(notice, turn.settledAt ? Date.parse(turn.settledAt) : Date.now()).catch(() =>
+      this.logger?.warn("task-delivery", "Could not queue a task reminder", {
+        code: "REMINDER_ENQUEUE_FAILED"
+      })
+    );
   }
 
   approval(turn: TurnRecord, approvalId: string, revision: number) {
@@ -109,7 +125,11 @@ export class TaskDelivery {
     this.evidence.delete(turn.id);
     if (!capture) return;
     const save = capture.finish().then(result => writeJsonFileAtomic(this.file(turn.id), result))
-      .catch(() => console.warn("Task report unavailable")).finally(() => {
+      .catch(() =>
+        this.logger?.warn("task-delivery", "Task report unavailable", {
+          code: "TASK_REPORT_UNAVAILABLE"
+        })
+      ).finally(() => {
         this.pending.delete(turn.id);
         if (this.finishing.get(turn.sessionId) === save) this.finishing.delete(turn.sessionId);
       });
@@ -168,6 +188,11 @@ export class TaskDelivery {
   async resolve(deviceId: string, locator: string) {
     const notice = await this.reminders?.resolve(locator, deviceId);
     if (!notice) throw new HostError("NOT_FOUND", "Reminder unavailable");
+    if (notice.kind === "workspace") {
+      if (!await this.canOpenResult?.(notice)) throw new HostError("NOT_FOUND", "Result unavailable");
+      const { projectId, topicId, runId } = notice;
+      return { workspace: { projectId, topicId, runId } };
+    }
     if (this.source.turns.get(notice.turnId)?.submittingDevice !== deviceId) throw new HostError("NOT_FOUND");
     const turn = await this.detail(notice.turnId, notice.sessionId);
     const pending = this.source.pendingApprovals.get(notice.approvalId ?? "");
@@ -178,7 +203,11 @@ export class TaskDelivery {
 
   async revoke(deviceId: string) {
     if (this.config.taskNotifications?.deviceId === deviceId) {
-      await this.reminders?.preference(false).catch(() => console.warn("Task reminder cleanup deferred"));
+      await this.reminders?.preference(false).catch(() =>
+        this.logger?.warn("task-delivery", "Task reminder cleanup deferred", {
+          code: "REMINDER_CLEANUP_DEFERRED"
+        })
+      );
     }
   }
 }

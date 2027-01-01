@@ -8,23 +8,36 @@ type Target = Binding & { bot?: Pick<Bot, "providerId" | "thinking"> };
 
 function members(plan: Plan, run?: Run, planningOnly = false) {
   if (planningOnly || plan.dispatch === "direct") return [find(plan.members, plan.coordinator)];
-  if (plan.dispatch !== "chief") return plan.parallel ? plan.members : plan.members.slice(0, 3);
+  if (plan.dispatch !== "chief") return plan.parallel ? plan.members : plan.members.slice(0, Math.min(plan.members.length, 3));
   if (!run?.assignment || run.status === "conflict") return plan.members;
   const a = run.assignment;
-  const ids = new Set([plan.coordinator, a.testerId, a.reviewerId, ...a.writers.map(w => w.botId)]);
+  const ids = new Set([plan.coordinator, ...(a.testerId ? [a.testerId] : []), a.reviewerId, ...a.writers.map(w => w.botId)]);
   return plan.members.filter(m => ids.has(m.id));
 }
 
 function targets(board: Board, input: Input): Target[] {
   const target = (bot: Bot, fallback: Binding): Target => ({ ...resolvedModel(bot, fallback), bot });
   switch (input.action) {
+    case "routine":
+      return input.dispatch === "direct" ? [target(find(board.bots, input.botId), binding(input))] : [];
+    case "editRoutine": {
+      const { enabled, plan } = find(board.routines, input.id);
+      if (!enabled || plan.dispatch !== "direct") return [];
+      return [target(find(plan.members, plan.botId), plan)];
+    }
+    case "routineSettings": {
+      if (input.enabled !== true) return [];
+      const plan = find(board.routines, input.id).plan;
+      if (plan.dispatch !== "direct") invalid("not a solo schedule");
+      return [target(find(plan.members, plan.botId), plan)];
+    }
     case "send": case "designBot": {
       const topic = find(board.topics, input.topicId);
       const bot = find(topic.members, input.action === "designBot" ? board.chiefId : input.botId || topic.coordinator);
       return [target(bot, binding(input))];
     }
     case "idleReview": return input.enabled === true ? [binding(input)] : [];
-    case "delegate": {
+    case "runRoutineNow": case "delegate": {
       const plan = find(board.routines, input.id).plan;
       return members(plan).map(bot => target(bot, plan));
     }

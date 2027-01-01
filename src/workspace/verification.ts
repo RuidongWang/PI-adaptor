@@ -1,7 +1,7 @@
 import { sha256, uuid } from "../util/id.js";
 import { fingerprint } from "./delivery.js";
-import { validateAssignment } from "./assignment.js";
-import { conflict, usedModel, type Bot, type Run, type Step } from "./state.js";
+import { parseReply, validateAssignment } from "./assignment.js";
+import { conflict, usedModel, type Bot, type Run, type Step, type StepToolTrace } from "./state.js";
 
 // An explicit finite language. User-supplied tests cannot become shell commands or regular expressions.
 function inspect(text: string, rule: string) {
@@ -21,20 +21,50 @@ function inspect(text: string, rule: string) {
   }
 }
 export function evidence(run: Run, reply: string) {
-  let checks: unknown = null;
-  try { checks = JSON.parse(reply)?.checks; } catch { /* no valid verdict */ }
+  let parsed: Record<string, unknown> | null = null;
+  try { parsed = parseReply(reply); } catch { /* no valid verdict */ }
+  const checks = parsed?.checks;
+  const explicitSummary = typeof parsed?.summary === "string" ? parsed.summary.trim().slice(0, 600) : "";
+  if (run.criteria.length === 0) {
+    if (typeof parsed?.pass === "boolean") {
+      const passed = parsed.pass;
+      const summary = explicitSummary || (passed ? "审查通过" : "审查未通过");
+      return { passed, items: [], summary, explicitSummary };
+    }
+    if (Array.isArray(checks) && checks.length > 0) {
+      const details = checks
+        .map(c => (c && typeof c === "object" && typeof (c as Record<string, unknown>).evidence === "string"
+          ? ((c as Record<string, unknown>).evidence as string).trim().slice(0, 384)
+          : ""))
+        .filter(Boolean);
+      const passed = checks.every(c => !!c && typeof c === "object" && (c as Record<string, unknown>).pass === true);
+      const fallback = details.join("；").slice(0, 600);
+      return { passed, items: [], summary: explicitSummary || fallback, explicitSummary };
+    }
+    if (parsed && Array.isArray(checks) && checks.length === 0 && explicitSummary) {
+      return { passed: true, items: [], summary: explicitSummary, explicitSummary };
+    }
+    return { passed: false, items: [], summary: explicitSummary || "无有效审查结论", explicitSummary };
+  }
   const observations = Array.isArray(checks) && checks.length === run.criteria.length ? checks : [];
   let passed = true;
+  const allDetails: string[] = [];
+  const failedDetails: string[] = [];
   const items = run.criteria.map((rule, i) => {
     const actual = inspect(run.artifact, rule);
     const verdict = observations[i];
     const detail = typeof verdict?.evidence === "string" ? verdict.evidence.trim().slice(0, 384) : "";
     const ok = actual !== false && verdict?.pass === true && detail.length > 0;
     passed &&= ok;
+    if (detail) {
+      allDetails.push(detail);
+      if (!ok) failedDetails.push(detail);
+    }
     const label = actual === undefined ? "模型意见，需人工确认" : actual ? "文本检查通过" : "文本检查未通过";
     return `${ok ? "✓" : "✗"} ${rule} · ${label} · ${detail || "无有效证据"}`;
   });
-  return { passed, items };
+  const fallback = (passed ? allDetails : failedDetails.length ? failedDetails : allDetails).join("；").slice(0, 600);
+  return { passed, items, summary: explicitSummary || fallback, explicitSummary };
 }
 export function directChecks(run: Run) {
   let passed = true;
@@ -45,9 +75,31 @@ export function directChecks(run: Run) {
   });
   return { passed, items };
 }
-export function record(run: Run, actor: Bot, tokens: number, text: string, passed = true, evidence: string[] = []): Step {
-  const step: Step = { id: uuid(), kind: run.stage, author: actor.id, taskRevision: run.taskRevision, attempt: run.attempt,
-    digest: run.digest || sha256(text), text: text.slice(0, 1400), at: Date.now(), passed, evidence, tokens, ...usedModel(actor, run) };
+export function record(
+  run: Run,
+  actor: Bot,
+  tokens: number,
+  text: string,
+  passed = true,
+  evidence: string[] = [],
+  options: { id?: string; startedAt?: number; tools?: StepToolTrace[] } = {}
+): Step {
+  const tools = options.tools?.length ? options.tools.slice(0, 24) : undefined;
+  const step: Step = {
+    id: options.id || uuid(),
+    kind: run.stage,
+    author: actor.id,
+    taskRevision: run.taskRevision,
+    attempt: run.attempt,
+    digest: run.digest || sha256(text),
+    text: text.slice(0, 1400),
+    at: options.startedAt ?? Date.now(),
+    passed,
+    evidence,
+    tokens,
+    ...usedModel(actor, run),
+    ...(tools ? { tools } : {})
+  };
   run.steps.push(step);
   return step;
 }
@@ -61,10 +113,17 @@ export function authorizedDelivery(r: Run, digest: unknown) {
     return false; // A solo draft always requires human acceptance.
   }
   const assignment = r.dispatch === "chief" ? validateAssignment(r, r.assignment) : undefined;
+  if (r.members.length === 2) {
+    const reviewerId = assignment?.reviewerId ?? r.members[1]?.id;
+    if (review?.kind !== "review" || review.author !== reviewerId || review.author === r.coordinator ||
+        !review.passed || review.taskRevision !== r.taskRevision || review.attempt !== r.attempt ||
+        review.digest !== digest || review.evidence.length !== r.criteria.length) conflict("delivery evidence expired");
+    return r.criteria.length > 0 && r.criteria.every(rule => inspect(r.artifact, rule) === true);
+  }
   if (test?.kind !== "test" || review?.kind !== "review" || test.author !== (assignment?.testerId ?? r.members[1]?.id) ||
       review.author !== (assignment?.reviewerId ?? r.members[2]?.id) ||
       new Set([test.author, review.author, r.coordinator]).size !== 3 ||
       [test, review].some(s => !s.passed || s.taskRevision !== r.taskRevision || s.attempt !== r.attempt ||
         s.digest !== digest || s.evidence.length !== r.criteria.length)) conflict("delivery evidence expired");
-  return r.criteria.every(rule => inspect(r.artifact, rule) === true);
+  return r.criteria.length > 0 && r.criteria.every(rule => inspect(r.artifact, rule) === true);
 }

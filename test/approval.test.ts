@@ -115,9 +115,7 @@ describe("pending tool approvals", () => {
     const { service, auth, sessionId } = await setup();
     await service.handle("turn/start", { sessionId, input: { text: "run a tool" } }, auth);
     // The approval is created asynchronously after the turn starts.
-    for (let i = 0; i < 50 && inspectTurns(service).pendingApprovals.size === 0; i += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
+    await vi.waitFor(() => expect(inspectTurns(service).pendingApprovals.size).toBe(1), { interval: 5, timeout: 1_000 });
     const attached = (await service.handle("session/attach", { sessionId }, auth)) as {
       snapshot: { pendingApprovals: Array<{ id: string; title: string; toolName: string }> };
     };
@@ -141,10 +139,7 @@ describe("pending tool approvals", () => {
       { sessionId, input: { text: "run a tool" } },
       auth
     )) as { turn: { id: string } };
-    for (let i = 0; i < 50 && inspectTurns(service).pendingApprovals.size === 0; i += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    expect(inspectTurns(service).pendingApprovals.size).toBe(1);
+    await vi.waitFor(() => expect(inspectTurns(service).pendingApprovals.size).toBe(1), { interval: 5, timeout: 1_000 });
     await service.handle("turn/interrupt", { turnId: started.turn.id }, auth);
     const attached = (await service.handle("session/attach", { sessionId }, auth)) as {
       snapshot: { pendingApprovals: unknown[] };
@@ -152,14 +147,13 @@ describe("pending tool approvals", () => {
     expect(attached.snapshot.pendingApprovals).toHaveLength(0);
     // 客户端只按 `approval.resolved` 收敛卡片：turn 结束时必须显式告知，
     // 否则这张「权限请求」会永久留在会话里（用户点了必定失败）。
-    let resolved: Array<{ kind: string; payload: unknown }> = [];
-    for (let i = 0; i < 50 && resolved.length === 0; i += 1) {
-      resolved = service.journal
+    const resolved = await vi.waitFor(() => {
+      const events = service.journal
         .replay("session", sessionId, { epoch: service.journal.epoch, sequence: 0 })
         .filter((event) => event.kind === "approval.resolved");
-      if (resolved.length === 0) await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    expect(resolved).toHaveLength(1);
+      expect(events).toHaveLength(1);
+      return events;
+    }, { interval: 5, timeout: 1_000 });
     expect(resolved[0]?.payload).toMatchObject({ status: "denied" });
   }
 });
@@ -182,7 +176,7 @@ describe("extension integration", () => {
   async function denyExtensionTool() {
     const { service, auth, sessionId } = await setup(new ExtensionToolDriver());
     await service.handle("turn/start", { sessionId, input: { text: "extension" } }, auth);
-    for (let n = 0; n < 50 && inspectTurns(service).pendingApprovals.size === 0; n += 1) await new Promise(resolve => setTimeout(resolve, 10));
+    await vi.waitFor(() => expect(inspectTurns(service).pendingApprovals.size).toBe(1), { interval: 5, timeout: 1_000 });
     const attached = await service.handle("session/attach", { sessionId }, auth) as { snapshot: { pendingApprovals: Array<{ id: string; toolName: string }> } };
     expect(attached.snapshot.pendingApprovals[0]?.toolName).toBe("fixture_tool");
     await service.handle("approval/respond", { approvalId: attached.snapshot.pendingApprovals[0]!.id, decision: "deny" }, auth);
@@ -198,7 +192,7 @@ describe("extension integration", () => {
     }
     const { service, auth, sessionId } = await setup(new WaitingAbortDriver());
     const started = await service.handle("turn/start", { sessionId, input: { text: "extension" } }, auth) as { turn: { id: string } };
-    for (let n = 0; n < 50 && inspectTurns(service).pendingApprovals.size === 0; n += 1) await new Promise(resolve => setTimeout(resolve, 10));
+    await vi.waitFor(() => expect(inspectTurns(service).pendingApprovals.size).toBe(1), { interval: 5, timeout: 1_000 });
     await service.handle("turn/interrupt", { turnId: started.turn.id }, auth);
     expect(inspectTurns(service).pendingApprovals.size).toBe(0);
     expect(inspectTurns(service).executingDrivers.size).toBe(0);

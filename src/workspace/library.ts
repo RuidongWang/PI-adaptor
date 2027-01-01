@@ -65,7 +65,7 @@ export function mergeLibraries(boards: Board[]): Library {
       remapPlan(r);
       for (const step of r.steps) step.author = bot(step.author);
       if (!r.assignment) continue;
-      r.assignment.testerId = bot(r.assignment.testerId);
+      if (r.assignment.testerId) r.assignment.testerId = bot(r.assignment.testerId);
       r.assignment.reviewerId = bot(r.assignment.reviewerId);
       for (const writer of r.assignment.writers) writer.botId = bot(writer.botId);
     }

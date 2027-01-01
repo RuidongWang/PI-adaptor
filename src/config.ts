@@ -48,6 +48,7 @@ export type HostConfig = {
   allowedHttpProviderOrigins: readonly string[];
   port: number;
   pair: boolean;
+  pairingLifetimeMs: number;
   hostId: string;
   hostVersion: string;
   piVersion: string;
@@ -67,6 +68,7 @@ export type HostConfigFile = {
   projectRoot?: string;
   port?: number;
   pair?: boolean;
+  pairingLifetimeMs?: number;
   hostId?: string;
   providerSeedFile?: string;
   allowedHttpProviderOrigins?: string[];
@@ -121,6 +123,22 @@ function numberFromPort(raw: unknown, source: string): number {
     throw new Error(`invalid port (${source}): ${String(raw)}`);
   }
   return port;
+}
+
+const MIN_PAIRING_LIFETIME_MS = 60_000;
+const MAX_PAIRING_LIFETIME_MS = 900_000;
+const DEFAULT_PAIRING_LIFETIME_MS = 600_000;
+
+function parsePairingLifetimeMs(raw: unknown): number {
+  if (raw === undefined) return DEFAULT_PAIRING_LIFETIME_MS;
+  if ((typeof raw !== "string" && typeof raw !== "number") || raw === "") {
+    throw new Error(`invalid pairingLifetimeMs: ${String(raw)}`);
+  }
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < MIN_PAIRING_LIFETIME_MS || value > MAX_PAIRING_LIFETIME_MS) {
+    throw new Error(`invalid pairingLifetimeMs: expected ${MIN_PAIRING_LIFETIME_MS}..${MAX_PAIRING_LIFETIME_MS}`);
+  }
+  return value;
 }
 
 function parseAllowedHttpProviderOrigins(value: unknown): string[] {
@@ -306,6 +324,12 @@ export function parseHostConfig(
   const rawPort = valueAfter(args, "--port") ?? env.PI_ADAPTOR_PORT ?? fileConfig.port ?? 0;
   const port = numberFromPort(rawPort, "port");
 
+  const rawPairingLifetimeMs =
+    valueAfter(args, "--pairing-lifetime-ms") ??
+    env.PI_ADAPTOR_PAIRING_LIFETIME_MS ??
+    fileConfig.pairingLifetimeMs;
+  const pairingLifetimeMs = parsePairingLifetimeMs(rawPairingLifetimeMs);
+
   const fileSeedFile =
     typeof fileConfig.providerSeedFile === "string" ? fileConfig.providerSeedFile : undefined;
   const rawSeedFile =
@@ -324,6 +348,7 @@ export function parseHostConfig(
     allowedHttpProviderOrigins: parseAllowedHttpProviderOrigins(fileConfig.allowedHttpProviderOrigins),
     port,
     pair: args.includes("--pair") || env.PI_ADAPTOR_PAIR === "1" || fileConfig.pair === true,
+    pairingLifetimeMs,
     hostId: valueAfter(args, "--host-id") ?? env.PI_ADAPTOR_HOST_ID ?? fileConfig.hostId ?? "",
     hostVersion: HOST_VERSION,
     piVersion: PI_VERSION,

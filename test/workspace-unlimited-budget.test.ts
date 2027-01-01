@@ -13,8 +13,13 @@ it("applies three independent task limits across parallel retries, resume and de
   const realNow = Date.now;
   let offset = 0, reviews = 0;
   let delegated: AbortSignal | undefined;
+  const commitWaiters = new Set<() => void>();
+  const wakeCommitWaiters = () => {
+    for (const resolve of commitWaiters) resolve();
+    commitWaiters.clear();
+  };
   const service = new Workspace({
-    dataDir: config.dataDir, project: async () => project, authorized: async () => true, notify: async () => {},
+    dataDir: config.dataDir, project: async () => project, authorized: async () => true, notify: async () => { wakeCommitWaiters(); },
     ask: async ({ kind, data }, signal) => {
       const { goal } = data as { goal: string };
       if (goal === "scheduled") {
@@ -43,15 +48,36 @@ it("applies three independent task limits across parallel retries, resume and de
     return id;
   };
   const wait = async (status: Status) => {
-    for (let n = 0; n < 200; n++) {
+    const deadline = realNow() + 4_000;
+    while (true) {
+      let release!: () => void;
+      const nextCommit = new Promise<void>(resolve => { release = resolve; });
+      commitWaiters.add(release);
       const snapshot = (await read()).runs[0]!;
       if (snapshot.status === status || !["planning", "running"].includes(snapshot.status)) {
+        commitWaiters.delete(release);
         expect(snapshot.status, snapshot.note).toBe(status);
         return snapshot;
       }
-      await new Promise(resolve => setTimeout(resolve, 10));
+      const remaining = deadline - realNow();
+      if (remaining <= 0) {
+        commitWaiters.delete(release);
+        throw Error("workspace did not settle");
+      }
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          nextCommit,
+          new Promise<void>(resolve => {
+            timer = setTimeout(resolve, remaining);
+            timer.unref();
+          })
+        ]);
+      } finally {
+        commitWaiters.delete(release);
+        if (timer !== undefined) clearTimeout(timer);
+      }
     }
-    throw Error("workspace did not settle");
   };
   try {
     expect((await read()).supportsUnlimitedTaskBudget).toBe(true);

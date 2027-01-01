@@ -1,6 +1,4 @@
 import { createHash } from "node:crypto";
-import { isMainThread, parentPort, workerData } from "node:worker_threads";
-import { moduleWorker } from "../util/module-worker.js";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync, realpathSync, statSync, unlinkSync, writeSync, type BigIntStats } from "node:fs";
 import { mkdir, open, readdir, realpath, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
@@ -28,21 +26,6 @@ export type NativeWriteResult = {
   fingerprintBefore: string;
   fingerprintAfter: string;
 };
-
-type CatalogWrite = { path: string; expectedId: string | undefined } & (
-  { operation: "user"; text: string; now: number } | { operation: "title"; title: string }
-);
-
-function writeOffThread(work: CatalogWrite & { operation: "user" }): Promise<NativeWriteResult>;
-function writeOffThread(work: CatalogWrite & { operation: "title" }): Promise<string>;
-function writeOffThread(work: CatalogWrite): Promise<NativeWriteResult | string> {
-  const worker = moduleWorker(import.meta.url, { catalogWrite: work });
-  return new Promise((resolve, reject) => {
-    worker.once("error", reject);
-    worker.once("message", reply => reply.reason ? reject(new HostError("SESSION_READ_ONLY", reply.reason)) : resolve(reply.result));
-    worker.once("exit", () => reject(new Error("Native session writer stopped before replying")));
-  });
-}
 
 async function walkJsonl(root: string, uninspected: Set<string>): Promise<string[]> {
   const result: string[] = [];
@@ -150,22 +133,7 @@ function activeBranch(header: SessionHeader, entries: FileEntry[]): SessionEntry
   return SessionManager.inMemory(header.cwd, undefined, entries).getBranch();
 }
 
-function hashPrefix(fd: number, size: number, buffer: Buffer): string {
-  const hash = createHash("sha256");
-  for (let offset = 0; offset < size;) {
-    const count = readSync(fd, buffer, 0, Math.min(buffer.length, size - offset), offset);
-    if (count === 0) throw new HostError("SESSION_READ_ONLY", "append_unverified");
-    hash.update(buffer.subarray(0, count));
-    offset += count;
-  }
-  return hash.digest("hex");
-}
-
-export async function openNativeSessionForWrite(path: string, expectedId?: string): Promise<SessionManager> {
-  return (await nativeWriter(path, expectedId)).manager;
-}
-
-async function nativeWriter(path: string, expectedId?: string) {
+async function readWritableSession(path: string, expectedId?: string) {
   let source: Awaited<ReturnType<typeof readSession>>;
   try {
     source = await readSession(path);
@@ -179,10 +147,95 @@ async function nativeWriter(path: string, expectedId?: string) {
   if (expectedId !== undefined && source.header.id !== expectedId) {
     throw new HostError("SESSION_READ_ONLY", "external_write_conflict");
   }
+  return source;
+}
+
+function readExactSync(fd: number, length: number, position: number): Buffer {
+  const out = Buffer.allocUnsafe(length);
+  for (let offset = 0; offset < length;) {
+    const count = readSync(fd, out, offset, length - offset, position + offset);
+    if (count === 0) throw new HostError("SESSION_READ_ONLY", "append_unverified");
+    offset += count;
+  }
+  return out;
+}
+
+async function appendEntryAsync(
+  path: string,
+  expectedId: string | undefined,
+  produce: (manager: SessionManager) => string,
+  computeFingerprints: boolean
+): Promise<{ entryId: string; fingerprintBefore: string; fingerprintAfter: string }> {
+  const source = await readWritableSession(path, expectedId);
   const { canonical } = source;
-  const manager = SessionManager.inMemory(source.header.cwd, undefined, source.entries);
+  const manager = SessionManager.inMemory(source.header!.cwd, undefined, source.entries);
+  const leaf = manager.getLeafId();
+  const captured: FileEntry[] = [];
+  manager._persist = (entry) => {
+    if (entry.parentId !== leaf) {
+      throw new HostError("SESSION_READ_ONLY", "external_write_conflict");
+    }
+    captured.push(entry);
+  };
+  const entryId = produce(manager);
+  if (captured.length !== 1) throw new HostError("SESSION_READ_ONLY", "append_unverified");
+  const line = Buffer.from(`${JSON.stringify(captured[0]!)}\n`);
+  const expected = source.version;
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    if (await realpath(path) !== canonical) {
+      throw new HostError("SESSION_READ_ONLY", "external_write_conflict");
+    }
+    handle = await open(canonical, constants.O_RDWR | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    if (!sameVersion(await handle.stat({ bigint: true }), expected)
+        || !sameVersion(await stat(path, { bigint: true }), expected)) {
+      throw new HostError("SESSION_READ_ONLY", "external_write_conflict");
+    }
+    for (let written = 0; written < line.length;) {
+      const { bytesWritten } = await handle.write(line, written, line.length - written);
+      if (bytesWritten === 0) throw new HostError("SESSION_READ_ONLY", "append_unverified");
+      written += bytesWritten;
+    }
+    await handle.sync();
+    const after = await handle.stat({ bigint: true });
+    if (after.size !== expected.size + BigInt(line.length)
+        || !sameVersion(after, await stat(path, { bigint: true }))) {
+      throw new HostError("SESSION_READ_ONLY", "append_unverified");
+    }
+    const readBack = Buffer.allocUnsafe(line.length);
+    for (let offset = 0; offset < line.length;) {
+      const { bytesRead } = await handle.read(readBack, offset, line.length - offset, Number(expected.size) + offset);
+      if (bytesRead === 0) throw new HostError("SESSION_READ_ONLY", "append_unverified");
+      offset += bytesRead;
+    }
+    if (!readBack.equals(line) || !sameVersion(after, await handle.stat({ bigint: true }))) {
+      throw new HostError("SESSION_READ_ONLY", "append_unverified");
+    }
+    let fingerprintBefore = "";
+    let fingerprintAfter = "";
+    if (computeFingerprints) {
+      const hash = createHash("sha256").update(source.bytes);
+      fingerprintBefore = hash.copy().digest("hex");
+      fingerprintAfter = hash.update(line).digest("hex");
+    }
+    return { entryId, fingerprintBefore, fingerprintAfter };
+  } catch (error) {
+    if (error instanceof HostError) throw error;
+    throw new HostError("SESSION_READ_ONLY", "append_unverified");
+  } finally {
+    await handle?.close();
+  }
+}
+
+export async function openNativeSessionForWrite(path: string, expectedId?: string): Promise<SessionManager> {
+  return (await nativeWriter(path, expectedId)).manager;
+}
+
+async function nativeWriter(path: string, expectedId?: string) {
+  const source = await readWritableSession(path, expectedId);
+  const { canonical } = source;
+  const manager = SessionManager.inMemory(source.header!.cwd, undefined, source.entries);
   const prefix = createHash("sha256").update(source.bytes);
-  const buffer = Buffer.alloc(64 * 1024);
   let expected = source.version;
   let leaf = manager.getLeafId();
   let failure: HostError | undefined;
@@ -197,21 +250,20 @@ async function nativeWriter(path: string, expectedId?: string) {
       }
       fd = openSync(canonical, constants.O_RDWR | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       if (!sameVersion(fstatSync(fd, { bigint: true }), expected)
-          || hashPrefix(fd, Number(expected.size), buffer) !== prefix.copy().digest("hex")
           || !sameVersion(statSync(path, { bigint: true }), expected)) {
         throw new HostError("SESSION_READ_ONLY", "external_write_conflict");
       }
       const line = Buffer.from(`${JSON.stringify(entry)}\n`);
       if (writeSync(fd, line) !== line.length) throw new HostError("SESSION_READ_ONLY", "append_unverified");
       fsyncSync(fd);
-      syncDirectory(canonical);
       const after = fstatSync(fd, { bigint: true });
-      prefix.update(line);
       if (after.size !== expected.size + BigInt(line.length)
-          || hashPrefix(fd, Number(after.size), buffer) !== prefix.copy().digest("hex")
-          || !sameVersion(after, statSync(path, { bigint: true }))) {
+          || !sameVersion(after, statSync(path, { bigint: true }))
+          || !readExactSync(fd, line.length, Number(expected.size)).equals(line)
+          || !sameVersion(after, fstatSync(fd, { bigint: true }))) {
         throw new HostError("SESSION_READ_ONLY", "append_unverified");
       }
+      prefix.update(line);
       expected = after;
       leaf = entry.id;
     } catch (error) {
@@ -252,6 +304,47 @@ export class NativeSessionCatalog {
     return (await this.scanWithCoverage()).sessions;
   }
 
+  async inspectFile(path: string): Promise<NativeSession> {
+    const resolved = resolve(path);
+    const cached = this.summaries.get(resolved);
+    if (cached && sameVersion(cached.version, await stat(resolved, { bigint: true }))) {
+      return { ...cached.summary };
+    }
+    const { header, entries, version, readOnlyReason } = await readSession(resolved);
+    const manager = header?.version === 3 ? SessionManager.inMemory(header.cwd, undefined, entries) : undefined;
+    const branch = manager?.getBranch() ?? [];
+    const summary: NativeSession = {
+      id: header?.id ?? resolved,
+      path: resolved,
+      cwd: header?.cwd ?? "",
+      ...(header?.parentSession ? { parentSession: resolve(dirname(resolved), header.parentSession) } : {}),
+      title: manager?.getSessionName() ?? titleFromEntries(branch, header?.id ?? resolved),
+      hasNativeTitle: !!manager && entries.some(entry => entry.type === "session_info"),
+      messageCount: branch.filter((entry) => entry.type === "message").length,
+      createdAt: header?.timestamp ?? new Date(0).toISOString(),
+      updatedAt: version.mtime.toISOString(),
+      readOnlyReason
+    };
+    this.summaries.set(resolved, { version, summary });
+    return { ...summary };
+  }
+
+  async findSessionInDirectory(directory: string, id: string): Promise<NativeSession | undefined> {
+    const suffix = `_${id}.jsonl`;
+    let entries;
+    try {
+      entries = await readdir(directory, { withFileTypes: true });
+    } catch {
+      return undefined;
+    }
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith(suffix)) continue;
+      const summary = await this.inspectFile(join(directory, entry.name)).catch(() => undefined);
+      if (summary?.id === id) return summary;
+    }
+    return undefined;
+  }
+
   async scanWithCoverage(): Promise<{ sessions: NativeSession[]; uninspected: Set<string> }> {
     const paths = new Set<string>();
     const uninspected = new Set<string>();
@@ -267,28 +360,7 @@ export class NativeSessionCatalog {
     for (const cached of this.summaries.keys()) if (!paths.has(cached)) this.summaries.delete(cached);
     for (const path of paths) {
       try {
-        const cached = this.summaries.get(path);
-        if (cached && sameVersion(cached.version, await stat(path, { bigint: true }))) {
-          sessions.push({ ...cached.summary });
-          continue;
-        }
-        const { header, entries, version, readOnlyReason } = await readSession(path);
-        const manager = header?.version === 3 ? SessionManager.inMemory(header.cwd, undefined, entries) : undefined;
-        const branch = manager?.getBranch() ?? [];
-        const summary = {
-          id: header?.id ?? path,
-          path,
-          cwd: header?.cwd ?? "",
-          ...(header?.parentSession ? { parentSession: resolve(dirname(path), header.parentSession) } : {}),
-          title: manager?.getSessionName() ?? titleFromEntries(branch, header?.id ?? path),
-          hasNativeTitle: !!manager && entries.some(entry => entry.type === "session_info"),
-          messageCount: branch.filter((entry) => entry.type === "message").length,
-          createdAt: header?.timestamp ?? new Date(0).toISOString(),
-          updatedAt: version.mtime.toISOString(),
-          readOnlyReason
-        };
-        this.summaries.set(path, { version, summary });
-        sessions.push({ ...summary });
+        sessions.push(await this.inspectFile(path));
       } catch (error) {
         uninspected.add(path);
         if (error instanceof HostError && error.message === "external_write_conflict") continue;
@@ -336,16 +408,23 @@ export class NativeSessionCatalog {
     now = Date.now(),
     expectedId?: string
   ): Promise<NativeWriteResult> {
-    if (isMainThread) return writeOffThread({ operation: "user", path: sessionPath, text, now, expectedId });
-    const { manager, fingerprint } = await nativeWriter(sessionPath, expectedId);
-    const fingerprintBefore = fingerprint();
-    const entryId = manager.appendMessage({ role: "user", content: text, timestamp: now });
-    return { entryId, file: sessionPath, fingerprintBefore, fingerprintAfter: fingerprint() };
+    const { entryId, fingerprintBefore, fingerprintAfter } = await appendEntryAsync(
+      sessionPath,
+      expectedId,
+      (manager) => manager.appendMessage({ role: "user", content: text, timestamp: now }),
+      true
+    );
+    return { entryId, file: sessionPath, fingerprintBefore, fingerprintAfter };
   }
 
   async appendSessionInfo(sessionPath: string, title: string, expectedId?: string): Promise<string> {
-    if (isMainThread) return writeOffThread({ operation: "title", path: sessionPath, title, expectedId });
-    return (await openNativeSessionForWrite(sessionPath, expectedId)).appendSessionInfo(title);
+    const { entryId } = await appendEntryAsync(
+      sessionPath,
+      expectedId,
+      (manager) => manager.appendSessionInfo(title),
+      false
+    );
+    return entryId;
   }
 
   async branch(sessionPath: string, fromEntryId: string, expectedId?: string, title?: string, childId?: string): Promise<string> {
@@ -531,17 +610,4 @@ export class NativeSessionCatalog {
       return { entries: [], readOnlyReason: error instanceof HostError ? error.message : "lease_unavailable" };
     }
   }
-}
-
-if (parentPort && workerData?.catalogWrite) {
-  const work: CatalogWrite = workerData.catalogWrite;
-  const catalog = new NativeSessionCatalog([]);
-  try {
-    const result = work.operation === "user" ? await catalog.appendUserMessage(work.path, work.text, work.now, work.expectedId)
-      : await catalog.appendSessionInfo(work.path, work.title, work.expectedId);
-    parentPort.postMessage({ result });
-  } catch (error) {
-    parentPort.postMessage({ reason: error instanceof HostError ? error.message : "lease_unavailable" });
-  }
-  parentPort.close();
 }
